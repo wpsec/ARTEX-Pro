@@ -27,7 +27,33 @@ RESTART_CODE=75
 MAX_DELAY=60
 
 child=0
+child_group=0
 stopping=0
+
+# Run each application boot in its own session. A Go runtime fault bypasses
+# defers, so the shell has to reap sidecars such as ZAP before it restarts the
+# backend; otherwise a stale listener poisons the next boot.
+start_child() {
+	if command -v setsid >/dev/null 2>&1; then
+		setsid "$BIN" "$@" &
+		child=$!
+		child_group=$child
+		return
+	fi
+
+	echo "[artex] setsid 不可用，无法在异常退出后回收所有子进程" >&2
+	"$BIN" "$@" &
+	child=$!
+	child_group=0
+}
+
+stop_child_group() {
+	if [ "$child_group" -ne 0 ]; then
+		kill -TERM -- "-$child_group" 2>/dev/null || true
+	elif [ "$child" -ne 0 ]; then
+		kill -TERM "$child" 2>/dev/null || true
+	fi
+}
 
 # 转发停止信号给 artex 本体。
 #
@@ -36,16 +62,13 @@ stopping=0
 # 硬杀，正在跑的任务直接断在半路。
 forward() {
 	stopping=1
-	if [ "$child" -ne 0 ]; then
-		kill -TERM "$child" 2>/dev/null || true
-	fi
+	stop_child_group
 }
 trap forward INT TERM
 
 delay=1
 while :; do
-	"$BIN" "$@" &
-	child=$!
+	start_child "$@"
 
 	# 信号会打断 wait 并让它返回 >128。此时子进程其实还在做优雅关闭，
 	# 必须再 wait 一次才能拿到它真正的退出码。
@@ -55,7 +78,11 @@ while :; do
 		wait "$child"
 		code=$?
 	fi
+	# The direct child is gone, but a crash can leave grandchildren reparented to
+	# this script. Terminate their dedicated session before starting another boot.
+	stop_child_group
 	child=0
+	child_group=0
 
 	if [ "$stopping" -eq 1 ]; then
 		echo "[artex] 已停止"

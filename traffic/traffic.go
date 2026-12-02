@@ -30,10 +30,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/wpsec/ARTEX-local/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
+	"github.com/wpsec/ARTEX-local/db"
 	_ "modernc.org/sqlite"
 )
 
@@ -126,6 +126,10 @@ const (
 	// reclaimBudget caps one background reclamation. Deleting a busy host can free
 	// gigabytes, and the next deletion resumes wherever this one stopped.
 	reclaimBudget = 5 * time.Minute
+	// maxTrafficDBConnections keeps WAL/FTS shared-memory access bounded without
+	// deadlocking archive stages, which hold one transaction while reading related
+	// metadata through the pool.
+	maxTrafficDBConnections = 4
 )
 
 // TrafficSearchDescription is persisted into the tool catalog for new and
@@ -195,6 +199,11 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
+	// FTS5 writes use the WAL shared-memory file. Bound the recorder's pool so
+	// concurrent traffic work cannot create an unbounded set of WAL mappings on
+	// ARM64, while retaining enough connections for archive transactions.
+	db.SetMaxOpenConns(maxTrafficDBConnections)
+	db.SetMaxIdleConns(maxTrafficDBConnections)
 	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
 	if err := t.initIndex(); err != nil {
 		db.Close()
