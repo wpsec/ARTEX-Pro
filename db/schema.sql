@@ -705,9 +705,10 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     waf_evidence       JSONB NOT NULL DEFAULT '{}'::jsonb,
     priority           TEXT NOT NULL DEFAULT '' CHECK (priority IN ('', 'high', 'medium', 'low')),
     assessment         TEXT NOT NULL DEFAULT '',
-    handling_status    TEXT NOT NULL DEFAULT 'pending' CHECK (handling_status IN ('pending','auto_accepted','approved','rejected')),
+    handling_status    TEXT NOT NULL DEFAULT 'pending' CHECK (handling_status IN ('pending','approving','auto_accepted','approved','rejected')),
     handling_reason    TEXT NOT NULL DEFAULT '',
     execution_mode     TEXT NOT NULL DEFAULT '' CHECK (execution_mode IN ('','full_asset','approved_services')),
+	approval_started_at TIMESTAMPTZ,
     result_review_status TEXT NOT NULL DEFAULT '' CHECK (result_review_status IN ('','confirmed','follow_up')),
     result_review_reason TEXT NOT NULL DEFAULT '',
     result_reviewed_at TIMESTAMPTZ,
@@ -729,6 +730,7 @@ ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS waf_evidence JSO
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS execution_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS approval_started_at TIMESTAMPTZ;
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_status TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_reviewed_at TIMESTAMPTZ;
@@ -741,7 +743,7 @@ ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates
     CHECK (jsonb_typeof(result_review_history)='array');
 ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_handling_status_check;
 ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_handling_status_check
-    CHECK (handling_status IN ('pending','auto_accepted','approved','rejected'));
+	CHECK (handling_status IN ('pending','approving','auto_accepted','approved','rejected'));
 ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_execution_mode_check;
 ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_execution_mode_check
     CHECK (execution_mode IN ('','full_asset','approved_services'));
@@ -1171,6 +1173,35 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
 );
+
+-- Trigger 先落库再异步交给会话队列。进程重启前尚未建会话的记录会在租约到期后
+-- 被重新领取；一条触发在同一时间槽或同一事件上只能生成一次记录。
+CREATE TABLE IF NOT EXISTS agent_trigger_dispatches (
+    id              BIGSERIAL PRIMARY KEY,
+    trigger_id      BIGINT NOT NULL REFERENCES agent_triggers(id) ON DELETE CASCADE,
+    dedupe_key      TEXT NOT NULL,
+    agent_key       TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    message         TEXT NOT NULL,
+    task_id         BIGINT NOT NULL DEFAULT 0,
+    mergeable       BOOLEAN NOT NULL DEFAULT false,
+    task_desc       TEXT NOT NULL DEFAULT '',
+    task_goal       TEXT NOT NULL DEFAULT '',
+    -- pending 待领取 / sending 已被某 dispatcher 领取（next_attempt_at 是租约） /
+    -- delivered 已原子写入会话和首条消息。状态不加 CHECK，便于安全补偿和旧库升级。
+    state           TEXT NOT NULL DEFAULT 'pending',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error      TEXT NOT NULL DEFAULT '',
+    conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    delivered_at    TIMESTAMPTZ,
+    UNIQUE(trigger_id, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_trigger_dispatches_due
+    ON agent_trigger_dispatches(next_attempt_at, id) WHERE state IN ('pending','sending');
+CREATE INDEX IF NOT EXISTS idx_agent_trigger_dispatches_conversation
+    ON agent_trigger_dispatches(conversation_id) WHERE conversation_id IS NOT NULL;
 
 -- =====================================================================
 -- K. 拦截规则

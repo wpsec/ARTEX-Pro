@@ -95,8 +95,9 @@ type Server struct {
 	// counts in-flight runs per agent (replaces a boolean drain flag); a run's
 	// completion decrements it and re-pumps to fill the freed slot. triggerCfg caches
 	// the agent's last-read策略 so the pump never queries the DB while holding queueMu.
-	// Distinct agents always run concurrently. Queue is in-memory (matches chatBusy); a
-	// restart drops pending fires — the scheduler re-fires from watermarks next tick.
+	// Distinct agents always run concurrently. Queue residency is in-memory, while
+	// scheduler-originated fires retain durable dispatch ids until a conversation and
+	// its first message have been committed.
 	queueMu       sync.Mutex
 	triggerQ      map[string][]triggeredRun
 	triggerActive map[string]int
@@ -146,13 +147,14 @@ type provEntry struct {
 // taskID + mergeable let the drainer coalesce several event triggers (finding/goal)
 // from the SAME task into one conversation before it starts (interval fires don't merge).
 type triggeredRun struct {
-	agentKey  string
-	title     string
-	message   string // 事件正文(触发语 + 工具/入参/返回等);不含任务描述/目标头
-	taskID    int64  // source task for finding/goal triggers; 0 for interval/none
-	taskDesc  string // 任务描述(任务级,同任务相同);合并时只渲染一次
-	taskGoal  string // 任务目标(任务级,同任务相同);合并时只渲染一次
-	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	agentKey    string
+	title       string
+	message     string  // 事件正文(触发语 + 工具/入参/返回等);不含任务描述/目标头
+	taskID      int64   // source task for finding/goal triggers; 0 for interval/none
+	taskDesc    string  // 任务描述(任务级,同任务相同);合并时只渲染一次
+	taskGoal    string  // 任务目标(任务级,同任务相同);合并时只渲染一次
+	mergeable   bool    // true for finding/goal event triggers (merge by taskID)
+	dispatchIDs []int64 // 空值表示内部/兼容触发；非空时原子确认对应持久化投递
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
@@ -171,6 +173,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		provByProfile:  map[int64]*provEntry{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.cyberspace = newCyberspaceSearch(m.pg, dataDir)
+	if m.pg != nil {
+		if approved, released, recoverErr := m.pg.RecoverTaskCyberspaceCandidateApprovals(context.Background(), true, 0); recoverErr != nil {
+			log.Printf("[cyberspace] 恢复中断的候选审批失败: %v", recoverErr)
+		} else if approved > 0 || released > 0 {
+			log.Printf("[cyberspace] 已恢复候选审批：完成 %d，回退待复核 %d", approved, released)
+		}
+	}
 	if !m.registerServer(s) {
 		s.Close()
 		return s

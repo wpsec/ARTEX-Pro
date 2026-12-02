@@ -1020,7 +1020,7 @@ export interface CyberspaceTaskCandidate {
     evidence: CyberspaceCandidateEvidence;
   };
   changed_fields?: ("sources" | "ownership" | "service_hints")[];
-  handling_status: "pending" | "auto_accepted" | "approved" | "rejected";
+	handling_status: "pending" | "approving" | "auto_accepted" | "approved" | "rejected";
   handling_reason?: string;
   execution_mode?: "full_asset" | "approved_services";
   authorization_matched: boolean;

@@ -297,7 +297,7 @@ func (s *Server) createCyberspaceCandidateIntents(ctx context.Context, task *Tas
 		}
 		intentID, err := task.Store.AddIntent(map[string]any{
 			"summary": intentSummary, "asset_ids": []int64{asset.AssetID}, "source": "cyberspace_search", "scope_host": asset.Domain, "candidate_domain": candidateDomain,
-			"priority": review.Priority, "assessment": review.Assessment, "execution_mode": review.ExecutionMode, "service_hints": review.Services,
+			"candidate_id": review.CandidateID, "priority": review.Priority, "assessment": review.Assessment, "execution_mode": review.ExecutionMode, "service_hints": review.Services,
 		}, 8, []int64{asset.AssetID}, "cyberspace")
 		if err != nil {
 			log.Printf("[cyberspace-discovery] task %s: 创建域名测试意图失败: %v", task.ID, err)

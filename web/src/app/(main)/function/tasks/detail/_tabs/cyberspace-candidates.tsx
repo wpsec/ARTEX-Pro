@@ -50,6 +50,7 @@ const relations: Record<string, string> = {
 };
 const handlingStatuses: Record<string, string> = {
   pending: "待人工复核",
+	approving: "审批处理中",
   auto_accepted: "已自动纳入测试",
   approved: "已人工确认",
   rejected: "已排除",

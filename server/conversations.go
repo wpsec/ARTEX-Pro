@@ -775,29 +775,47 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 	return b
 }
 
-// StartTriggeredRun enqueues a P3 trigger fire for agentKey and pumps the queue. The
-// agent's策略 decides concurrency + merge: serial → run one at a time (optionally
-// merging by task / all / none); parallel → run each fire in its own concurrent
-// conversation up to trigger_max_parallel. Distinct agents always run concurrently.
-func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.chatAgentRef() == nil {
-		return
+// StartTriggeredRun enqueues an internal fire that has no durable dispatch id.
+// Scheduler-originated fires use StartTriggeredDispatchRun below so their database
+// acknowledgement happens together with durable conversation creation.
+func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) bool {
+	return s.startTriggeredRun(triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
+}
+
+func (s *Server) StartTriggeredDispatchRun(dispatch *db.TriggerDispatch) bool {
+	if dispatch == nil {
+		return false
 	}
+	return s.startTriggeredRun(triggeredRun{
+		agentKey: dispatch.AgentKey, title: dispatch.Title, message: dispatch.Message,
+		taskID: dispatch.TaskID, taskDesc: dispatch.TaskDesc, taskGoal: dispatch.TaskGoal,
+		mergeable: dispatch.Mergeable, dispatchIDs: []int64{dispatch.ID},
+	})
+}
+
+// startTriggeredRun queues one fire after the caller has decided how it is
+// persisted. It returns false only when this process cannot retain the fire; the
+// scheduler then releases its durable lease rather than treating memory as success.
+func (s *Server) startTriggeredRun(item triggeredRun) bool {
+	if s.m == nil || s.m.pg == nil || s.chatAgentRef() == nil || s.ctx.Err() != nil {
+		return false
+	}
+	agentKey := item.agentKey
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
 	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	s.triggerCfg[agentKey] = cfg
-	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
-	s.pumpLocked(agentKey)
-	s.queueMu.Unlock()
+	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], item)
+	return s.pumpLocked(agentKey)
 }
 
 // pumpLocked launches queued fires for one agent up to its concurrency limit, then
 // returns. Serial → limit 1; parallel → limit = maxParallel (<=0 → unlimited). Each
 // launched run re-pumps on completion (runAndPump) to fill the freed slot. Caller
 // holds queueMu.
-func (s *Server) pumpLocked(agentKey string) {
+func (s *Server) pumpLocked(agentKey string) bool {
 	if s.ctx.Err() != nil {
-		return
+		return false
 	}
 	cfg := s.triggerCfg[agentKey]
 	limit := 1
@@ -819,9 +837,10 @@ func (s *Server) pumpLocked(agentKey string) {
 				delete(s.triggerQ, agentKey)
 				delete(s.triggerCfg, agentKey)
 			}
-			return
+			return false
 		}
 	}
+	return true
 }
 
 // runAndPump runs one fire to completion, then decrements the active counter and
@@ -913,20 +932,23 @@ func mergeTriggeredRuns(items []triggeredRun) triggeredRun {
 		return items[0]
 	}
 	first := items[0]
+	dispatchIDs := make([]int64, 0, len(items))
 	var b strings.Builder
 	fmt.Fprintf(&b, "【本会话合并了任务 #%d 的 %d 条触发事件，请一并处理】\n", first.taskID, len(items))
 	if h := taskContextHeader(first.taskID, first.taskDesc, first.taskGoal); h != "" {
 		fmt.Fprintf(&b, "%s\n", h) // same task → task context appears once
 	}
 	for i, it := range items {
+		dispatchIDs = append(dispatchIDs, it.dispatchIDs...)
 		fmt.Fprintf(&b, "\n── 触发 %d ──\n%s\n", i+1, it.message)
 	}
 	return triggeredRun{
-		agentKey:  first.agentKey,
-		title:     fmt.Sprintf("合并触发 · task#%d · %d 条", first.taskID, len(items)),
-		message:   b.String(),
-		taskID:    first.taskID,
-		mergeable: true,
+		agentKey:    first.agentKey,
+		title:       fmt.Sprintf("合并触发 · task#%d · %d 条", first.taskID, len(items)),
+		message:     b.String(),
+		taskID:      first.taskID,
+		mergeable:   true,
+		dispatchIDs: dispatchIDs,
 		// taskDesc/taskGoal left empty: header already embedded above.
 	}
 }
@@ -942,6 +964,7 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 		return items[0]
 	}
 	first := items[0]
+	dispatchIDs := make([]int64, 0, len(items))
 	order := []int64{}
 	groups := map[int64][]triggeredRun{}
 	for _, it := range items {
@@ -959,16 +982,18 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 			fmt.Fprintf(&b, "\n%s\n", h) // same task → context appears once, even if interleaved
 		}
 		for _, it := range g {
+			dispatchIDs = append(dispatchIDs, it.dispatchIDs...)
 			seq++
 			fmt.Fprintf(&b, "\n── 触发 %d（task#%d）──\n%s\n", seq, tid, it.message)
 		}
 	}
 	return triggeredRun{
-		agentKey:  first.agentKey,
-		title:     fmt.Sprintf("合并触发 · 全部 · %d 条", len(items)),
-		message:   b.String(),
-		taskID:    first.taskID,
-		mergeable: true,
+		agentKey:    first.agentKey,
+		title:       fmt.Sprintf("合并触发 · 全部 · %d 条", len(items)),
+		message:     b.String(),
+		taskID:      first.taskID,
+		mergeable:   true,
+		dispatchIDs: dispatchIDs,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
 	}
 }
@@ -982,15 +1007,31 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
 	}()
-	pg := s.m.pg
-	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
-	if err != nil {
-		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
-		return
-	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
-	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
-		log.Printf("[trigger] append msg failed: %v", err)
+	pg := s.m.pg
+	var c *db.Conversation
+	if len(item.dispatchIDs) > 0 {
+		var created bool
+		var err error
+		c, created, err = pg.CreateTriggeredConversation(s.ctx, item.agentKey, firstLine(item.title, 60), msg, item.dispatchIDs)
+		if err != nil {
+			log.Printf("[trigger] persist conversation for %s failed: %v", item.agentKey, err)
+			return
+		}
+		if !created {
+			return
+		}
+	} else {
+		var err error
+		c, err = pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
+		if err != nil {
+			log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
+			return
+		}
+		if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
+			log.Printf("[trigger] append msg failed: %v", err)
+			return
+		}
 	}
 	busyKey := s.convBusyKey(c.ID)
 	s.chatMu.Lock()

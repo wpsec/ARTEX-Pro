@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
@@ -251,6 +252,19 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	if err := s.cyberspace.db.ClaimTaskCyberspaceCandidateApproval(r.Context(), taskID, candidate.ID, body.ExecutionMode, body.Reason); err != nil {
+		writeErr(w, http.StatusConflict, "候选状态已变化或正在审批，请刷新后重试")
+		return
+	}
+	approvalActive := true
+	defer func() {
+		if !approvalActive {
+			return
+		}
+		if err := s.cyberspace.db.ReleaseTaskCyberspaceCandidateApproval(context.Background(), taskID, candidate.ID); err != nil {
+			log.Printf("[cyberspace] 释放候选审批 %s 失败: %v", candidate.ID, err)
+		}
+	}()
 	var registered []db.RegisteredTaskDomain
 	reviewsByScope := make(map[string]cyberspaceCandidateReviewInput)
 	if ip := net.ParseIP(candidate.Domain); ip != nil && authorized {
@@ -288,7 +302,7 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		registered = []db.RegisteredTaskDomain{{Domain: ip.String(), AssetID: assetID}}
-		reviewsByScope[ip.String()] = cyberspaceCandidateReviewInput{CandidateDomain: candidate.Domain, Priority: "medium", Assessment: fmt.Sprintf("人工复核：%s", body.Reason), ExecutionMode: body.ExecutionMode, Services: selectedServices}
+		reviewsByScope[ip.String()] = cyberspaceCandidateReviewInput{CandidateID: candidate.ID, CandidateDomain: candidate.Domain, Priority: "medium", Assessment: fmt.Sprintf("人工复核：%s", body.Reason), ExecutionMode: body.ExecutionMode, Services: selectedServices}
 	} else if authorized && boundary != "" {
 		evidence := append([]string(nil), candidate.OwnershipEvidence...)
 		evidence = appendUniqueString(evidence, "human_confirmed_ownership")
@@ -305,7 +319,7 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 			writeErr(w, http.StatusForbidden, "候选未能通过授权或拦截复核："+err.Error())
 			return
 		}
-		reviewsByScope[candidate.Domain] = cyberspaceCandidateReviewInput{CandidateDomain: candidate.Domain, Priority: "medium", Assessment: fmt.Sprintf("人工复核：%s", body.Reason), ExecutionMode: body.ExecutionMode, Services: selectedServices}
+		reviewsByScope[candidate.Domain] = cyberspaceCandidateReviewInput{CandidateID: candidate.ID, CandidateDomain: candidate.Domain, Priority: "medium", Assessment: fmt.Sprintf("人工复核：%s", body.Reason), ExecutionMode: body.ExecutionMode, Services: selectedServices}
 	} else {
 		var err error
 		registered, reviewsByScope, err = s.registerReviewedCyberspaceServices(r.Context(), taskID, candidate.Domain, selectedServices, body.ExecutionMode, body.Reason)
@@ -313,6 +327,13 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 			writeErr(w, http.StatusForbidden, "批准服务未能通过授权或资产登记："+err.Error())
 			return
 		}
+	}
+	for scope, review := range reviewsByScope {
+		review.CandidateID = candidate.ID
+		if review.CandidateDomain == "" {
+			review.CandidateDomain = candidate.Domain
+		}
+		reviewsByScope[scope] = review
 	}
 	if len(registered) == 0 {
 		writeErr(w, http.StatusConflict, "候选没有可登记的测试资产")
@@ -353,33 +374,86 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 		}
 		decisionReason += "；批准测试服务：" + strings.Join(serviceLabels, "、")
 	}
-	created := s.createCyberspaceCandidateIntents(r.Context(), liveTask, registered, reviewsByScope)
-	var intentExists bool
-	for _, asset := range registered {
-		var assetIntentExists bool
-		if err := s.cyberspace.db.QueryRowContext(r.Context(), `SELECT EXISTS(
-SELECT 1 FROM exploration_anchors anchor JOIN exploration_nodes node ON node.id=anchor.node_id
-WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'='cyberspace_search'
-	  AND anchor.asset_id=$2 AND (node.payload->>'candidate_domain'=$3 OR $2::bigint IN (
-    SELECT candidate_asset.id FROM assets candidate_asset WHERE candidate_asset.domain=$3 OR candidate_asset.ip=$3)))`,
-			liveTask.Store.ID(), asset.AssetID, candidate.Domain).Scan(&assetIntentExists); err != nil {
-			writeErr(w, http.StatusServiceUnavailable, "已登记候选资产，但无法确认测试意图状态")
-			return
-		}
-		intentExists = intentExists || assetIntentExists
-	}
-	if !intentExists {
-		writeErr(w, http.StatusServiceUnavailable, "已登记候选资产，但测试意图创建失败；候选仍待复核")
+	planned, err := s.planCyberspaceCandidateApprovalIntents(r.Context(), liveTask, registered, reviewsByScope)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "无法准备候选测试意图："+err.Error())
 		return
 	}
-	if err := s.cyberspace.db.SetTaskCyberspaceCandidateDecision(r.Context(), taskID, candidate.ID, "approved", body.ExecutionMode, decisionReason); err != nil {
-		writeErr(w, http.StatusConflict, "测试意图已创建，但候选状态更新失败；刷新任务详情后复核")
+	originID, err := liveTask.Store.OriginFactID()
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "无法读取任务测试上下文")
 		return
 	}
+	created, err := s.cyberspace.db.FinalizeTaskCyberspaceCandidateApproval(r.Context(), taskID, candidate.ID, body.ExecutionMode, decisionReason, liveTask.Store.ID(), originID, planned)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "候选审批提交失败，请刷新后重试")
+		return
+	}
+	approvalActive = false
 	writeJSON(w, http.StatusOK, map[string]any{
 		"candidate_id": candidate.ID, "handling_status": "approved", "authorization_reason": authorizationReason,
 		"created_test_intents": created,
 	})
+}
+
+func (s *Server) planCyberspaceCandidateApprovalIntents(ctx context.Context, task *Task, registered []db.RegisteredTaskDomain, reviews map[string]cyberspaceCandidateReviewInput) ([]db.TaskCyberspaceCandidateIntent, error) {
+	if task == nil || task.Store == nil || s.cyberspace == nil || s.cyberspace.db == nil {
+		return nil, fmt.Errorf("任务测试上下文不可用")
+	}
+	planned := make([]db.TaskCyberspaceCandidateIntent, 0, len(registered))
+	for _, asset := range registered {
+		existingServices, intentExists, err := s.existingCyberspaceIntentServices(ctx, task.Store.ID(), asset.AssetID, asset.Domain)
+		if err != nil {
+			return nil, err
+		}
+		review, ok := reviews[asset.Domain]
+		if !ok || strings.TrimSpace(review.CandidateID) == "" {
+			return nil, fmt.Errorf("候选 %s 缺少审批上下文", asset.Domain)
+		}
+		candidateDomain := strings.TrimSpace(review.CandidateDomain)
+		if candidateDomain == "" {
+			candidateDomain = asset.Domain
+		}
+		servicesToSchedule := make([]db.TaskCyberspaceServiceHint, 0, len(review.Services))
+		if len(review.Services) == 0 && intentExists {
+			for _, service := range []db.TaskCyberspaceServiceHint{
+				{Source: "task_human_approval", Host: asset.Domain, Port: "80", Protocol: "http"},
+				{Source: "task_human_approval", Host: asset.Domain, Port: "443", Protocol: "https"},
+			} {
+				if _, exists := existingServices[cyberspaceCandidateServiceKey(service, asset.Domain)]; !exists {
+					servicesToSchedule = append(servicesToSchedule, service)
+				}
+			}
+		} else {
+			for _, service := range review.Services {
+				key := cyberspaceCandidateServiceKey(service, asset.Domain)
+				if _, exists := existingServices[key]; !exists {
+					servicesToSchedule = append(servicesToSchedule, service)
+				}
+			}
+		}
+		if intentExists && len(servicesToSchedule) == 0 {
+			continue
+		}
+		if len(review.Services) > 0 || intentExists {
+			review.Services = servicesToSchedule
+		}
+		if review.ExecutionMode == "" {
+			review.ExecutionMode = db.TaskCyberspaceExecutionFullAsset
+		}
+		summary := fmt.Sprintf("对网络空间候选资产 %s 执行安全测试（优先级：%s）", asset.Domain, review.Priority)
+		if review.ExecutionMode == db.TaskCyberspaceExecutionApprovedServices {
+			summary += "；仅测试人工确认的具体服务，不扩展到同主机其他端口或服务"
+		} else {
+			summary += "；按任务授权范围执行完整测试，被动服务记录仅作优先级线索"
+		}
+		planned = append(planned, db.TaskCyberspaceCandidateIntent{
+			AssetID: asset.AssetID, CandidateID: review.CandidateID, CandidateDomain: candidateDomain,
+			ScopeHost: asset.Domain, Summary: summary, Priority: review.Priority, Assessment: review.Assessment,
+			ExecutionMode: review.ExecutionMode, ServiceHints: review.Services,
+		})
+	}
+	return planned, nil
 }
 
 func (s *Server) registerReviewedCyberspaceServices(ctx context.Context, taskID int64, candidateDomain string, services []db.TaskCyberspaceServiceHint, executionMode, reason string) ([]db.RegisteredTaskDomain, map[string]cyberspaceCandidateReviewInput, error) {
