@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRedactingWriterRedactsSecretAcrossWrites(t *testing.T) {
@@ -81,5 +84,42 @@ func TestZAPSecretIsGeneratedWhenMissing(t *testing.T) {
 	}
 	if got := os.Getenv("ARTEX_MCP_SECRET_ZAP_KEY"); got != key {
 		t.Fatal("generated key was not installed in the process environment")
+	}
+}
+
+func TestEnsureZAPMCPPortAvailableRejectsExistingListener(t *testing.T) {
+	listener, err := net.Listen("tcp", zapMCPAddress)
+	if err != nil {
+		t.Fatalf("bind test ZAP MCP listener: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	if err := ensureZAPMCPPortAvailable(); err == nil {
+		t.Fatal("preflight accepted an occupied ZAP MCP port")
+	}
+}
+
+func TestZAPRuntimeCloseStopsChild(t *testing.T) {
+	if os.Getenv("ARTEX_ZAP_CLOSE_HELPER") == "1" {
+		select {}
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestZAPRuntimeCloseStopsChild")
+	cmd.Env = append(os.Environ(), "ARTEX_ZAP_CLOSE_HELPER=1")
+	prepareZAPCommand(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	runtime := &zapRuntime{cmd: cmd, done: make(chan struct{})}
+	go func() {
+		runtime.exitErr = cmd.Wait()
+		close(runtime.done)
+	}()
+
+	runtime.Close()
+	select {
+	case <-runtime.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not stop the ZAP child")
 	}
 }

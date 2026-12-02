@@ -25,6 +25,7 @@ type zapRuntime struct {
 	exitErr    error
 	configPath string
 	home       string
+	closeOnce  sync.Once
 }
 
 type redactingWriter struct {
@@ -85,6 +86,9 @@ func startZAPRuntime() (*zapRuntime, error) {
 	if !strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_ZAP_ENABLED")), "true") {
 		return nil, nil
 	}
+	if err := ensureZAPMCPPortAvailable(); err != nil {
+		return nil, err
+	}
 
 	key, err := zapSecret()
 	if err != nil {
@@ -102,6 +106,7 @@ func startZAPRuntime() (*zapRuntime, error) {
 	}
 
 	cmd := exec.Command("/opt/zap/zap.sh", "-daemon", "-silent", "-dir", home, "-loglevel", "WARN", "-configfile", configPath)
+	prepareZAPCommand(cmd)
 	stdout := &redactingWriter{dst: os.Stdout, secret: key}
 	stderr := &redactingWriter{dst: os.Stderr, secret: key}
 	cmd.Stdout = stdout
@@ -134,6 +139,21 @@ func startZAPRuntime() (*zapRuntime, error) {
 		close(runtime.ready)
 	}()
 	return runtime, nil
+}
+
+// ensureZAPMCPPortAvailable rejects an existing listener instead of attaching a
+// new ARTEX boot to an unknown ZAP process with a potentially different key.
+// A later boot can then keep the control plane available while surfacing a
+// deterministic operator action, rather than entering a restart loop.
+func ensureZAPMCPPortAvailable() error {
+	listener, err := net.Listen("tcp", zapMCPAddress)
+	if err != nil {
+		return fmt.Errorf("ZAP MCP 端口 %s 已被占用，拒绝连接未知实例: %w", zapMCPAddress, err)
+	}
+	if err := listener.Close(); err != nil {
+		return fmt.Errorf("释放 ZAP MCP 端口探测 listener: %w", err)
+	}
+	return nil
 }
 
 func zapSecret() (string, error) {
@@ -226,15 +246,26 @@ func (runtime *zapRuntime) Close() {
 	if runtime == nil {
 		return
 	}
-	if runtime.cmd.Process != nil {
-		_ = runtime.cmd.Process.Signal(os.Interrupt)
-		select {
-		case <-runtime.done:
-		case <-time.After(10 * time.Second):
-			_ = runtime.cmd.Process.Kill()
-			<-runtime.done
+	runtime.closeOnce.Do(func() {
+		if runtime.cmd != nil && runtime.cmd.Process != nil && runtime.done != nil {
+			select {
+			case <-runtime.done:
+				// The process already exited; never signal a potentially reused PID.
+			default:
+				_ = stopZAPCommand(runtime.cmd)
+				select {
+				case <-runtime.done:
+				case <-time.After(10 * time.Second):
+					_ = runtime.cmd.Process.Kill()
+					<-runtime.done
+				}
+			}
 		}
-	}
-	_ = os.Remove(runtime.configPath)
-	_ = os.RemoveAll(filepath.Clean(runtime.home))
+		if runtime.configPath != "" {
+			_ = os.Remove(runtime.configPath)
+		}
+		if runtime.home != "" {
+			_ = os.RemoveAll(filepath.Clean(runtime.home))
+		}
+	})
 }
