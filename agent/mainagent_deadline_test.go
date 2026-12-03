@@ -14,10 +14,10 @@ func TestMainAgentSystemIncludesExecutionDeadline(t *testing.T) {
 	defer cancel()
 
 	const label = "当前会话的执行截止时间为 "
-	if system := mainAgentSystem(ctx, "", "", ""); !strings.Contains(system, label+deadline.Format(time.RFC3339)) {
+	if system := mainAgentSystem(ctx, "", "", "", false); !strings.Contains(system, label+deadline.Format(time.RFC3339)) {
 		t.Fatal("main agent prompt is missing the execution deadline with its time zone")
 	}
-	if system := mainAgentSystem(context.Background(), "", "", ""); strings.Contains(system, label) {
+	if system := mainAgentSystem(context.Background(), "", "", "", false); strings.Contains(system, label) {
 		t.Fatal("main agent prompt shows an execution deadline for an unbounded context")
 	}
 }

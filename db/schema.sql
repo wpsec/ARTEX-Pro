@@ -532,6 +532,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    anti_honeypot_enabled BOOLEAN NOT NULL DEFAULT false,
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
@@ -554,6 +555,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- 反蜜罐策略在任务创建时固化，避免运行中的任务因全局配置切换而改变执行边界。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS anti_honeypot_enabled BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cyberspace_provider_ids TEXT[];
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window_revision BIGINT NOT NULL DEFAULT 0;
@@ -567,6 +570,21 @@ CREATE TABLE IF NOT EXISTS task_run_window_audit (
     effective_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY(task_id, revision)
 );
+
+-- 反蜜罐熔断只记录分类后的诊断，不保存命令、响应或环境原文，避免把控制面
+-- 凭据或目标回显二次扩散到审计库。
+CREATE TABLE IF NOT EXISTS task_security_events (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id  BIGINT,
+    source     TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    severity   TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
+    detail     TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_security_events_task_created
+    ON task_security_events(task_id, created_at DESC, id DESC);
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
@@ -1339,6 +1357,26 @@ CREATE TABLE IF NOT EXISTS finding_delivery_reports (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY(task_id, finding_id)
 );
+
+-- 报告恢复不能只依赖进程内会话队列：进程异常退出或模型未写回时，恢复任务必须
+-- 有稳定身份、租约与退避，避免每次启动为同一漏洞重复创建报告会话。
+CREATE TABLE IF NOT EXISTS finding_report_recoveries (
+    finding_id      BIGINT PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    node_id         BIGINT NOT NULL,
+    evidence_version BIGINT NOT NULL DEFAULT 0,
+    state           TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'complete', 'failed')),
+    attempts        INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_report_recoveries_due
+    ON finding_report_recoveries(next_attempt_at, finding_id) WHERE state IN ('pending', 'running');
+DROP TRIGGER IF EXISTS trg_finding_report_recoveries_upd ON finding_report_recoveries;
+CREATE TRIGGER trg_finding_report_recoveries_upd BEFORE UPDATE ON finding_report_recoveries
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,

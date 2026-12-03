@@ -21,6 +21,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 // 本文件实现自定义工具执行器(docs/自定义工具设计.md)。system=false 的 tools 行按
@@ -429,21 +430,46 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if strings.TrimSpace(rawURL) == "" {
 		return actool.Errorf("http url 为空"), nil
 	}
-	var bodyReader io.Reader
-	if spec.Body != "" {
-		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
+	body := renderTemplate(spec.Body, params, identity)
+	headers := make(map[string]string, len(spec.Headers))
+	for k, v := range spec.Headers {
+		headers[k] = renderTemplate(v, params, identity)
+	}
+	runInfo := agent.RunInfoFrom(ctx)
+	if runInfo.IsolatedWorkspace {
+		executor, ok := s.workerCommandRunner.(agent.TaskHTTPExecutor)
+		if !ok {
+			return actool.Errorf("反蜜罐任务的隔离 Runner 未提供自定义 HTTP 通道"), nil
+		}
+		response, err := executor.ExecuteHTTP(ctx, agent.WorkerCommandRun{TaskID: runInfo.TaskID, IntentID: runInfo.IntentID}, runner.HTTPRequest{
+			Method: method, URL: rawURL, Headers: headers, Body: body, TimeoutMS: spec.TimeoutMs, Proxy: strings.TrimSpace(spec.Proxy),
+		})
+		if err != nil {
+			return actool.Errorf("隔离 Runner HTTP 请求失败"), nil
+		}
+		if response.IntegrityEvent != nil {
+			return actool.Errorf("隔离 Runner 报告环境完整性异常；任务已暂停"), nil
+		}
+		if response.IsError {
+			return actool.Errorf(response.Error), nil
+		}
+		out := map[string]any{"status": response.Status, "body": response.Body}
+		if response.RedirectURL != "" {
+			out["redirect_url"] = response.RedirectURL
+		}
+		encoded, _ := json.Marshal(out)
+		return actool.Text(actool.Capture(tc, string(encoded))), nil
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 30000))
 	defer cancel()
-	req, err := http.NewRequestWithContext(runCtx, method, rawURL, bodyReader)
+	req, err := http.NewRequestWithContext(runCtx, method, rawURL, strings.NewReader(body))
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
-	for k, v := range spec.Headers {
-		req.Header.Set(k, renderTemplate(v, params, identity))
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	runInfo := agent.RunInfoFrom(ctx)
 	if runInfo.NetworkRestricted {
 		tr, err := taskScopedHTTPTransport(runInfo.EgressProxy, runInfo.EgressCACert)
 		if err != nil {

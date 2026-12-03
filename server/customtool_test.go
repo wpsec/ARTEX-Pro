@@ -10,7 +10,24 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/runner"
 )
+
+type fakeIsolatedHTTPExecutor struct {
+	agent.DirectWorkerCommandRunner
+	called  bool
+	run     agent.WorkerCommandRun
+	request runner.HTTPRequest
+}
+
+func (f *fakeIsolatedHTTPExecutor) ExecuteHTTP(_ context.Context, run agent.WorkerCommandRun, request runner.HTTPRequest) (runner.HTTPResponse, error) {
+	f.called = true
+	f.run = run
+	f.request = request
+	return runner.HTTPResponse{Status: http.StatusAccepted, Body: `{"source":"runner"}`}, nil
+}
 
 func TestRenderTemplateCommand(t *testing.T) {
 	// command: string params shell-quoted; array → JSON (also quoted).
@@ -153,6 +170,25 @@ func TestRunHTTPTool(t *testing.T) {
 	}
 	if out.Status != 201 || !strings.Contains(out.Body, `"ok":true`) {
 		t.Fatalf("response not captured: %+v", out)
+	}
+}
+
+func TestIsolatedHTTPToolUsesTaskRunner(t *testing.T) {
+	executor := &fakeIsolatedHTTPExecutor{}
+	execRaw, _ := json.Marshal(map[string]any{
+		"method": "POST", "url": "https://target.invalid/{asset}",
+		"headers": map[string]string{"Authorization": "Bearer {token}"}, "body": `{"asset":"{asset}"}`,
+	})
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 17, IntentID: 23, IsolatedWorkspace: true})
+	result, err := (&Server{workerCommandRunner: executor}).runHTTPTool(ctx, execRaw, map[string]any{"asset": "host", "token": "masked"}, nil)
+	if err != nil || result.IsError || !executor.called {
+		t.Fatalf("isolated HTTP result=%+v err=%v called=%v", result, err, executor.called)
+	}
+	if executor.run.TaskID != 17 || executor.run.IntentID != 23 || executor.request.URL != "https://target.invalid/host" || executor.request.Headers["Authorization"] != "Bearer masked" {
+		t.Fatalf("runner request=%+v run=%+v", executor.request, executor.run)
+	}
+	if got := result.Flatten(); !strings.Contains(got, `"status":202`) || !strings.Contains(got, "source") {
+		t.Fatalf("runner response=%q", got)
 	}
 }
 

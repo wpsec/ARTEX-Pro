@@ -71,44 +71,46 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		serverTools := map[string][]string{} // server name → its tool names
 		var allNames, globalNames []string
 		globalSet := map[string]bool{}
-		{
-			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
-			want := idSet(mcpIDs)
-			all, _ := pg.ListMCP()
-			for _, m := range all {
-				if !m.Enabled {
-					continue
-				}
-				directVisible := want[m.ID]
-				skillGated := gated[m.Name]
-				if !directVisible && !skillGated {
-					continue // neither directly visible nor referenced by a visible skill
-				}
-				if validateMCPConfig(m) != nil {
-					// Startup discovery reports incomplete configs once; agent runs must not retry them.
-					continue
-				}
-				cl, err := connectMCP(ctx, m)
-				if err != nil {
-					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
-					continue
-				}
-				closers = append(closers, cl)
-				ts, err := cl.Tools(ctx)
-				if err != nil {
-					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
-					continue
-				}
-				for _, t := range ts {
-					extra = append(extra, meterTool(t, pg, db.MCPToolUsageKey(m.ID, t.Name()), a.Key, runInfo))
-					allNames = append(allNames, t.Name())
-					serverTools[m.Name] = append(serverTools[m.Name], t.Name())
-					if directVisible && !skillGated {
-						// directly visible and not gated → available from session start
-						globalNames = append(globalNames, t.Name())
-						globalSet[t.Name()] = true
+		if allowControlPlaneMCP(runInfo) {
+			{
+				mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
+				want := idSet(mcpIDs)
+				all, _ := pg.ListMCP()
+				for _, m := range all {
+					if !m.Enabled {
+						continue
 					}
-					// skill-gated tools stay out of globalNames; unlocked via unlockSkill()
+					directVisible := want[m.ID]
+					skillGated := gated[m.Name]
+					if !directVisible && !skillGated {
+						continue // neither directly visible nor referenced by a visible skill
+					}
+					if validateMCPConfig(m) != nil {
+						// Startup discovery reports incomplete configs once; agent runs must not retry them.
+						continue
+					}
+					cl, err := connectMCP(ctx, m)
+					if err != nil {
+						log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
+						continue
+					}
+					closers = append(closers, cl)
+					ts, err := cl.Tools(ctx)
+					if err != nil {
+						log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
+						continue
+					}
+					for _, t := range ts {
+						extra = append(extra, meterTool(t, pg, db.MCPToolUsageKey(m.ID, t.Name()), a.Key, runInfo))
+						allNames = append(allNames, t.Name())
+						serverTools[m.Name] = append(serverTools[m.Name], t.Name())
+						if directVisible && !skillGated {
+							// directly visible and not gated → available from session start
+							globalNames = append(globalNames, t.Name())
+							globalSet[t.Name()] = true
+						}
+						// skill-gated tools stay out of globalNames; unlocked via unlockSkill()
+					}
 				}
 			}
 		}
@@ -155,6 +157,9 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// their schema is withheld (SearchExtraTools/ExecuteExtraTool), same as MCP.
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
+			if taskScopedExtraTools(runInfo) {
+				ht, deferredBinds = taskScopedHostTools(pg, ht, deferredBinds)
+			}
 			extra = append(extra, ht...)
 			for name, boundAgents := range deferredBinds {
 				if !contains(boundAgents, a.Key) {
@@ -182,6 +187,17 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		}
 		return extra, def, cleanup
 	}
+}
+
+func allowControlPlaneMCP(runInfo agent.RunInfo) bool {
+	// MCP transports and their credentials are control-plane integrations. They are
+	// not part of the signed Runner protocol, so an isolated task must not invoke
+	// them through the control-plane process.
+	return !runInfo.IsolatedWorkspace
+}
+
+func taskScopedExtraTools(runInfo agent.RunInfo) bool {
+	return runInfo.NetworkRestricted || runInfo.IsolatedWorkspace
 }
 
 var taskScopedHostToolAllowlist = map[string]struct{}{

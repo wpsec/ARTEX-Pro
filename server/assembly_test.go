@@ -26,6 +26,24 @@ func hasSkillTool(tools []actool.CoreTool) bool {
 	return false
 }
 
+func TestIsolatedRunFiltersControlPlaneExtensions(t *testing.T) {
+	if allowControlPlaneMCP(agent.RunInfo{IsolatedWorkspace: true}) {
+		t.Fatal("isolated task must not connect control-plane MCPs")
+	}
+	if !allowControlPlaneMCP(agent.RunInfo{}) {
+		t.Fatal("ordinary task unexpectedly lost MCP support")
+	}
+	if !taskScopedExtraTools(agent.RunInfo{IsolatedWorkspace: true}) {
+		t.Fatal("isolated task must scope host extensions")
+	}
+	if !taskScopedExtraTools(agent.RunInfo{NetworkRestricted: true}) {
+		t.Fatal("network-restricted task must scope host extensions")
+	}
+	if taskScopedExtraTools(agent.RunInfo{}) {
+		t.Fatal("ordinary task unexpectedly scoped host extensions")
+	}
+}
+
 // TestAssembleVisibleSkill verifies a filesystem skill made visible to an agent is
 // packed into that agent's tool set (as the single Skill meta-tool) via the wired
 // ToolAugment hook. Skills live on disk under skillDir; visibility is a per-agent

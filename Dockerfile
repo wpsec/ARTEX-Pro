@@ -96,8 +96,14 @@ COPY dist/${TARGETARCH}/artex /app/artex
 # 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
 # 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
 COPY start.sh /app/start.sh
-RUN chmod +x /app/artex /app/start.sh
+RUN chmod +x /app/artex /app/start.sh \
+    && mkdir -p /run/artex/skills \
+    && chmod 0755 /run/artex /run/artex/skills
 COPY skills/ /app/skills/
+# 主服务保持既有 root 启动方式；专用 Worker Runner 由部署层显式切换到此 UID，
+# 避免为隔离模式另建一份工具镜像。
+RUN groupadd --gid 65532 artex-runner \
+    && useradd --uid 65532 --gid artex-runner --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin artex-runner
 # data/（SQLite + jwt.key）持久化点
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

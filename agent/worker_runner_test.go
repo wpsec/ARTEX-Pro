@@ -1,0 +1,328 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	actool "github.com/Autumn-27/norma/tool"
+	runnerpkg "github.com/wpsec/ARTEX-local/runner"
+)
+
+func TestHardenedHostRunnerUsesMinimalEnvironment(t *testing.T) {
+	t.Setenv("ARTEX_TEST_CONTROL_SECRET", "must-not-reach-worker")
+	run := WorkerCommandRun{WorkingDir: t.TempDir()}
+	input, err := json.Marshal(map[string]any{"command": "printf '%s' \"${ARTEX_TEST_CONTROL_SECRET-unset}\""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runHardenedHostBash(context.Background(), input, &actool.ToolContext{WorkingDir: run.WorkingDir}, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError {
+		t.Fatalf("runner error: %s", result.Flatten())
+	}
+	if got := strings.TrimSpace(result.Flatten()); got != "unset" {
+		t.Fatalf("control-plane test variable leaked into command environment: %q", got)
+	}
+}
+
+func TestHardenedHostRunnerDoesNotAdvertiseBackgroundExecution(t *testing.T) {
+	runner := HardenedHostWorkerCommandRunner{}
+	schema := runner.BashTool(WorkerCommandRun{WorkingDir: t.TempDir()}).InputSchema()
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("missing Bash schema properties")
+	}
+	if _, exists := properties["run_in_background"]; exists {
+		t.Fatal("hardened runner must not expose background execution")
+	}
+}
+
+func TestOnlyRemoteRunnerUsesDedicatedIsolatedWorkspace(t *testing.T) {
+	if runnerUsesIsolatedWorkspace(DirectWorkerCommandRunner{}) {
+		t.Fatal("direct runner must retain the control-plane workspace behavior")
+	}
+	if IsDedicatedWorkerCommandRunner(DirectWorkerCommandRunner{}) {
+		t.Fatal("direct runner must not satisfy the dedicated-runner boundary")
+	}
+	if runnerUsesIsolatedWorkspace(HardenedHostWorkerCommandRunner{}) {
+		t.Fatal("hardened host runner is not a filesystem boundary")
+	}
+	if IsDedicatedWorkerCommandRunner(HardenedHostWorkerCommandRunner{}) {
+		t.Fatal("hardened host runner must not satisfy the dedicated-runner boundary")
+	}
+	if !runnerUsesIsolatedWorkspace(&RemoteWorkerCommandRunner{}) {
+		t.Fatal("remote runner must select the isolated workspace path")
+	}
+	if !IsDedicatedWorkerCommandRunner(&RemoteWorkerCommandRunner{}) {
+		t.Fatal("remote runner must satisfy the dedicated-runner boundary")
+	}
+}
+
+func TestIsolatedWorkerDisablesLocalWebFetch(t *testing.T) {
+	if allowsLocalWebFetch(false, true) {
+		t.Fatal("isolated Runner must not leave WebFetch in the control plane")
+	}
+	if allowsLocalWebFetch(true, false) {
+		t.Fatal("network-restricted task must not enable local WebFetch")
+	}
+	if !allowsLocalWebFetch(false, false) {
+		t.Fatal("compatibility worker unexpectedly lost local WebFetch")
+	}
+}
+
+func TestIsolatedWorkerExcludesLocalWAFProbe(t *testing.T) {
+	toolSet := NewToolSet(nil, "worker")
+	toolSet.SetTaskID(1)
+	toolSet.SetApprovedTaskServices([]approvedTaskService{{Host: "target.example", Port: 443, Scheme: "https"}})
+	tools := toolSet.WorkerTools()
+	if !containsWorkerTool(toolNames(tools), "detect_wafw00f") {
+		t.Fatal("baseline worker tool set must expose the WAF probe")
+	}
+	if containsWorkerTool(toolNames(toolsExcept(tools, "detect_wafw00f")), "detect_wafw00f") {
+		t.Fatal("isolated worker must not expose the control-plane WAF probe")
+	}
+}
+
+func TestIsolatedMainAgentUsesRunnerToolBoundary(t *testing.T) {
+	toolSet := NewToolSet(nil, "human")
+	run := WorkerCommandRun{TaskID: 12, IntentID: mainAgentIntentID}
+	tools := mainAgentTools(toolSet, &RemoteWorkerCommandRunner{}, run)
+	for _, name := range []string{"Read", "Write", "Edit", "LS", "Bash"} {
+		if !containsWorkerTool(toolNames(tools), name) {
+			t.Fatalf("isolated main agent missing Runner tool %q", name)
+		}
+	}
+	for _, name := range []string{"MultiEdit", "Glob", "Grep"} {
+		if containsWorkerTool(toolNames(tools), name) {
+			t.Fatalf("isolated main agent exposed local tool %q", name)
+		}
+	}
+	if tools := mainAgentTools(toolSet, DirectWorkerCommandRunner{}, run); !containsWorkerTool(toolNames(tools), "MultiEdit") {
+		t.Fatal("compatibility main agent unexpectedly lost local tools")
+	}
+}
+
+func TestIsolatedPlannerUsesRunnerToolBoundary(t *testing.T) {
+	toolSet := NewToolSet(nil, "planner")
+	run := WorkerCommandRun{TaskID: 12, IntentID: mainAgentIntentID}
+	tools := plannerTools(toolSet, &RemoteWorkerCommandRunner{}, run)
+	for _, name := range []string{"Read", "Write", "Edit", "LS", "Bash"} {
+		if !containsWorkerTool(toolNames(tools), name) {
+			t.Fatalf("isolated planner missing Runner tool %q", name)
+		}
+	}
+	for _, name := range []string{"MultiEdit", "Glob", "Grep"} {
+		if containsWorkerTool(toolNames(tools), name) {
+			t.Fatalf("isolated planner exposed local tool %q", name)
+		}
+	}
+	if tools := plannerTools(toolSet, DirectWorkerCommandRunner{}, run); !containsWorkerTool(toolNames(tools), "MultiEdit") {
+		t.Fatal("compatibility planner unexpectedly lost local tools")
+	}
+}
+
+func TestRemoteRunnerReportsOnlyClassifiedIntegritySignal(t *testing.T) {
+	runner := &RemoteWorkerCommandRunner{}
+	var got RunnerIntegritySignal
+	runner.SetRunnerIntegritySignalHandler(func(signal RunnerIntegritySignal) { got = signal })
+	runner.reportIntegrity(WorkerCommandRun{TaskID: 12, IntentID: 34}, &runnerpkg.IntegrityEvent{Type: "runner_workspace_symlink", Detail: "classification=workspace_symlink"})
+	if got.TaskID != 12 || got.IntentID != 34 || got.EventType != "runner_workspace_symlink" || got.Detail != "classification=workspace_symlink" {
+		t.Fatalf("integrity signal = %+v", got)
+	}
+}
+
+func TestRemoteRunnerReportsRuntimeIntegritySignal(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := runnerpkg.NewServer(runnerpkg.ServerConfig{PublicKeyPath: filepath.Join(base, "public", "runner.pub"), Workspace: workspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+	client, err := runnerpkg.NewClient(httpServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signals := make(chan RunnerIntegritySignal, 1)
+	remote.SetRunnerIntegritySignalHandler(func(signal RunnerIntegritySignal) { signals <- signal })
+	input, err := json.Marshal(map[string]any{"command": "printf ready > ready; sleep 10"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type commandResult struct {
+		result actool.Result
+		err    error
+	}
+	resultCh := make(chan commandResult, 1)
+	run := WorkerCommandRun{TaskID: 12, IntentID: 34}
+	go func() {
+		result, runErr := runRemoteBash(context.Background(), input, &actool.ToolContext{}, remote, run)
+		resultCh <- commandResult{result: result, err: runErr}
+	}()
+
+	readyPath := filepath.Join(workspace, "tasks", "12", "i34", "ready")
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := os.Stat(readyPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("runner command did not create the isolated scratch marker")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.RemoveAll(filepath.Join(workspace, "tasks")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(workspace, "tasks")); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case result := <-resultCh:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		if !result.result.IsError || !strings.Contains(result.result.Flatten(), "environment integrity anomaly") {
+			t.Fatalf("runtime integrity result = %+v", result.result)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("remote Worker did not return after the Runner integrity event")
+	}
+	select {
+	case signal := <-signals:
+		if signal.TaskID != run.TaskID || signal.IntentID != run.IntentID || signal.EventType != "runner_workspace_symlink" {
+			t.Fatalf("runtime integrity signal = %+v", signal)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("remote Worker did not report the Runner integrity signal")
+	}
+}
+
+func TestRemoteRunnerProvidesScratchScopedFileTools(t *testing.T) {
+	runner := &RemoteWorkerCommandRunner{}
+	tools := runner.FileTools(WorkerCommandRun{TaskID: 12, IntentID: 34})
+	if len(tools) != 4 {
+		t.Fatalf("scratch file tools=%d, want 4", len(tools))
+	}
+	for _, want := range []string{"Read", "Write", "Edit", "LS"} {
+		if !containsWorkerTool(toolNames(tools), want) {
+			t.Fatalf("missing isolated scratch tool %q: %v", want, toolNames(tools))
+		}
+	}
+}
+
+func TestRemoteRunnerRequiresHealthyDedicatedEndpoint(t *testing.T) {
+	base := t.TempDir()
+	signer, err := runnerpkg.LoadOrCreateSigner(base+"/control/private.key", base+"/public/runner.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := runnerpkg.HealthResponse{ProtocolVersion: runnerpkg.ProtocolVersion, Ready: true, NonRootRequired: true, ReadOnlyRootRequired: true, RootFilesystemReadOnly: true, WorkspaceReady: true, SandboxSupervisor: true}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(health)
+	}))
+	defer server.Close()
+	client, err := runnerpkg.NewClient(server.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.CheckDedicatedRunner(context.Background()); err != nil {
+		t.Fatalf("healthy Runner rejected: %v", err)
+	}
+	health.WorkspaceReady = false
+	if err := remote.CheckDedicatedRunner(context.Background()); err == nil {
+		t.Fatal("Runner with unavailable scratch passed health check")
+	}
+	health.WorkspaceReady = true
+	health.RootFilesystemReadOnly = false
+	if err := remote.CheckDedicatedRunner(context.Background()); err == nil {
+		t.Fatal("Runner with writable root filesystem passed health check")
+	}
+	health.RootFilesystemReadOnly = true
+	health.ProtocolVersion = runnerpkg.ProtocolVersion - 1
+	if err := remote.CheckDedicatedRunner(context.Background()); err == nil || !strings.Contains(err.Error(), "协议版本不匹配") {
+		t.Fatalf("incompatible protocol version error = %v", err)
+	}
+	health.ProtocolVersion = runnerpkg.ProtocolVersion
+	health.SandboxSupervisor = false
+	if err := remote.CheckDedicatedRunner(context.Background()); err == nil || !strings.Contains(err.Error(), "not a Sandbox Supervisor") {
+		t.Fatalf("standalone Runner passed anti-honeypot preflight: %v", err)
+	}
+}
+
+func TestIsolatedWorkspaceExcludesLocalFileTools(t *testing.T) {
+	excluded := workerDefaultToolExclusions(true)
+	for _, tool := range []string{"Bash", "Read", "Write", "Edit", "LS"} {
+		if !containsWorkerTool(excluded, tool) {
+			t.Fatalf("isolated workspace must exclude local %s tool: %v", tool, excluded)
+		}
+	}
+	for _, tool := range []string{"Read", "Write", "Edit", "LS"} {
+		if containsWorkerTool(workerDefaultToolExclusions(false), tool) {
+			t.Fatalf("compatibility workspace unexpectedly excludes %s", tool)
+		}
+	}
+}
+
+func containsWorkerTool(tools []string, want string) bool {
+	for _, tool := range tools {
+		if tool == want {
+			return true
+		}
+	}
+	return false
+}
+
+func toolNames(tools []actool.CoreTool) []string {
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		names = append(names, tool.Name())
+	}
+	return names
+}
+
+func TestHardenedHostRunnerStopsTimedOutCommand(t *testing.T) {
+	run := WorkerCommandRun{WorkingDir: t.TempDir()}
+	input, err := json.Marshal(map[string]any{"command": "sleep 2", "timeout_ms": 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	result, err := runHardenedHostBash(context.Background(), input, &actool.ToolContext{WorkingDir: run.WorkingDir}, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.IsError || !strings.Contains(result.Flatten(), "timed out") {
+		t.Fatalf("timeout result = %+v", result)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("timed out command returned too late: %s", elapsed)
+	}
+}

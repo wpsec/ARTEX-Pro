@@ -46,12 +46,24 @@ export interface Task {
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
   active_llm_profile_id?: number; // profile used by the next LLM call
+  anti_honeypot_enabled?: boolean; // 创建时固化的反蜜罐执行策略
   llm_failover_state?: "default" | "ready" | "chain_exhausted" | string;
   llm_failover_reason?: string;
   source_task_ids?: string[]; // directly related tasks inherited as read-only context
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+}
+
+export interface TaskSecurityEvent {
+  id: number;
+  task_id: number;
+  intent_id?: number;
+  source: string;
+  event_type: string;
+  severity: "info" | "warning" | "critical";
+  detail?: string;
+  created_at: string;
 }
 
 export interface TaskCategory {
@@ -1168,6 +1180,10 @@ export interface Settings {
   // worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction;每 run 读一次,对
   // 之后启动的 run 生效。
   noa_compaction?: boolean;
+  // 反蜜罐是新建任务的默认执行策略；每个任务创建时会固化为独立快照。
+  anti_honeypot_enabled?: boolean;
+  // 专用 Worker Runner 是否已就绪；仅作为反蜜罐开关的部署状态，不是独立配置项。
+  anti_honeypot_runner_available?: boolean;
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链

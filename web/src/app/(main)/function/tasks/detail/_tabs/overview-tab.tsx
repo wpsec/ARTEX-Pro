@@ -40,6 +40,7 @@ import type {
   TaskGoal,
   TaskNode,
   TaskScopeRow,
+  TaskSecurityEvent,
 } from "@/lib/types";
 
 // 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
@@ -90,6 +91,76 @@ function scopeSourceLabel(row: TaskScopeRow): string {
 
 function scopeSourceTitle(row: TaskScopeRow): string {
   return [scopeSourceLabel(row), row.reason].filter((part) => part?.trim()).join("\n");
+}
+
+function securityEventTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "时间未知";
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+}
+
+function securitySeverityLabel(severity: TaskSecurityEvent["severity"]): string {
+  switch (severity) {
+    case "critical":
+      return "严重";
+    case "warning":
+      return "可疑";
+    default:
+      return "提示";
+  }
+}
+
+function TaskSecurityEventsCard({ events }: { events: TaskSecurityEvent[] }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <ShieldAlertIcon className="size-4 text-amber-500" /> 反蜜罐安全事件
+          <span className="font-normal text-muted-foreground text-xs">（仅分类标签与脱敏详情）</span>
+        </CardTitle>
+      </CardHeader>
+      <CardContent>
+        {events.length === 0 ? (
+          <p className="text-muted-foreground text-sm">尚未记录环境异常或熔断事件。</p>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {events.map((event) => (
+              <div
+                key={event.id}
+                className="flex flex-wrap items-start gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm"
+              >
+                <span
+                  className={
+                    event.severity === "critical"
+                      ? "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400"
+                      : "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300"
+                  }
+                >
+                  {securitySeverityLabel(event.severity)}
+                </span>
+                <code className="break-all text-foreground text-xs">{event.event_type}</code>
+                <span className="text-muted-foreground text-xs">来源：{event.source}</span>
+                {event.intent_id != null && (
+                  <span className="text-muted-foreground text-xs">意图 #{event.intent_id}</span>
+                )}
+                <time className="ml-auto text-muted-foreground text-xs" dateTime={event.created_at}>
+                  {securityEventTime(event.created_at)}
+                </time>
+                {event.detail && <p className="basis-full break-words text-muted-foreground text-xs">{event.detail}</p>}
+              </div>
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
 }
 
 function StatCard({
@@ -168,6 +239,7 @@ function ExpandableTaskText({ text }: { text: string }) {
 
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
+  const [securityEvents, setSecurityEvents] = React.useState<TaskSecurityEvent[]>([]);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
@@ -418,11 +490,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       if (loading) return;
       loading = true;
       try {
-        const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
+        const [taskResp, statsResp, intentsResp, findingsResp, securityEventsResp] = await Promise.all([
           api.task(taskId),
           api.stats(taskId),
           api.intents(taskId),
           api.findings(taskId),
+          api.taskSecurityEvents(taskId).catch(() => null),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -441,6 +514,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
+        if (securityEventsResp) setSecurityEvents(securityEventsResp);
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
@@ -513,6 +587,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
         </CardContent>
       </Card>
+      {(task?.anti_honeypot_enabled || securityEvents.length > 0) && <TaskSecurityEventsCard events={securityEvents} />}
       {/* 目标管理：查看/新增/修改/删除本任务的探索目标。新增与修改会通知规划者并复活任务，
           删除仅通知规划者（不复活）。目标 = 最终可交付/可核验的结果，不是攻击步骤或侦察动作。 */}
       <Card>

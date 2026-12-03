@@ -33,6 +33,8 @@ var (
 		"编排 Agent 调用了 pause_task 工具暂停本任务。本次 Planner/Worker 运行被主动取消；运行中的意图会退回 frontier(open)，恢复后重新执行")
 	AbortWAFBlocked = cause("waf_blocked", "目标的 WAF 或访问频率控制已拦截测试",
 		"任务检测到目标 WAF、挑战页或访问频率控制信号，已自动暂停以避免继续触发防护。系统不会自动规避拦截或重试；请由操作员核对授权、测试窗口和节奏后手动恢复")
+	AbortHoneypotDetected = cause("honeypot_detected", "运行环境出现蜜罐或反制信号",
+		"反蜜罐执行边界检测到可信异常，已立即暂停本任务并取消同任务正在执行的 Planner 和 Worker。系统不会自动规避目标防护；请由操作员核对安全事件、授权范围和运行环境后再决定是否恢复")
 	AbortLLMUnavailable = cause("llm_unavailable", "LLM 异常导致任务暂停",
 		"任务的 LLM 调用在既有重试后仍超时，或已无可用额度，因此已暂停。已获得的测试成果和对话记录会保留；检查服务或补充额度后可继续任务")
 	AbortTaskDeleted = cause("task_deleted", "任务被删除",

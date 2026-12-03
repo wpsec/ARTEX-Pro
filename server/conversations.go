@@ -782,6 +782,42 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	return s.startTriggeredRun(triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
 }
 
+// StartFindingReportRecovery keeps one recovery isolated from trigger merging: its
+// completion must be checked against the exact recovery lease, not merely against
+// the conversation being created successfully.
+func (s *Server) StartFindingReportRecovery(recovery *db.FindingReportRecovery, trigger *db.AgentTrigger) bool {
+	if recovery == nil || trigger == nil {
+		return false
+	}
+	result := fmt.Sprintf("finding recorded: %d\n{\"finding_id\":\"%d\",\"finding_node_id\":\"%d\"}",
+		recovery.NodeID, recovery.FindingID, recovery.NodeID)
+	message := trigger.ToolCallMessage +
+		"\n\n【报告恢复】以下漏洞记录已保存，但详细报告和交付报告尚未同时完成。请勿再次调用 report_finding；重新读取该任务的漏洞证据、执行过程和流量版本，再按报告流程一次保存两份报告。" +
+		"\n\n【恢复记录】\n工具: report_finding\n工具输出（根据已保存记录恢复）: " + result
+	return s.startTriggeredRun(triggeredRun{
+		agentKey:  trigger.AgentKey,
+		title:     fmt.Sprintf("报告恢复 · task#%d · finding#%d", recovery.TaskID, recovery.FindingID),
+		message:   message,
+		taskID:    recovery.TaskID,
+		taskDesc:  recovery.TaskDescription,
+		taskGoal:  recovery.TaskGoal,
+		mergeable: false,
+		afterRun: func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			outcome, err := s.m.pg.FinishFindingReportRecovery(ctx, *recovery)
+			if err != nil {
+				log.Printf("[reporter] 完成报告恢复 task=%d finding=%d 失败: %v", recovery.TaskID, recovery.FindingID, err)
+				return
+			}
+			if outcome.Ignored || outcome.State != "failed" {
+				return
+			}
+			log.Printf("[reporter] 报告恢复已达重试上限 task=%d finding=%d", recovery.TaskID, recovery.FindingID)
+		},
+	})
+}
+
 func (s *Server) StartTriggeredDispatchRun(dispatch *db.TriggerDispatch) bool {
 	if dispatch == nil {
 		return false
@@ -847,6 +883,16 @@ func (s *Server) pumpLocked(agentKey string) bool {
 // re-pumps to fill the freed slot (cleaning up the agent's maps when fully idle).
 func (s *Server) runAndPump(agentKey string, item triggeredRun) {
 	s.runTriggeredRun(item)
+	if item.afterRun != nil {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[trigger] after-run for %s panicked: %v", item.agentKey, r)
+				}
+			}()
+			item.afterRun()
+		}()
+	}
 	s.queueMu.Lock()
 	s.triggerActive[agentKey]--
 	if s.triggerActive[agentKey] <= 0 && len(s.triggerQ[agentKey]) == 0 {
@@ -868,11 +914,18 @@ func (s *Server) runAndPump(agentKey string, item triggeredRun) {
 // Caller holds queueMu.
 func (s *Server) nextTriggerRun(agentKey string, cfg triggerBehavior) triggeredRun {
 	q := s.triggerQ[agentKey]
-	if cfg.runMode == "parallel" || cfg.mergeMode == "none" {
+	if cfg.runMode == "parallel" || cfg.mergeMode == "none" || q[0].afterRun != nil {
 		s.triggerQ[agentKey] = q[1:]
 		return q[0]
 	}
 	if cfg.mergeMode == "all" {
+		for i, item := range q {
+			if item.afterRun == nil {
+				continue
+			}
+			s.triggerQ[agentKey] = q[i:]
+			return mergeAllRuns(q[:i])
+		}
 		s.triggerQ[agentKey] = q[:0:0]
 		return mergeAllRuns(q)
 	}

@@ -86,6 +86,10 @@ type Worker struct {
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
+	// commandRunner controls only the Bash capability. The direct runner remains
+	// the compatibility default; anti-honeypot tasks select the hardened host
+	// boundary until a disposable container runner is configured.
+	commandRunner WorkerCommandRunner
 }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
@@ -149,19 +153,43 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 	w.runTimeout = run
 }
 
+// SetCommandRunner selects the command-execution boundary for future Worker
+// runs. Passing nil restores the compatibility runner.
+func (w *Worker) SetCommandRunner(r WorkerCommandRunner) {
+	if r == nil {
+		r = DirectWorkerCommandRunner{}
+	}
+	w.commandRunner = r
+}
+
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
 const settleWrapUpPrompt = "你即将因预算耗尽被终止。不要再运行任何命令/探测。请依次：(1) 把你上面已识别但还没写回的内容逐条写回——新资产用 insert_assets、探索结论/事实用 record_fact、确认漏洞用 report_finding；(2) **最后单独用一句话纯文本**总结你做了什么、得到哪些关键结论（这句会作为本次运行的结果展示，务必输出）。"
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
-	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
+	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra,
+		commandRunner: DirectWorkerCommandRunner{}}
 }
 
 // defaultToolsExcept returns actool.DefaultTools() minus the named tools (by
 // CoreTool.Name()). Used to trim SDK default tools an agent shouldn't have.
 func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 	return toolsExcept(actool.DefaultTools(), exclude...)
+}
+
+func workerDefaultToolExclusions(isolatedWorkspace bool) []string {
+	excluded := []string{"MultiEdit", "Glob", "Grep", "Bash"}
+	if isolatedWorkspace {
+		excluded = append(excluded, isolatedRunnerDefaultToolExclusions()...)
+	}
+	return excluded
+}
+
+func isolatedRunnerDefaultToolExclusions() []string {
+	// Remote Runner 的 scratch 与控制面目录不是同一文件系统；移除本地
+	// 文件工具后，由 Runner 提供同名的 scratch-local 工具替代。
+	return []string{"Read", "Write", "Edit", "LS"}
 }
 
 func toolsExcept(tools []actool.CoreTool, exclude ...string) []actool.CoreTool {
@@ -280,6 +308,20 @@ func workerArtifactSpec(runDir string) string {
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。"
 }
 
+func isolatedWorkerArtifactSpec() string {
+	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的隔离 Runner 专属 scratch**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要尝试访问控制面本地路径**。"
+}
+
+func isolatedTaskArtifactSpec() string {
+	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到隔离 Runner 的任务根 scratch**（已自动建好，直接用相对路径写在这里即可）——**不要写 /tmp、不要尝试访问控制面本地路径**。"
+}
+
+// targetVisibleIdentityGuidance is code-owned so a prompt customization cannot
+// accidentally reintroduce platform details into target-facing requests.
+func targetVisibleIdentityGuidance() string {
+	return "\n\n**外部交互标识最小化**：对授权目标发送 HTTP 请求、上传文件、生成回连标识或执行网络命令时，不要主动加入本平台名称、内部任务/会话标识、本地路径、数据目录或调试标记。仅传递协议、目标和任务所必需的信息。不要伪造第三方客户端身份、绕过认证或安全控制；操作员明确要求披露的内容除外。"
+}
+
 // ensureRunDir builds and creates an agent's working directory under base:
 // <base>/tasks/<taskID> for planner/main; <base>/tasks/<taskID>/i<intentID> for a
 // worker (intentID<=0 → task dir only). The "tasks/" segment groups per-task dirs
@@ -297,12 +339,21 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+func workerSystem(proxyAddr, caCert, dataDir, runDir string, isolatedWorkspace bool) string {
+	if isolatedWorkspace {
+		// Prompt overrides may reference DataDir. The Runner cannot access it and
+		// must not learn a control-plane path it could reflect to a target.
+		dataDir = ""
+	}
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + skillUseGuidance + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	artifact := workerArtifactSpec(runDir)
+	if isolatedWorkspace {
+		artifact = isolatedWorkerArtifactSpec()
+	}
+	return body + skillUseGuidance + workerTrafficBlock(caCert != "") + artifact + targetVisibleIdentityGuidance()
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -387,6 +438,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
+	runner := w.commandRunner
+	if runner == nil {
+		runner = DirectWorkerCommandRunner{}
+	}
+	isolationEnabled := runnerUsesIsolatedWorkspace(runner)
 	approvedServices := approvedTaskServiceProfiles(intent)
 	tsx.SetApprovedTaskServices(approvedServices)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
@@ -399,21 +455,33 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
 	ctx = WithRunInfo(ctx, RunInfo{
 		TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID,
-		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: w.proxyCACert,
+		NetworkRestricted: networkRestricted, IsolatedWorkspace: isolationEnabled,
+		EgressProxy: runProxyAddr, EgressCACert: w.proxyCACert,
 	})
 	// Run the WAF preflight before the model chooses its first network action. The
 	// result is emitted through the ordinary activity path, so Engine applies the
 	// same low-noise and pause policy as it does for a later tool observation.
-	if tsx.preflightWAFW00F(ctx, intent, emit) && scopedEgress != nil {
+	if !isolationEnabled && tsx.preflightWAFW00F(ctx, intent, emit) && scopedEgress != nil {
 		scopedEgress.EnableWAFNoiseReduction()
 	}
-	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
+	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools; Bash is
+	// inserted by the selected command runner so its process boundary is explicit.
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
-	base := append(tsx.WorkerTools(), w.extraTools...)
+	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	commandRun := WorkerCommandRun{TaskID: taskID, IntentID: intent.ID, WorkingDir: runDir, ProxyAddr: runProxyAddr, ProxyCACert: w.proxyCACert}
+	domainTools := tsx.WorkerTools()
+	if isolationEnabled {
+		// WAF 预检会直接启动宿主进程；隔离执行时由 Runner 内的 Bash
+		// 按需调用同一工具，避免目标请求和响应穿过控制面。
+		domainTools = toolsExcept(domainTools, "detect_wafw00f")
+	}
+	base := append(domainTools, w.extraTools...)
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
-	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
-	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	// 收敛工具面、减少低价值调用。远程模式以 Runner-local 同名工具替代本地文件工具。
+	base = append(base, defaultToolsExcept(workerDefaultToolExclusions(isolationEnabled)...)...)
+	base = append(base, runner.FileTools(commandRun)...)
+	base = append(base, runner.BashTool(commandRun))
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
@@ -424,12 +492,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 与 planner「态势块放 user turn」分叉是有意的：planner 本身是产意图的那个、没有单一 mandate，
 	// worker 有。仅【全局态势 overview】留在启动 user 消息里——它可降级、容忍 stale，压掉无碍。
 	// 本次意图的专属工作目录 <workDir>/tasks/<taskID>/i<intentID>，引擎侧先建好。
-	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystem(runProxyAddr, w.proxyCACert, w.workDir, runDir)
+	sysBody := workerSystem(runProxyAddr, w.proxyCACert, w.workDir, runDir, isolationEnabled)
 	if networkRestricted {
 		sysBody += "\n\n【红队专项执行约束】使用完整测试工具链完成当前意图。只测试已确认资产；CDN、WAF 与共享入口 IP 仅作关联地址，禁止把它们作为独立 IP 扫描目标。不得绕过任务出口、拦截规则或 WAF 暂停状态。"
 		if len(approvedServices) == 0 {
@@ -478,8 +545,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// WebFetch 在代理失败时会直连回退，因此红队任务禁用，只保留任务代理校验的 HTTP 工具。
-		EnableWebFetch: !networkRestricted,
+		// WebFetch 在代理失败时会直连回退。隔离 Runner 模式也必须禁用它，
+		// 否则目标响应仍会由控制面进程处理；目标 HTTP 操作改由 Runner Bash 完成。
+		EnableWebFetch: allowsLocalWebFetch(networkRestricted, isolationEnabled),
 		WebFetchProxy:  runProxyAddr,
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
@@ -492,8 +560,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
-		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    proxyEnv(runProxyAddr, w.proxyCACert),
+		// Bash 的环境由 command runner 提供。反蜜罐路径不从控制面进程继承环境变量。
+		BashEnv:    runner.BashEnv(commandRun),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
@@ -575,4 +643,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
 	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
 	return reason, tsx.Writes(), err
+}
+
+func allowsLocalWebFetch(networkRestricted, isolatedWorkspace bool) bool {
+	return !networkRestricted && !isolatedWorkspace
 }

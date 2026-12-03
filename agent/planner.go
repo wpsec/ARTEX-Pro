@@ -40,6 +40,7 @@ type Planner struct {
 	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
+	commandRunner     WorkerCommandRunner                    // task execution boundary for Bash and scratch files
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -50,7 +51,8 @@ type Planner struct {
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
-	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
+	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns,
+		todos: map[int64]*actool.TodoStore{}, commandRunner: DirectWorkerCommandRunner{}}
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
@@ -95,6 +97,26 @@ func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = a
 
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
+
+// SetCommandRunner moves task-facing commands and scratch files behind the
+// selected execution boundary. Nil restores the compatibility in-process runner.
+func (p *Planner) SetCommandRunner(r WorkerCommandRunner) {
+	if r == nil {
+		r = DirectWorkerCommandRunner{}
+	}
+	p.commandRunner = r
+}
+
+func plannerTools(tsx *ToolSet, runner WorkerCommandRunner, run WorkerCommandRun) []actool.CoreTool {
+	base := append([]actool.CoreTool{}, tsx.DropCoverageTools(tsx.PlannerTools())...)
+	defaults := actool.DefaultTools()
+	if !runnerUsesIsolatedWorkspace(runner) {
+		return append(base, defaults...)
+	}
+	base = append(base, toolsExcept(defaults, append([]string{"MultiEdit", "Glob", "Grep", "Bash"}, isolatedRunnerDefaultToolExclusions()...)...)...)
+	base = append(base, runner.FileTools(run)...)
+	return append(base, runner.BashTool(run))
+}
 
 // SetConstraintInject wires a resolver deciding whether this task's operation
 // constraints get injected into the planner system prompt. Read per round so the
@@ -345,9 +367,16 @@ const plannerDefaultTmpl = plannerPreviousDefaultTmpl + `
 **候选漏洞复核**：看到「候选待复核」fact 时先用 node_detail 读取细节及来源意图，目标 asset_ids 从 fact 的 detail 或来源意图读取。来源意图仍在 open/running 时等待它写回，避免和初次执行者的自检重复；已有对应 finding 则不再派复核。来源意图结束后，暂定 Critical/High，或证据缺失、矛盾的候选，若在授权范围内且没有既有复核意图，则用 add_intent 派一条独立复核意图：summary 写明候选 fact id、目标及独立验证要求，parent_ids 包含该 fact id，asset_ids 沿用候选关联的目标资产。复核由另一条 worker run 完成；候选 fact 本身不能作为已确认漏洞，也不能据此证明依赖该漏洞的目标达成。
 已有 open/running 复核则等待；派复核前用 list_facts 按候选 fact id 查未确认结果，并用 list_findings 找同目标的 finding、按需用 node_detail 查看 evidence 中的候选 fact id，不能只依赖 recent_done 窗口。复核失败、受阻或结果矛盾时保留未确认结论，不因同一候选反复派复核；只有出现新的实质证据或原有阻碍消除且仍在授权范围内时才考虑再次验证。不得自行把候选登记为 finding。`
 
-func plannerSystem(goal, dataDir, workDir string) string {
+func plannerSystem(goal, dataDir, workDir string, isolatedWorkspace bool) string {
+	artifact := artifactSpec(workDir)
+	if isolatedWorkspace {
+		// The Planner shares only the Runner task-root scratch with the target-facing
+		// command surface, never the control-plane work directory.
+		dataDir = ""
+		artifact = isolatedTaskArtifactSpec()
+	}
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir)
+	return body + artifact + targetVisibleIdentityGuidance()
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -376,9 +405,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
-	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
-	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
 	runProxyAddr := p.proxyAddr
 	scopedEgress, networkRestricted, err := taskScopedEgressForRun(ctx, p.proxyAddr, as, taskID, nil)
 	if err != nil {
@@ -392,9 +418,20 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}()
 		runProxyAddr = scopedEgress.URL()
 	}
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
+	taskDir := ensureRunDir(p.workDir, taskID, mainAgentIntentID)
+	runner := p.commandRunner
+	if runner == nil {
+		runner = DirectWorkerCommandRunner{}
+	}
+	isolationEnabled := runnerUsesIsolatedWorkspace(runner)
+	commandRun := WorkerCommandRun{TaskID: taskID, IntentID: mainAgentIntentID, WorkingDir: taskDir, ProxyAddr: runProxyAddr, ProxyCACert: p.proxyCACert}
+	// 领域规划工具留在控制面；隔离模式只替换文件和命令能力。
+	base := plannerTools(tsx, runner, commandRun)
 	ctx = WithRunInfo(ctx, RunInfo{
 		TaskID: taskID, ExplorationID: explorationID(ts),
-		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: p.proxyCACert,
+		NetworkRestricted: networkRestricted, IsolatedWorkspace: isolationEnabled,
+		EgressProxy: runProxyAddr, EgressCACert: p.proxyCACert,
 	})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
@@ -409,10 +446,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	}
-	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
-	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir)
+	sysBody := plannerSystem(goal, p.workDir, taskDir, isolationEnabled)
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
@@ -435,7 +470,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  !networkRestricted, // WebFetch 的代理失败回退会直连，红队任务改用任务代理校验的 HTTP 工具
+		EnableWebFetch:  allowsLocalWebFetch(networkRestricted, isolationEnabled), // WebFetch 的代理失败回退会直连；隔离任务改由 Runner Bash 发起目标请求
 		WebFetchProxy:   runProxyAddr,
 		WebFetchCACert:  p.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
@@ -448,8 +483,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               proxyEnv(runProxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:            taskDir,                               // 本任务工作目录 <workDir>/tasks/<taskID>
+		BashEnv:               runner.BashEnv(commandRun), // 隔离 Runner 不继承控制面环境变量
+		WorkingDir:            taskDir,                    // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余

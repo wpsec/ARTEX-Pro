@@ -89,6 +89,7 @@ import type {
   SSTask,
   Stats,
   Task,
+  TaskSecurityEvent,
   TaskArchive,
   TaskArchivePage,
   TaskAssetMutation,
@@ -307,6 +308,10 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  taskSecurityEvents: (id: string) =>
+    get<{ events: TaskSecurityEvent[] }>(`/tasks/${encodeURIComponent(id)}/security-events`).then((r) => arr(r.events)),
+  writeTaskReports: (id: string) =>
+    post<{ queued: number; started: number }>(`/tasks/${encodeURIComponent(id)}/report-recovery`),
   createTask: (input: {
     name?: string;
     categoryId?: number;

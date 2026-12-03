@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	runnerpkg "github.com/wpsec/ARTEX-local/runner"
 )
 
 type scriptedLLMProvider struct {
@@ -638,6 +641,62 @@ func TestTaskRuntimeAvailableUnboundRoleFollowsChainThenGlobal(t *testing.T) {
 	task.setLLMState(&profileID, nil, []int64{profileID}, 1, "chain_exhausted", "quota exhausted")
 	if s.taskRuntimeAvailable(task, "worker") {
 		t.Fatal("exhausted chain must not fall back to the global provider")
+	}
+}
+
+func TestTaskRuntimeAvailableAntiHoneypotRequiresDedicatedRunner(t *testing.T) {
+	t.Parallel()
+	task := &Task{ID: "7", AntiHoneypotEnabled: true}
+	s := &Server{m: &Manager{}, workerCommandRunner: agent.HardenedHostWorkerCommandRunner{}, llmOn: true, llmProv: &scriptedLLMProvider{}}
+	if s.taskRuntimeAvailable(task, "worker") {
+		t.Fatal("anti-honeypot task must not run on the control-plane host")
+	}
+	s.workerCommandRunner = &agent.RemoteWorkerCommandRunner{}
+	if !s.taskRuntimeAvailable(task, "worker") {
+		t.Fatal("anti-honeypot task with dedicated runner and provider must be runnable")
+	}
+}
+
+func TestCheckAntiHoneypotRunnerRequiresReadyRemoteEndpoint(t *testing.T) {
+	base := t.TempDir()
+	signer, err := runnerpkg.LoadOrCreateSigner(base+"/control/private.key", base+"/public/runner.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := runnerpkg.HealthResponse{ProtocolVersion: runnerpkg.ProtocolVersion, Ready: true, NonRootRequired: true, ReadOnlyRootRequired: true, RootFilesystemReadOnly: true, WorkspaceReady: true, SandboxSupervisor: true}
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(health)
+	}))
+	defer httpServer.Close()
+	client, err := runnerpkg.NewClient(httpServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := agent.NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{workerCommandRunner: remote}
+	if err := s.checkAntiHoneypotRunner(context.Background()); err != nil {
+		t.Fatalf("ready Runner rejected: %v", err)
+	}
+	health.NonRootRequired = false
+	if err := s.checkAntiHoneypotRunner(context.Background()); err == nil {
+		t.Fatal("Runner without enforced non-root constraint passed preflight")
+	}
+	health.NonRootRequired = true
+	health.RootFilesystemReadOnly = false
+	if err := s.checkAntiHoneypotRunner(context.Background()); err == nil {
+		t.Fatal("Runner with writable root filesystem passed preflight")
+	}
+	health.RootFilesystemReadOnly = true
+	health.SandboxSupervisor = false
+	if err := s.checkAntiHoneypotRunner(context.Background()); err == nil {
+		t.Fatal("standalone Runner passed anti-honeypot preflight")
 	}
 }
 

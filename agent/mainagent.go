@@ -36,6 +36,7 @@ type MainAgent struct {
 	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	commandRunner   WorkerCommandRunner                    // task execution boundary for Bash and scratch files
 }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
@@ -61,7 +62,8 @@ func (m *MainAgent) maxTokens() int {
 }
 
 func NewMainAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *MainAgent {
-	return &MainAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns}
+	return &MainAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns,
+		commandRunner: DirectWorkerCommandRunner{}}
 }
 
 func (m *MainAgent) SetCompactionWindowResolver(fn func() int) { m.windowFn = fn }
@@ -84,6 +86,28 @@ func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
 // tool inject a mid-run course-correction into a running work (nil = tool off).
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
 
+// SetCommandRunner moves task-facing commands and scratch files behind the
+// selected execution boundary. Nil restores the compatibility in-process runner.
+func (m *MainAgent) SetCommandRunner(r WorkerCommandRunner) {
+	if r == nil {
+		r = DirectWorkerCommandRunner{}
+	}
+	m.commandRunner = r
+}
+
+const mainAgentIntentID int64 = 0
+
+func mainAgentTools(tsx *ToolSet, runner WorkerCommandRunner, run WorkerCommandRun) []actool.CoreTool {
+	base := append([]actool.CoreTool{}, tsx.DropCoverageTools(tsx.MainAgentTools())...)
+	defaults := actool.DefaultTools()
+	if !runnerUsesIsolatedWorkspace(runner) {
+		return append(base, defaults...)
+	}
+	base = append(base, toolsExcept(defaults, append([]string{"MultiEdit", "Glob", "Grep", "Bash"}, isolatedRunnerDefaultToolExclusions()...)...)...)
+	base = append(base, runner.FileTools(run)...)
+	return append(base, runner.BashTool(run))
+}
+
 // mainAgentDefaultTmpl is the built-in EDITABLE body (段 [A]) of the main agent
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间
 // 产物输出规约 tail is code-owned (artifactSpec), appended after rendering.
@@ -103,8 +127,15 @@ const mainAgentDefaultTmpl = `你是一个授权渗透测试系统的"主 agent"
 
 不要编造发现；只根据工具返回的真实数据回答。`
 
-func mainAgentSystem(ctx context.Context, goal, dataDir, workDir string) string {
-	system := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()}) + artifactSpec(workDir)
+func mainAgentSystem(ctx context.Context, goal, dataDir, workDir string, isolatedWorkspace bool) string {
+	artifact := artifactSpec(workDir)
+	if isolatedWorkspace {
+		// A task Runner has no access to the control-plane work directory. Keeping
+		// its path out of the prompt also prevents accidental target-side disclosure.
+		dataDir = ""
+		artifact = isolatedTaskArtifactSpec()
+	}
+	system := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()}) + artifact + targetVisibleIdentityGuidance()
 	if deadline, ok := ctx.Deadline(); ok {
 		system += "\n\n当前会话的执行截止时间为 " + deadline.Format(time.RFC3339) + "。到期立即停止调用工具和变更任务。"
 	}
@@ -145,19 +176,25 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals 新增目标 → 给 planner 记一条「人新增了目标：…」触发
 	tsx.SetNotifyHint(notifyHint) // add_hint 新增提示 → 给 planner 记一条「人新增了 N 条战略提示：…」触发
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
-	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
-	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
+	mainDir := ensureRunDir(m.workDir, taskID, mainAgentIntentID)
+	runner := m.commandRunner
+	if runner == nil {
+		runner = DirectWorkerCommandRunner{}
+	}
+	isolationEnabled := runnerUsesIsolatedWorkspace(runner)
+	commandRun := WorkerCommandRun{TaskID: taskID, IntentID: mainAgentIntentID, WorkingDir: mainDir, ProxyAddr: runProxyAddr, ProxyCACert: m.proxyCACert}
+	// 领域工具留在控制面；隔离模式只把文件和命令能力替换为 Runner 实现。
+	base := mainAgentTools(tsx, runner, commandRun)
 	ctx = WithRunInfo(ctx, RunInfo{
 		TaskID: taskID, ExplorationID: explorationID(ts),
-		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: m.proxyCACert,
+		NetworkRestricted: networkRestricted, IsolatedWorkspace: isolationEnabled,
+		EgressProxy: runProxyAddr, EgressCACert: m.proxyCACert,
 	})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
-	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
-	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	sysBody := mainAgentSystem(ctx, goal, m.workDir, mainDir)
+	sysBody := mainAgentSystem(ctx, goal, m.workDir, mainDir, isolationEnabled)
 	if networkRestricted {
 		sysBody += "\n\n【红队专项对话约束】可使用完整工具链，但只能针对已确认的任务资产执行操作；不得把 CDN/WAF/共享入口 IP 当作独立目标，也不得绕过任务出口、拦截规则或 WAF 暂停状态。"
 	}
@@ -170,7 +207,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  !networkRestricted, // WebFetch 的代理失败回退会直连，红队任务改用任务代理校验的 HTTP 工具
+		EnableWebFetch:  allowsLocalWebFetch(networkRestricted, isolationEnabled), // WebFetch 的代理失败回退会直连；隔离任务改由 Runner Bash 发起目标请求
 		WebFetchProxy:   runProxyAddr,
 		WebFetchCACert:  m.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
@@ -183,8 +220,8 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
 		WebSearchProxy:        m.webSearch.Proxy,
-		BashEnv:               proxyEnv(runProxyAddr, m.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:            mainDir,                               // 本任务工作目录 <workDir>/tasks/<taskID>
+		BashEnv:               runner.BashEnv(commandRun), // 隔离 Runner 不继承控制面环境变量
+		WorkingDir:            mainDir,                    // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(mainDir),
 		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
 		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window

@@ -23,6 +23,7 @@ import {
   ArrowUpIcon,
   ChevronRightIcon,
   EyeIcon,
+  FilePenLineIcon,
   FolderInputIcon,
   GripVerticalIcon,
   Loader2Icon,
@@ -566,6 +567,27 @@ export default function TasksPage() {
     [load],
   );
 
+  const writeTaskReports = React.useCallback(
+    async (task: Task) => {
+      try {
+        const result = await api.writeTaskReports(task.id);
+        if (result.started > 0) {
+          toast.success(`任务 #${task.id} 已开始撰写 ${result.started} 份报告`);
+        } else if (result.queued > 0) {
+          toast.info(`任务 #${task.id} 的报告恢复已在等待执行`);
+        } else {
+          toast.info(`任务 #${task.id} 没有需要补写的报告`);
+        }
+      } catch (error) {
+        toast.error(`撰写报告失败：${(error as Error).message}`);
+      } finally {
+        lastRef.current = "";
+        load();
+      }
+    },
+    [load],
+  );
+
   const renameTask = React.useCallback(
     async (task: Task, name: string) => {
       try {
@@ -988,6 +1010,7 @@ export default function TasksPage() {
                       nowSec={task.status === "running" ? nowSec : 0}
                       onDelete={deleteTask}
                       onControl={controlTask}
+                      onWriteReports={writeTaskReports}
                       onRename={renameTask}
                       onTogglePinned={toggleTaskPinned}
                       onArchive={queueTaskArchive}
@@ -1163,6 +1186,7 @@ const TaskRow = React.memo(function TaskRow({
   nowSec,
   onDelete,
   onControl,
+  onWriteReports,
   onRename,
   onTogglePinned,
   onArchive,
@@ -1173,6 +1197,7 @@ const TaskRow = React.memo(function TaskRow({
   nowSec: number;
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
+  onWriteReports: (task: Task) => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
   onArchive: (task: Task) => Promise<void>;
@@ -1196,6 +1221,11 @@ const TaskRow = React.memo(function TaskRow({
           <TaskNameEditor task={task} onRename={onRename} />
           {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
+          {task.anti_honeypot_enabled && (
+            <Badge variant="outline" className="shrink-0" title="反蜜罐任务策略快照">
+              反蜜罐
+            </Badge>
+          )}
         </div>
       </TableCell>
       <TableCell className="text-muted-foreground max-w-40">
@@ -1291,6 +1321,7 @@ const TaskRow = React.memo(function TaskRow({
             </Link>
           </Button>
           <TaskControlButton task={task} onControl={onControl} />
+          <TaskReportAction task={task} onWriteReports={onWriteReports} />
           <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
           <TaskArchiveAction task={task} onArchive={onArchive} />
           <DeleteTaskDialog task={task} onDelete={onDelete} />
@@ -1422,6 +1453,37 @@ function TaskPinAction({ task, onTogglePinned }: { task: Task; onTogglePinned: (
       }}
     >
       {taskPinIcon(pinning, pinned)}
+    </Button>
+  );
+}
+
+function manualReportRecoveryReason(task: Task): string | null {
+  if (task.run_window) return "定时任务会自动撰写报告";
+  if (task.status !== "paused") return "暂停普通任务后可撰写报告";
+  return null;
+}
+
+function TaskReportAction({ task, onWriteReports }: { task: Task; onWriteReports: (task: Task) => Promise<void> }) {
+  const [pending, setPending] = React.useState(false);
+  const blockedReason = manualReportRecoveryReason(task);
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      disabled={pending || !!blockedReason}
+      aria-label={`撰写任务 #${task.id} 的报告`}
+      title={blockedReason ?? "撰写报告"}
+      onClick={async () => {
+        setPending(true);
+        try {
+          await onWriteReports(task);
+        } finally {
+          setPending(false);
+        }
+      }}
+    >
+      {pending ? <Loader2Icon className="animate-spin" /> : <FilePenLineIcon />}
     </Button>
   );
 }

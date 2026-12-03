@@ -21,6 +21,7 @@ type RunInfo struct {
 	IntentID          int64  // worker's intent node; 0 for planner/mainagent/chat
 	SessionID         string // chat conversation id; empty for task runs
 	NetworkRestricted bool
+	IsolatedWorkspace bool
 	EgressProxy       string
 	EgressCACert      string
 }

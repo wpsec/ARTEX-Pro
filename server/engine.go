@@ -159,6 +159,9 @@ type Engine struct {
 	// such as the main Agent. Server wires it during startup; Engine keeps a safe
 	// fallback for focused tests that construct it directly.
 	pauseLLM func(t *Task, errorKind string) bool
+	// runnerTaskClose destroys the remote task boundary after a terminal state or
+	// critical signal. It is configured once during Server startup.
+	runnerTaskClose func(taskID int64)
 }
 
 type taskRuntime struct {
@@ -504,6 +507,9 @@ func (e *Engine) StopTask(taskID string) {
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+	if numericID, err := strconv.ParseInt(taskID, 10, 64); err == nil && numericID > 0 {
+		e.closeRunnerTask(numericID)
+	}
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -633,6 +639,14 @@ func NewEngine(m *Manager) *Engine {
 // during startup before task runtimes are restored.
 func (e *Engine) SetLLMPauseHandler(fn func(t *Task, errorKind string) bool) {
 	e.pauseLLM = fn
+}
+
+func (e *Engine) SetRunnerTaskCloser(fn func(taskID int64)) { e.runnerTaskClose = fn }
+
+func (e *Engine) closeRunnerTask(taskID int64) {
+	if taskID > 0 && e.runnerTaskClose != nil {
+		e.runnerTaskClose(taskID)
+	}
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -1120,6 +1134,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				} else if won {
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
+					if taskID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
+						e.closeRunnerTask(taskID)
+					}
 				}
 			}
 			return // goalless 分支永不进入 planner.Plan
@@ -1171,6 +1188,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
 				// 归为 stopped(而非 blocked)。
 				e.cancelExec(t.ID, agent.AbortGoalMet)
+				e.closeRunnerTask(taskIDInt)
 			}
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)

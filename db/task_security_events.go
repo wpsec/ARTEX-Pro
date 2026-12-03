@@ -1,0 +1,139 @@
+package db
+
+import (
+	"database/sql"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	// SecurityEventRunnerIntegrity indicates the disposable runner observed a
+	// boundary or self-integrity anomaly. It is deliberately broad until the
+	// runner protocol has stable, separately versioned classifiers.
+	SecurityEventRunnerIntegrity = "runner_integrity"
+	maxSecurityEventSource       = 80
+	maxSecurityEventType         = 80
+	maxSecurityEventDetail       = 640
+	maxTaskSecurityEvents        = 100
+)
+
+var securityEventLabel = regexp.MustCompile(`^[A-Za-z0-9._:=/-]*$`)
+
+// TaskSecurityEvent is a classified task-level security event. Detail is a
+// short, non-sensitive classifier result; it must never contain tool output,
+// environment variables, request headers, or target response bodies.
+type TaskSecurityEvent struct {
+	ID        int64     `json:"id"`
+	TaskID    int64     `json:"task_id"`
+	IntentID  *int64    `json:"intent_id,omitempty"`
+	Source    string    `json:"source"`
+	EventType string    `json:"event_type"`
+	Severity  string    `json:"severity"`
+	Detail    string    `json:"detail,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// TaskSecurityEventInput is intentionally small because it crosses an
+// execution-boundary audit path. Callers pass classifier labels, not raw data.
+type TaskSecurityEventInput struct {
+	TaskID    int64
+	IntentID  int64
+	Source    string
+	EventType string
+	Severity  string
+	Detail    string
+}
+
+func normalizeSecurityEventText(value string, max int) string {
+	value = strings.TrimSpace(strings.ToValidUTF8(value, ""))
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
+	}
+	return string(runes[:max])
+}
+
+func validateTaskSecurityEvent(input TaskSecurityEventInput) (TaskSecurityEventInput, error) {
+	if input.TaskID <= 0 {
+		return TaskSecurityEventInput{}, fmt.Errorf("task id must be positive")
+	}
+	if input.IntentID < 0 {
+		return TaskSecurityEventInput{}, fmt.Errorf("intent id must not be negative")
+	}
+	input.Source = normalizeSecurityEventText(input.Source, maxSecurityEventSource)
+	input.EventType = normalizeSecurityEventText(input.EventType, maxSecurityEventType)
+	input.Severity = normalizeSecurityEventText(input.Severity, 16)
+	input.Detail = normalizeSecurityEventText(input.Detail, maxSecurityEventDetail)
+	if input.Source == "" {
+		return TaskSecurityEventInput{}, fmt.Errorf("security event source is required")
+	}
+	if input.EventType == "" {
+		return TaskSecurityEventInput{}, fmt.Errorf("security event type is required")
+	}
+	if !securityEventLabel.MatchString(input.Source) || !securityEventLabel.MatchString(input.EventType) ||
+		(input.Detail != "" && !securityEventLabel.MatchString(input.Detail)) {
+		return TaskSecurityEventInput{}, fmt.Errorf("security event fields must be classifier labels")
+	}
+	if input.Severity != "info" && input.Severity != "warning" && input.Severity != "critical" {
+		return TaskSecurityEventInput{}, fmt.Errorf("invalid security event severity")
+	}
+	return input, nil
+}
+
+func scanTaskSecurityEvent(sc interface{ Scan(...any) error }) (*TaskSecurityEvent, error) {
+	var event TaskSecurityEvent
+	var intentID sql.NullInt64
+	if err := sc.Scan(&event.ID, &event.TaskID, &intentID, &event.Source, &event.EventType, &event.Severity, &event.Detail, &event.CreatedAt); err != nil {
+		return nil, err
+	}
+	if intentID.Valid {
+		event.IntentID = &intentID.Int64
+	}
+	return &event, nil
+}
+
+// AppendTaskSecurityEvent stores a classified security event. It intentionally
+// accepts no arbitrary metadata so a compromised runner cannot turn the audit
+// table into a second channel for secrets or target data.
+func (d *DB) AppendTaskSecurityEvent(input TaskSecurityEventInput) (*TaskSecurityEvent, error) {
+	input, err := validateTaskSecurityEvent(input)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskSecurityEvent(d.QueryRow(`
+	INSERT INTO task_security_events(task_id, intent_id, source, event_type, severity, detail)
+	VALUES ($1, NULLIF($2, 0), $3, $4, $5, $6)
+	RETURNING id, task_id, intent_id, source, event_type, severity, detail, created_at`,
+		input.TaskID, input.IntentID, input.Source, input.EventType, input.Severity, input.Detail))
+}
+
+// ListTaskSecurityEvents returns the newest classified events for one task.
+func (d *DB) ListTaskSecurityEvents(taskID int64, limit int) ([]*TaskSecurityEvent, error) {
+	if taskID <= 0 {
+		return nil, fmt.Errorf("task id must be positive")
+	}
+	if limit <= 0 || limit > maxTaskSecurityEvents {
+		limit = maxTaskSecurityEvents
+	}
+	rows, err := d.Query(`
+	SELECT id, task_id, intent_id, source, event_type, severity, detail, created_at
+	FROM task_security_events
+	WHERE task_id=$1
+	ORDER BY created_at DESC, id DESC
+	LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := make([]*TaskSecurityEvent, 0)
+	for rows.Next() {
+		event, err := scanTaskSecurityEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, rows.Err()
+}

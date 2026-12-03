@@ -38,6 +38,10 @@ import (
 // Defaults to "dev" for local builds. Exposed to the frontend via GET /api/health.
 var BuildVersion = "dev"
 
+const antiHoneypotRunnerCheckTimeout = 3 * time.Second
+
+var errAntiHoneypotRunnerUnavailable = errors.New("反蜜罐 Runner 未就绪")
+
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
@@ -64,6 +68,9 @@ type Server struct {
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
+	// antiHoneypotMu serializes the policy switch with task creation. A task must
+	// never snapshot the enabled policy after its runner readiness check was skipped.
+	antiHoneypotMu sync.Mutex
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -129,6 +136,10 @@ type Server struct {
 	// the persisted current profile at every new LLM call.
 	taskAgentMu sync.Mutex
 	taskAgents  map[string]*taskAgentBundle
+	// workerCommandRunner is installed only when the deployment configured a
+	// dedicated Runner endpoint. It is immutable after startup so a task's saved
+	// anti-honeypot policy cannot switch execution boundaries mid-run.
+	workerCommandRunner agent.WorkerCommandRunner
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
@@ -155,9 +166,62 @@ type triggeredRun struct {
 	taskGoal    string  // 任务目标(任务级,同任务相同);合并时只渲染一次
 	mergeable   bool    // true for finding/goal event triggers (merge by taskID)
 	dispatchIDs []int64 // 空值表示内部/兼容触发；非空时原子确认对应持久化投递
+	afterRun    func()  // 非合并内部任务的收尾；用于核验报告恢复是否真正落库
+}
+
+// ServerOptions holds deployment-level integrations that are intentionally not
+// configurable per task from the UI.
+type ServerOptions struct {
+	WorkerCommandRunner agent.WorkerCommandRunner
+}
+
+func (s *Server) antiHoneypotRunnerAvailable() bool {
+	return agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner)
+}
+
+func (s *Server) checkAntiHoneypotRunner(ctx context.Context) error {
+	if !s.antiHoneypotRunnerAvailable() {
+		return errors.New("专用 Worker Runner 未配置")
+	}
+	checker, ok := s.workerCommandRunner.(agent.DedicatedWorkerRunnerHealthChecker)
+	if !ok {
+		return errors.New("专用 Worker Runner 不支持健康校验")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, antiHoneypotRunnerCheckTimeout)
+	defer cancel()
+	if err := checker.CheckDedicatedRunner(checkCtx); err != nil {
+		return fmt.Errorf("专用 Worker Runner 未就绪: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) createTaskWithOptions(ctx context.Context, description, goal string, opts db.TaskCreateOptions) (*Task, error) {
+	s.antiHoneypotMu.Lock()
+	defer s.antiHoneypotMu.Unlock()
+	if s.m.AntiHoneypotEnabled() {
+		if err := s.checkAntiHoneypotRunner(ctx); err != nil {
+			return nil, fmt.Errorf("%w: %v", errAntiHoneypotRunnerUnavailable, err)
+		}
+	}
+	return s.m.CreateTaskWithOptions(description, goal, opts)
+}
+
+func (s *Server) setAntiHoneypotEnabled(ctx context.Context, enabled bool) error {
+	s.antiHoneypotMu.Lock()
+	defer s.antiHoneypotMu.Unlock()
+	if enabled {
+		if err := s.checkAntiHoneypotRunner(ctx); err != nil {
+			return err
+		}
+	}
+	return s.m.pg.SetBool(settingAntiHoneypotEnabled, enabled)
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+	return NewWithOptions(ctx, m, skillDir, dataDir, keyDir, ServerOptions{})
+}
+
+func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string, options ServerOptions) *Server {
 	ctx, cancel := context.WithCancel(ctx)
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
@@ -165,7 +229,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, skillDir: skillDir, jwtKey: key,
-		jwtKeyPath: filepath.Join(keyDir, jwtKeyFilename), chatBusy: map[string]bool{}, conversationDeleting: map[string]bool{},
+		workerCommandRunner: options.WorkerCommandRunner,
+		jwtKeyPath:          filepath.Join(keyDir, jwtKeyFilename), chatBusy: map[string]bool{}, conversationDeleting: map[string]bool{},
 		conversationFileOps: map[string]int{},
 		chatCancel:          map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
@@ -188,6 +253,35 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	seedInstalledSkillVisibility(m.pg, skillDir)
 	s.initSideQuestions()
 	s.engine.SetLLMPauseHandler(s.pauseTaskForLLM)
+	if reporter, ok := options.WorkerCommandRunner.(agent.RunnerIntegritySignalReporter); ok {
+		reporter.SetRunnerIntegritySignalHandler(func(signal agent.RunnerIntegritySignal) {
+			task, found := s.m.Task(strconv.FormatInt(signal.TaskID, 10))
+			if !found || !validRunnerIntegritySignal(signal) {
+				log.Printf("[runner] 忽略无效完整性事件：task=%d type=%q", signal.TaskID, signal.EventType)
+				return
+			}
+			if err := s.engine.TripHoneypot(task, signal.IntentID, "worker_runner", signal.EventType, signal.Detail); err != nil {
+				log.Printf("[runner] 任务 %d 完整性事件处置失败: %v", signal.TaskID, err)
+			}
+		})
+	}
+	if closer, ok := options.WorkerCommandRunner.(agent.TaskCommandCloser); ok {
+		s.engine.SetRunnerTaskCloser(func(taskID int64) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := closer.CloseTask(ctx, taskID); err != nil {
+				log.Printf("[runner] 销毁任务 %d 的 scratch 失败: %v", taskID, err)
+			}
+		})
+	} else if revoker, ok := options.WorkerCommandRunner.(agent.TaskCommandRevoker); ok {
+		s.engine.SetRunnerTaskCloser(func(taskID int64) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := revoker.RevokeTask(ctx, taskID); err != nil {
+				log.Printf("[runner] 撤销任务 %d 的能力失败: %v", taskID, err)
+			}
+		})
+	}
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -304,6 +398,22 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
+}
+
+func validRunnerIntegritySignal(signal agent.RunnerIntegritySignal) bool {
+	if signal.TaskID <= 0 || signal.IntentID < 0 {
+		return false
+	}
+	switch signal.EventType {
+	case "runner_uid_invalid":
+		return signal.Detail == "classification=effective_uid_root"
+	case "runner_workspace_invalid":
+		return signal.Detail == "classification=workspace_unavailable" || signal.Detail == "classification=workspace_not_directory"
+	case "runner_workspace_symlink":
+		return signal.Detail == "classification=workspace_symlink"
+	default:
+		return false
+	}
 }
 
 // Restored deadline and worker loops must inherit the same context as new tasks,
@@ -744,6 +854,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
+	mux.HandleFunc("GET /api/tasks/{id}/security-events", s.taskSecurityEvents)
+	mux.HandleFunc("POST /api/tasks/{id}/report-recovery", s.writeTaskReports)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules", s.taskInterceptCreateRule)
@@ -1707,7 +1819,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务级拦截规则无效："+err.Error())
 		return
 	}
-	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
+	t, err := s.createTaskWithOptions(r.Context(), req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
@@ -1719,6 +1831,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		CyberspaceAuthorizationScopes:    req.CyberspaceAuthorizationScopes,
 	})
 	if err != nil {
+		if errors.Is(err, errAntiHoneypotRunnerUnavailable) {
+			writeErr(w, http.StatusServiceUnavailable, "反蜜罐 Runner 未就绪，拒绝创建任务："+err.Error())
+			return
+		}
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
 			writeErr(w, 400, "任务分类不存在或无效")
 			return
@@ -3548,6 +3664,9 @@ func (s *Server) settingsPayload() map[string]any {
 		// 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent 由 noa
 		// 接管上下文压缩,取代内置 compaction;每 run 读一次,对之后启动的 run 生效。
 		"noa_compaction": s.m.NoaCompactionEnabled(),
+		// 反蜜罐只决定后续新建任务的策略快照；不会重启或重配正在运行的任务。
+		"anti_honeypot_enabled":          s.m.AntiHoneypotEnabled(),
+		"anti_honeypot_runner_available": s.antiHoneypotRunnerAvailable(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
@@ -3620,6 +3739,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
 		// 实验功能:noa 上下文压缩开关(默认关);每 run 读,对之后启动的 run 生效,无需重建 agent。
 		NoaCompaction *bool `json:"noa_compaction"`
+		// 反蜜罐是新建任务的默认执行策略；创建后保存为任务快照。
+		AntiHoneypotEnabled *bool `json:"anti_honeypot_enabled"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -3645,6 +3766,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.NoaCompaction != nil {
 		// 每 run 读的解析器,切换即时对之后启动的 run 生效,无需 applyLLM 重建。
 		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AntiHoneypotEnabled != nil {
+		if err := s.setAntiHoneypotEnabled(r.Context(), *req.AntiHoneypotEnabled); err != nil {
+			if *req.AntiHoneypotEnabled {
+				writeErr(w, http.StatusServiceUnavailable, "反蜜罐需要就绪的专用 Worker Runner："+err.Error())
+				return
+			}
 			writeErr(w, 500, err.Error())
 			return
 		}

@@ -59,6 +59,7 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	AntiHoneypotEnabled  bool                   `json:"anti_honeypot_enabled"`  // 反蜜罐策略快照(创建时定)
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -284,6 +285,8 @@ const (
 	// agent(planner/worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction。
 	// 每 run 读一次,切换只影响之后启动的 run。
 	settingNoaCompaction = "noa_compaction"
+	// 反蜜罐只作为新建任务的默认策略。创建后保存到 tasks，不能在运行中切换。
+	settingAntiHoneypotEnabled = "anti_honeypot_enabled"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend borrows the active LLM profile instead of its own
@@ -513,6 +516,12 @@ func (m *Manager) NoaCompactionEnabled() bool {
 // the resolver reads it per run, so no rebuild is needed.
 func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
+}
+
+// AntiHoneypotEnabled returns the operator-selected default for newly created
+// tasks. Existing tasks use their persisted execution-policy snapshot.
+func (m *Manager) AntiHoneypotEnabled() bool {
+	return m.pg.GetBool(settingAntiHoneypotEnabled, false)
 }
 
 // LLMPoolEnabled reports whether LLM failover ("轮询") is on (默认关；
@@ -894,7 +903,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
+		CoverageEnabled: pt.CoverageEnabled, AntiHoneypotEnabled: pt.AntiHoneypotEnabled,
 		runWindow:       newTaskRunWindowState(pt.RunWindow, pt.RunWindowRevision),
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
@@ -944,6 +953,9 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if opts.CyberspaceProviderIDs == nil {
 		opts.CyberspaceProviderIDs = []string{}
 	}
+	// Capture the default once so a runtime settings change never mutates an
+	// in-progress task's execution boundary or invalidates collected evidence.
+	opts.AntiHoneypotEnabled = m.AntiHoneypotEnabled()
 	if len(opts.CompanyIDs) > 0 {
 		m.companyMu.Lock()
 		defer m.companyMu.Unlock()

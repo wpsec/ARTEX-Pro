@@ -13,18 +13,21 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/config"
+	"github.com/wpsec/ARTEX-local/runner"
+	"github.com/wpsec/ARTEX-local/sandbox"
 	"github.com/wpsec/ARTEX-local/selfupdate"
 	"github.com/wpsec/ARTEX-local/server"
 )
 
 // version is the build version, injected at release time via
 // -ldflags "-X main.version=<tag>". Defaults to the current project version for manual builds.
-var version = "0.3.20"
+var version = "0.3.21"
 
 const banner = `
     _    ____ _____ _______  __
@@ -52,11 +55,48 @@ func main() {
 
 func run() int {
 	var (
-		addr    = flag.String("addr", ":8787", "HTTP listen address")
-		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
-		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		addr             = flag.String("addr", ":8787", "HTTP listen address")
+		dataDir          = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
+		proxy            = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		runnerMode       = flag.Bool("runner", false, "run the isolated Worker Runner service")
+		runnerAddr       = flag.String("runner-addr", "127.0.0.1:8790", "isolated Worker Runner listen address")
+		runnerPublicKey  = flag.String("runner-public-key", "", "Runner capability public-key file")
+		runnerWorkspace  = flag.String("runner-workspace", "/workspace", "isolated Worker Runner scratch root")
+		runnerProxy      = flag.String("runner-proxy", "", "egress proxy reachable from the Worker Runner")
+		runnerProxyCA    = flag.String("runner-proxy-ca", "", "CA certificate path inside the Worker Runner")
+		runnerSkillsDir  = flag.String("runner-skills-dir", "", "read-only skills snapshot path inside the Worker Runner")
+		runnerURL        = flag.String("runner-url", strings.TrimSpace(os.Getenv("ARTEX_RUNNER_URL")), "dedicated Worker Runner endpoint")
+		runnerPublicOut  = flag.String("runner-public-key-out", strings.TrimSpace(os.Getenv("ARTEX_RUNNER_PUBLIC_KEY")), "public-key path shared read-only with Worker Runner")
+		sandboxMode      = flag.Bool("sandbox-supervisor", false, "run the disposable Worker Sandbox Supervisor")
+		sandboxAddr      = flag.String("sandbox-addr", "127.0.0.1:8791", "Sandbox Supervisor listen address")
+		sandboxInstance  = flag.String("sandbox-instance", "artex-supervisor", "unique Sandbox Supervisor instance name on this Docker host")
+		sandboxPublicKey = flag.String("sandbox-public-key", "", "capability public-key file shared read-only with Sandbox Supervisor")
+		sandboxImage     = flag.String("sandbox-image", "", "digest-pinned Worker Runner image for Sandbox Supervisor")
+		sandboxNetwork   = flag.String("sandbox-network", "", "egress-enforced Docker network for task sandboxes")
+		sandboxProxy     = flag.String("sandbox-egress-proxy", "", "egress proxy URL reachable from task sandboxes")
+		sandboxProxyCA   = flag.String("sandbox-egress-proxy-ca", "", "public egress proxy CA file on the Supervisor host")
+		sandboxSkills    = flag.String("sandbox-skills-source", "", "read-only source skills directory copied per task sandbox")
+		sandboxSkillRoot = flag.String("sandbox-skills-snapshot-root", "", "Supervisor-owned root for per-task skills snapshots")
+		sandboxCPU       = flag.String("sandbox-cpus", "1.0", "CPU limit per task sandbox")
+		sandboxMemory    = flag.String("sandbox-memory", "1g", "memory limit per task sandbox")
+		sandboxPIDs      = flag.Int("sandbox-pids", 256, "process limit per task sandbox")
 	)
 	flag.Parse()
+	if *runnerMode && *sandboxMode {
+		log.Printf("[sandbox] -runner and -sandbox-supervisor cannot run in one process")
+		return 1
+	}
+	if *runnerMode {
+		return runWorkerRunner(*runnerAddr, *runnerPublicKey, *runnerWorkspace, *runnerProxy, *runnerProxyCA, *runnerSkillsDir)
+	}
+	if *sandboxMode {
+		return runSandboxSupervisor(*sandboxAddr, sandbox.Config{
+			Instance: *sandboxInstance, Image: *sandboxImage, Network: *sandboxNetwork, PublicKeyPath: *sandboxPublicKey,
+			EgressProxyURL: *sandboxProxy, EgressProxyCAPath: *sandboxProxyCA,
+			SkillsSourcePath: *sandboxSkills, SkillsSnapshotRoot: *sandboxSkillRoot,
+			CPU: *sandboxCPU, Memory: *sandboxMemory, PIDs: *sandboxPIDs,
+		})
+	}
 
 	// hand the build version to the server package so GET /api/health can report it
 	// to the frontend top bar.
@@ -141,7 +181,32 @@ func run() int {
 		skillDir = abs
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
-	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
+	var serverOptions server.ServerOptions
+	if strings.TrimSpace(*runnerURL) != "" {
+		publicPath := strings.TrimSpace(*runnerPublicOut)
+		if publicPath == "" {
+			log.Printf("[runner] 未配置 -runner-public-key-out，拒绝启用远程 Runner")
+			return 1
+		}
+		signer, signErr := runner.LoadOrCreateSigner(filepath.Join(*dataDir, "runner", "command.ed25519"), publicPath)
+		if signErr != nil {
+			log.Printf("[runner] 初始化能力签名器失败: %v", signErr)
+			return 1
+		}
+		client, clientErr := runner.NewClient(*runnerURL, signer)
+		if clientErr != nil {
+			log.Printf("[runner] 远程 Runner 配置无效: %v", clientErr)
+			return 1
+		}
+		remote, remoteErr := agent.NewRemoteWorkerCommandRunner(client)
+		if remoteErr != nil {
+			log.Printf("[runner] 初始化远程 Worker Runner 失败: %v", remoteErr)
+			return 1
+		}
+		serverOptions.WorkerCommandRunner = remote
+		log.Printf("[runner] 已配置专用 Worker Runner: %s", *runnerURL)
+	}
+	srv := server.NewWithOptions(ctx, mgr, skillDir, *dataDir, config.BaseDir(), serverOptions)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

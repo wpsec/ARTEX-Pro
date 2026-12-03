@@ -52,9 +52,10 @@ type Engine struct {
 }
 
 const (
-	cooldown    = 5 * time.Minute
-	httpTimeout = 12 * time.Second
-	queueSize   = 1024
+	cooldown            = 5 * time.Minute
+	httpTimeout         = 12 * time.Second
+	queueSize           = 1024
+	enrichmentUserAgent = "assessment-probe/1.0"
 )
 
 // New builds the engine. proxy() returns the recording-proxy address to route HTTP
@@ -242,11 +243,10 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	if host == "" {
 		return
 	}
-	req, err := http.NewRequest("GET", rawURL, nil)
+	req, err := enrichmentRequest(rawURL)
 	if err != nil {
 		return
 	}
-	req.Header.Set("User-Agent", "artex-enrich/1.0")
 	resp, err := e.client.Do(req)
 	if err != nil {
 		return
@@ -262,6 +262,15 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 		ContentLength: &bodyLen,
 		PageTitle:     title,
 	})
+}
+
+func enrichmentRequest(rawURL string) (*http.Request, error) {
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", enrichmentUserAgent)
+	return req, nil
 }
 
 func extractTitle(body []byte) string {
