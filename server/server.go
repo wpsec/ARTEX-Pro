@@ -3709,7 +3709,7 @@ func (s *Server) honeypotAvoidanceMetrics() map[string]any {
 	payload := map[string]any{
 		"available":                 false,
 		"active_runners":            0,
-		"queued_tasks":              0,
+		"queued_tasks":              int64(0),
 		"oldest_queue_wait_seconds": 0,
 		"network_denied_count":      int64(0),
 		"circuit_breaker_count":     int64(0),
@@ -3719,20 +3719,10 @@ func (s *Server) honeypotAvoidanceMetrics() map[string]any {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return payload
 	}
-	if tasks, err := s.m.pg.ListTasks(); err == nil {
-		now := time.Now()
-		var oldest time.Time
-		for _, task := range tasks {
-			if task == nil || !task.AntiHoneypotEnabled || !task.Queued {
-				continue
-			}
-			payload["queued_tasks"] = payload["queued_tasks"].(int) + 1
-			if task.QueuedAt != nil && (oldest.IsZero() || task.QueuedAt.Before(oldest)) {
-				oldest = *task.QueuedAt
-			}
-		}
+	if queued, oldest, err := s.m.pg.SandboxQueueStats(); err == nil {
+		payload["queued_tasks"] = queued
 		if !oldest.IsZero() {
-			wait := int(now.Sub(oldest).Seconds())
+			wait := int(time.Since(oldest).Seconds())
 			if wait > 0 {
 				payload["oldest_queue_wait_seconds"] = wait
 			}

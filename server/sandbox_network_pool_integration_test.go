@@ -13,20 +13,26 @@ import (
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
-func TestSandboxNetworkPoolPolicyPostgresIntegration(t *testing.T) {
+func openSandboxIntegrationDB(t *testing.T) *db.DB {
+	t.Helper()
 	dsn := os.Getenv("ARTEX_TEST_PG_DSN")
 	if dsn == "" {
 		t.Skip("isolated PostgreSQL test DSN is not configured")
 	}
 	u, err := url.Parse(dsn)
 	if err != nil || u.Hostname() != "127.0.0.1" || strings.TrimPrefix(u.Path, "/") != "artex_network_pool_test" {
-		t.Fatal("network pool integration requires the dedicated loopback test database")
+		t.Fatal("sandbox integration requires the dedicated loopback test database")
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pg.Close()
+	t.Cleanup(func() { _ = pg.Close() })
+	return pg
+}
+
+func TestSandboxNetworkPoolPolicyPostgresIntegration(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
 	allowed, err := pg.CreateTask("fixture", "fixture", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

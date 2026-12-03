@@ -343,10 +343,11 @@ func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64, cause string)
 	if err != nil {
 		return err
 	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Waiting for another task's Docker operations must not spend this cleanup budget.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	delete(s.endpoints, taskID)
 	s.pendingCleanup[taskID] = cause
 	id, err := s.findTaskContainer(cleanupCtx, name, taskID)
@@ -385,10 +386,14 @@ func (s *DockerSupervisor) RetryPendingCleanup(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		s.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return errors.Join(append(failures, err)...)
+		}
 		cause, pending := s.pendingCleanup[taskID]
 		if pending {
+			attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			name, err := s.sandboxName(taskID)
 			if err == nil {
 				var id string
@@ -400,6 +405,7 @@ func (s *DockerSupervisor) RetryPendingCleanup(ctx context.Context) error {
 					err = s.destroyTaskContainerLocked(attemptCtx, taskID, id)
 				}
 			}
+			cancel()
 			if err != nil {
 				failures = append(failures, fmt.Errorf("task %d: %w", taskID, err))
 			} else {
@@ -411,7 +417,6 @@ func (s *DockerSupervisor) RetryPendingCleanup(ctx context.Context) error {
 			}
 		}
 		s.mu.Unlock()
-		cancel()
 	}
 	return errors.Join(failures...)
 }
@@ -472,7 +477,6 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closing = true
-	var firstErr error
 	taskIDs := make([]int64, 0, len(s.endpoints))
 	for taskID := range s.endpoints {
 		taskIDs = append(taskIDs, taskID)
@@ -490,7 +494,15 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 		}
 	}
 	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
+	// Keep every Runner out of the routing table even if Docker cleanup fails.
+	clear(s.endpoints)
+	var failures []error
 	for _, taskID := range taskIDs {
+		cause := s.pendingCleanup[taskID]
+		if cause == "" {
+			cause = runner.TaskDestructionCauseSupervisorShutdown
+			s.pendingCleanup[taskID] = cause
+		}
 		name, err := s.sandboxName(taskID)
 		if err == nil {
 			var id string
@@ -502,23 +514,17 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 				err = s.destroyTaskContainerLocked(ctx, taskID, id)
 			}
 		}
-		if err != nil && firstErr == nil {
-			firstErr = err
+		if err != nil {
+			failures = append(failures, fmt.Errorf("task %d: %w", taskID, err))
+			continue
 		}
-		if err == nil {
-			cause := s.pendingCleanup[taskID]
-			if cause == "" {
-				cause = runner.TaskDestructionCauseSupervisorShutdown
-			}
-			s.markDestroyedLocked(taskID, cause)
-			s.pruneDestroyedMetricsLocked()
-			delete(s.endpoints, taskID)
-			delete(s.pendingCleanup, taskID)
-			delete(s.expectedOrphans, taskID)
-			delete(s.knownContainers, taskID)
-		}
+		s.markDestroyedLocked(taskID, cause)
+		s.pruneDestroyedMetricsLocked()
+		delete(s.pendingCleanup, taskID)
+		delete(s.expectedOrphans, taskID)
+		delete(s.knownContainers, taskID)
 	}
-	return firstErr
+	return errors.Join(failures...)
 }
 
 // Ready confirms that the deployment-owned prerequisites needed to create a

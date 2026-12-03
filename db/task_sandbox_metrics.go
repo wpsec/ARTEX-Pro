@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"fmt"
 	"math"
 	"strings"
@@ -141,6 +142,18 @@ func (d *DB) UpsertTaskSandboxMetrics(metrics []TaskSandboxMetricInput) error {
 		return fmt.Errorf("commit sandbox metrics: %w", err)
 	}
 	return nil
+}
+
+// SandboxQueueStats reads the queue aggregates without loading task details or related records.
+func (d *DB) SandboxQueueStats() (int64, time.Time, error) {
+	var count int64
+	var oldest sql.NullTime
+	err := d.QueryRow(`SELECT COUNT(*), MIN(queued_at)
+		FROM tasks WHERE deleted_at IS NULL AND queued AND anti_honeypot_enabled`).Scan(&count, &oldest)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("query sandbox queue stats: %w", err)
+	}
+	return count, oldest.Time, nil
 }
 
 // HoneypotAvoidanceEventCounts returns only fixed event categories from the

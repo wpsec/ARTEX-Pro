@@ -26,6 +26,47 @@ func TestNormalizeTaskSandboxMetricRejectsUnsafeLifecycleData(t *testing.T) {
 	}
 }
 
+func TestSandboxQueueStatsCountsOnlyQueuedIsolationTasks(t *testing.T) {
+	sqlDB, err := sql.Open("pgx", testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	sqlDB.SetMaxOpenConns(1)
+	if err := sqlDB.PingContext(t.Context()); err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	if _, err := sqlDB.Exec(`CREATE TEMP TABLE tasks (
+		queued BOOLEAN, anti_honeypot_enabled BOOLEAN, queued_at TIMESTAMPTZ, deleted_at TIMESTAMPTZ
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	d := &DB{sqlDB}
+	check := func(wantCount int64, wantOldest time.Time) {
+		t.Helper()
+		count, oldest, err := d.SandboxQueueStats()
+		if err != nil || count != wantCount || !oldest.Equal(wantOldest) {
+			t.Fatalf("queue stats = (%d, %v, %v), want (%d, %v, nil)", count, oldest, err, wantCount, wantOldest)
+		}
+	}
+	check(0, time.Time{})
+	if _, err := sqlDB.Exec(`INSERT INTO tasks VALUES (TRUE, TRUE, NULL, NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	check(1, time.Time{})
+	oldest := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := sqlDB.Exec(`INSERT INTO tasks VALUES
+		(TRUE, TRUE, $1::timestamptz, NULL),
+		(TRUE, TRUE, $1::timestamptz + INTERVAL '1 minute', NULL),
+		(TRUE, FALSE, $1::timestamptz - INTERVAL '1 hour', NULL),
+		(TRUE, NULL, $1::timestamptz - INTERVAL '1 hour', NULL),
+		(FALSE, TRUE, $1::timestamptz - INTERVAL '1 hour', NULL),
+		(TRUE, TRUE, $1::timestamptz - INTERVAL '1 hour', $1::timestamptz)`, oldest); err != nil {
+		t.Fatal(err)
+	}
+	check(3, oldest)
+}
+
 func TestUpsertTaskSandboxMetricsNewLifecycleAndOutOfOrderSamples(t *testing.T) {
 	sqlDB, err := sql.Open("pgx", testDSN(t))
 	if err != nil {

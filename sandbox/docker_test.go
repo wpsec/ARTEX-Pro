@@ -27,7 +27,8 @@ type fakeCommandRunner struct {
 }
 
 type contextCheckingCommandRunner struct {
-	calls []commandCall
+	calls    []commandCall
+	deadline time.Time
 }
 
 func (f *contextCheckingCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -36,6 +37,7 @@ func (f *contextCheckingCommandRunner) Run(ctx context.Context, name string, arg
 		return nil, err
 	}
 	if args[0] == "container" {
+		f.deadline, _ = ctx.Deadline()
 		return []byte("runner-42-id|worker-runner|artex-supervisor|42"), nil
 	}
 	return nil, nil
@@ -455,6 +457,32 @@ func TestDockerSupervisorStopCleansUpAfterCallerCancellation(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorStopStartsCleanupTimeoutAfterLock(t *testing.T) {
+	fake := &contextCheckingCommandRunner{}
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.mu.Lock()
+	started := make(chan struct{})
+	stopped := make(chan error, 1)
+	go func() {
+		close(started)
+		stopped <- supervisor.Stop(t.Context(), 42, runner.TaskDestructionCauseClosed)
+	}()
+	<-started
+	// Give Stop time to wait behind an operation for a different task.
+	time.Sleep(50 * time.Millisecond)
+	releasedAt := time.Now()
+	supervisor.mu.Unlock()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if want := releasedAt.Add(10 * time.Second); fake.deadline.Before(want) {
+		t.Fatalf("cleanup deadline = %v, want at or after %v", fake.deadline, want)
+	}
+}
+
 func TestDockerSupervisorDisconnectUsesIndependentContext(t *testing.T) {
 	fake := &contextCheckingCommandRunner{}
 	egress := &recordingEgressAdmin{err: context.DeadlineExceeded}
@@ -713,6 +741,42 @@ func TestDockerSupervisorCloseRemovesOnlyTrackedTaskSandboxes(t *testing.T) {
 	}
 	if len(supervisor.endpoints) != 0 {
 		t.Fatalf("tracked endpoints remain: %#v", supervisor.endpoints)
+	}
+}
+
+func TestDockerSupervisorCloseKeepsFailedCleanupPending(t *testing.T) {
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		if args[0] == "container" {
+			taskID := strings.TrimPrefix(args[len(args)-1], "artex-sandbox-artex-supervisor-")
+			return []byte("runner-" + taskID + "-id|worker-runner|artex-supervisor|" + taskID), nil
+		}
+		return nil, nil
+	}}
+	supervisor, err := newDockerSupervisorWithEgress(testConfig(), fake, selectiveEgressAdmin{failingTask: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.endpoints[7] = "http://172.20.0.7:8790"
+	supervisor.knownContainers[7] = "runner-7-id"
+	supervisor.knownContainers[42] = "runner-42-id"
+	if err := supervisor.Close(t.Context()); err == nil {
+		t.Fatal("expected cleanup failure")
+	}
+	if endpoint, found, err := supervisor.Lookup(t.Context(), 7); err != nil || found || endpoint != "" {
+		t.Fatalf("failed cleanup left a routable Runner: endpoint=%q found=%v err=%v", endpoint, found, err)
+	}
+	if cause := supervisor.pendingCleanup[7]; cause != runner.TaskDestructionCauseSupervisorShutdown {
+		t.Fatalf("pending cleanup cause = %q", cause)
+	}
+	if supervisor.knownContainers[7] != "runner-7-id" || supervisor.knownContainers[42] != "" {
+		t.Fatalf("tracked containers after partial cleanup: %v", supervisor.knownContainers)
+	}
+	supervisor.egress = fakeEgressAdmin{}
+	if err := supervisor.RetryPendingCleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if supervisor.knownContainers[7] != "" || supervisor.pendingCleanup[7] != "" {
+		t.Fatal("successful retry left cleanup state")
 	}
 }
 
