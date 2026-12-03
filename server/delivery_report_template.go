@@ -10,10 +10,11 @@ import (
 )
 
 var (
-	deliveryNarrativeAnnotation = regexp.MustCompile(`[（(]\s*(?:(?i:seq)\s*[:：]?\s*[0-9]+(?:\s*[-–—]\s*[0-9]+)?|[1-9][0-9]*\s*字节)\s*[）)]`)
-	deliveryEmptyContentNote    = regexp.MustCompile(`[（(]\s*0\s*字节\s*[）)]`)
-	deliveryNarrativeTerms      = strings.NewReplacer("逐字节完全相同", "完全相同", "逐字节相同", "完全相同", "上传腿", "上传步骤", "证据显示", "测试记录显示")
-	deliveryFieldLine           = regexp.MustCompile(`^(?:[-*+]\s+)?(?:\*\*)?([^：:*]+)(?:\*\*)?[：:](?:\*\*)?\s*(.*)$`)
+	deliveryNarrativeAnnotation  = regexp.MustCompile(`[（(]\s*(?:(?i:seq)\s*[:：]?\s*[0-9]+(?:\s*[-–—]\s*[0-9]+)?|[1-9][0-9]*\s*字节)\s*[）)]`)
+	deliveryEmptyContentNote     = regexp.MustCompile(`[（(]\s*0\s*字节\s*[）)]`)
+	deliveryNarrativeTerms       = strings.NewReplacer("逐字节完全相同", "完全相同", "逐字节相同", "完全相同", "上传腿", "上传步骤", "证据显示", "")
+	deliveryNarrativeBoilerplate = regexp.MustCompile(`(?:经|通过)(?:本次)?(?:渗透)?测试(?:发现|验证|确认)[，,:：]\s*|(?:证据|测试记录|测试结果|测试|验证结果)(?:显示|表明)[，,:：]\s*|(?:需要注意的是|综上(?:所述)?)[，,:：]\s*`)
+	deliveryFieldLine            = regexp.MustCompile(`^(?:[-*+]\s+)?(?:\*\*)?([^：:*]+)(?:\*\*)?[：:](?:\*\*)?\s*(.*)$`)
 )
 
 type deliveryField struct {
@@ -162,6 +163,7 @@ func normalizeDeliveryNarrative(report string, inNarrative bool) string {
 		}
 		readable := deliveryEmptyContentNote.ReplaceAllString(line, "（没有内容）")
 		readable = deliveryNarrativeAnnotation.ReplaceAllString(readable, "")
+		readable = deliveryNarrativeBoilerplate.ReplaceAllString(readable, "")
 		readable = deliveryNarrativeTerms.Replace(readable)
 		if readable == line || strings.TrimSpace(readable) == "" {
 			return

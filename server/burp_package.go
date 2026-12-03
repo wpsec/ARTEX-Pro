@@ -27,10 +27,13 @@ type burpPackageExchange struct {
 }
 
 type burpPackageManifest struct {
-	Version         int                       `json:"version"`
-	EvidenceVersion int64                     `json:"evidence_version"`
-	GeneratedAt     time.Time                 `json:"generated_at"`
-	Entries         []burpPackageManifestItem `json:"entries"`
+	Version            int                       `json:"version"`
+	EvidenceVersion    int64                     `json:"evidence_version"`
+	GeneratedAt        time.Time                 `json:"generated_at"`
+	ReproductionReady  bool                      `json:"reproduction_ready"`
+	PrimaryBindingID   int64                     `json:"primary_binding_id,omitempty"`
+	PrimaryRequestFile string                    `json:"primary_request_file,omitempty"`
+	Entries            []burpPackageManifestItem `json:"entries"`
 }
 
 type burpPackageManifestItem struct {
@@ -124,13 +127,15 @@ func buildBurpReproductionArchive(evidenceVersion int64, exchanges []burpPackage
 	if len(exchanges) == 0 {
 		return nil, errors.New("没有绑定的 HTTP 请求证据")
 	}
+	exchanges, reproductionReady := prioritizeBurpProofExchanges(exchanges)
 	var buffer bytes.Buffer
 	archive := zip.NewWriter(&buffer)
 	manifest := burpPackageManifest{
-		Version:         1,
-		EvidenceVersion: evidenceVersion,
-		GeneratedAt:     time.Now().UTC(),
-		Entries:         make([]burpPackageManifestItem, 0, len(exchanges)),
+		Version:           2,
+		EvidenceVersion:   evidenceVersion,
+		GeneratedAt:       time.Now().UTC(),
+		ReproductionReady: reproductionReady,
+		Entries:           make([]burpPackageManifestItem, 0, len(exchanges)),
 	}
 	for index, exchange := range exchanges {
 		request, hostAdded, err := burpReplayRequest(exchange.Binding.Snapshot, exchange.RequestBody)
@@ -166,6 +171,10 @@ func buildBurpReproductionArchive(evidenceVersion int64, exchanges []burpPackage
 			item.CapturedAt = time.Unix(exchange.Binding.Snapshot.CapturedAt, 0).UTC().Format(time.RFC3339)
 		}
 		manifest.Entries = append(manifest.Entries, item)
+		if index == 0 && reproductionReady {
+			manifest.PrimaryBindingID = exchange.Binding.ID
+			manifest.PrimaryRequestFile = requestFile
+		}
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -174,13 +183,7 @@ func buildBurpReproductionArchive(evidenceVersion int64, exchanges []burpPackage
 	if err := writeBurpArchiveFile(archive, "manifest.json", manifestBytes); err != nil {
 		return nil, errors.Join(err, archive.Close())
 	}
-	readme := []byte("ARTEX Burp 复测包\n\n" +
-		"requests/ 下的文件包含完整 HTTP 请求，可逐个复制到 Burp Suite Repeater 后复测。\n" +
-		"请求头与请求正文来自漏洞绑定的 ARTEX 流量证据；请求正文按采集字节保留，Authorization、Cookie、业务参数等值不做脱敏。\n" +
-		"为便于 Burp 重放，包内请求统一使用 CRLF，并按采集正文长度整理 Content-Length；缺失 Host 时从同一条采集 URL 补入。\n" +
-		"responses/ 下是同次采集的响应证据，响应状态行与消息长度按保存的状态码和正文长度整理，供核对使用。\n" +
-		"这些文件不是 Burp 项目文件，也不是 TLS/TCP 层逐字节抓包；包内没有发送或执行任何请求。\n" +
-		"导入前应确认当前 Burp 会话和目标环境与授权测试范围一致。\n")
+	readme := []byte(burpPackageReadme(manifest))
 	if err := writeBurpArchiveFile(archive, "README.txt", readme); err != nil {
 		return nil, errors.Join(err, archive.Close())
 	}
@@ -188,6 +191,42 @@ func buildBurpReproductionArchive(evidenceVersion int64, exchanges []burpPackage
 		return nil, err
 	}
 	return buffer.Bytes(), nil
+}
+
+func prioritizeBurpProofExchanges(exchanges []burpPackageExchange) ([]burpPackageExchange, bool) {
+	ordered := make([]burpPackageExchange, 0, len(exchanges))
+	for _, exchange := range exchanges {
+		if exchange.Binding.Role == "proof" {
+			ordered = append(ordered, exchange)
+		}
+	}
+	if len(ordered) == 0 {
+		return append([]burpPackageExchange(nil), exchanges...), false
+	}
+	for _, exchange := range exchanges {
+		if exchange.Binding.Role != "proof" {
+			ordered = append(ordered, exchange)
+		}
+	}
+	return ordered, true
+}
+
+func burpPackageReadme(manifest burpPackageManifest) string {
+	var readme strings.Builder
+	readme.WriteString("ARTEX Burp 复测包\n\n")
+	if manifest.ReproductionReady {
+		fmt.Fprintf(&readme, "优先导入 %s（证据绑定 %d，角色：漏洞验证）。该请求已被标记为支撑漏洞结论的验证请求；其余 requests/ 文件保留为基线、复核或辅助证据。\n", manifest.PrimaryRequestFile, manifest.PrimaryBindingID)
+	} else {
+		readme.WriteString("未绑定标记为“漏洞验证”的请求。本包仅用于核对已留存证据，不能宣称其中任一请求可直接命中漏洞。请先在漏洞流量面板绑定实际触发问题的请求并标为“漏洞验证”，再重新下载。\n")
+	}
+	readme.WriteString("requests/ 下的文件包含完整 HTTP 请求，可逐个复制到 Burp Suite Repeater 后复测。\n")
+	readme.WriteString(
+		"请求头与请求正文来自漏洞绑定的 ARTEX 流量证据；请求正文按采集字节保留，Authorization、Cookie、业务参数等值不做脱敏。\n" +
+			"为便于 Burp 重放，包内请求统一使用 CRLF，并按采集正文长度整理 Content-Length；缺失 Host 时从同一条采集 URL 补入。\n" +
+			"responses/ 下是同次采集的响应证据，响应状态行与消息长度按保存的状态码和正文长度整理，供核对使用。\n" +
+			"这些文件不是 Burp 项目文件，也不是 TLS/TCP 层逐字节抓包；包内没有发送或执行任何请求。\n" +
+			"导入前应确认当前 Burp 会话和目标环境与授权测试范围一致。\n")
+	return readme.String()
 }
 
 func writeBurpArchiveFile(archive *zip.Writer, name string, contents []byte) error {

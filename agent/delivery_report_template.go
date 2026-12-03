@@ -54,6 +54,14 @@ const DeliveryReportStyleGuidance = `
 修复建议先写开发要改的校验点，再说明修复后的预期。有权限的操作继续成功。按业务约定说明无权限的操作应被拒绝，还是只能返回权限内的内容。黑盒测试按功能和外部表现定位，已有可信的源码位置时才引用。缺陷行为已确认时，即使没有源码，也要写清应在什么业务环节应用哪条规则。涉及多个环节的同一授权规则应覆盖所有已确认的环节。修复还没有验收时，用“应”描述预期，并分别说明有权限和无权限时的结果。
 
 正文以 800 字为参考预算，优先删掉重复和台账细节。描述通常不超过 150 字，攻击链不超过 230 字，测试过程通常不超过 300 字，修复建议通常不超过 70 字。影响成立条件、实际结果或未验证范围的信息要保留。`
+
+const DeliveryReportToneGuidance = `
+
+交付报告是渗透测试工程师交给研发的工作记录，不写成安全宣讲、合规说明或模型总结。每句只承载一个已记录的事实，优先按“对象/条件 → 操作 → 实际结果 → 影响范围”叙述；能直接说“普通账号提交他人编号后，状态被修改”的，不写“经测试发现存在越权风险，攻击者可以修改数据”。
+
+不要用“经测试发现”“通过测试验证”“测试结果表明”“需要注意的是”“综上所述”“该漏洞的危害在于”“可能造成严重影响”“建议立即修复”等套话开头，也不要反复把“证据”“测试记录”“本次测试”当句子主语。标题已经说明漏洞名称，正文直接写功能、权限、动作和结果。结论未闭合时明确缺少哪一项，例如“本次只确认列表可见，详情读取未验证”，不要用泛化的风险判断填充篇幅。
+
+描述、测试过程和修复建议保持当前字段及章节结构不变，但字段内容应像同事间的交接：短句、具体、可定位。攻击链和 Burp 请求包保留原始技术事实，不做口语化改写。`
 const DeliveryReportTraceabilityGuidance = `
 
 请求包按原始请求复制方法、路径、样本标记和必要请求头。X-Eval-Actor 是合成场景标记，不是凭据；原文没有 Authorization、Cookie 或 Token 时禁止新增这些请求头。request_occurrence_index 的每一条记录都必须在攻击链单独对应一个以完整 METHOD/path 开始的节点，结果写在该节点的子节点中。分组标题只能归类请求，不能代替请求节点，也不能承载某一条请求的结果。`
@@ -66,7 +74,7 @@ const DeliveryReportOccurrenceGuidance = `
 
 测试过程可以概括同类请求的重复次数；攻击链不可以省略重复请求。只要 request_occurrence_index 中同一 METHOD/path 出现多次，就在攻击链为每一次保留独立节点和对应结果。输出前逐一比较索引和攻击链节点，数量不一致时补齐，不能用“重复两次”替代节点。`
 
-const DeliveryReportWritingRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportStyleGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
+const DeliveryReportWritingRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportStyleGuidance + DeliveryReportToneGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
 
 报告头只保留一个一级标题和一行 CVSS 4.0 信息：
 # 系统或模块 功能或接口 缺陷：实际后果
@@ -91,7 +99,7 @@ HTTP 报告提供完整的最小请求包，放在 http 代码块中，首行使
 // Structured draft generation has a JSON contract, while Reporter writes a
 // complete Markdown report. Keeping those formats separate avoids competing
 // output instructions in the same system prompt.
-const DeliveryReportDraftRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportStyleGuidance + deliveryReportFieldContinuationGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
+const DeliveryReportDraftRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportStyleGuidance + DeliveryReportToneGuidance + deliveryReportFieldContinuationGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
 
 本次只生成交付报告草稿，不调用工具。平台生成标题、含完整向量、分数和等级的 CVSS 4.0 评分行、五节标题和原始报文附件；五个正文标题固定按“描述、攻击链路、测试过程、Burp 复现、修复建议”排序。只返回这个 JSON 对象，不加 Markdown 围栏或解释；字段值均为非空字符串：
 {"cvss_vector":"","description":"","attack_chain":"","test_process":"","burp_reproduction":"","remediation":""}

@@ -96,10 +96,91 @@ func TestBurpPackageArchiveKeepsCapturedCredentialsAndBodies(t *testing.T) {
 		t.Fatal(err)
 	}
 	if manifest.EvidenceVersion != 3 || len(manifest.Entries) != 1 || manifest.Entries[0].BindingID != 42 ||
-		manifest.Entries[0].RequestBodySHA256 != burpBodySHA256(requestBody) {
+		manifest.Entries[0].RequestBodySHA256 != burpBodySHA256(requestBody) || !manifest.ReproductionReady ||
+		manifest.PrimaryBindingID != 42 || manifest.PrimaryRequestFile != "requests/001-binding-42-request.http" {
 		t.Fatalf("package manifest does not describe the exported evidence: %+v", manifest)
 	}
 	if !bytes.Contains(files["README.txt"], []byte("不做脱敏")) || !bytes.Contains(files["README.txt"], []byte("Burp Suite Repeater")) {
 		t.Fatalf("package usage and retention notes are missing: %q", files["README.txt"])
 	}
+}
+
+func TestBurpPackagePrioritizesProofForReplay(t *testing.T) {
+	exchanges := []burpPackageExchange{
+		{Binding: db.FindingTrafficBinding{ID: 11, Role: "baseline", Snapshot: burpPackageSnapshot("/baseline")}},
+		{Binding: db.FindingTrafficBinding{ID: 12, Role: "proof", Snapshot: burpPackageSnapshot("/proof")}},
+		{Binding: db.FindingTrafficBinding{ID: 13, Role: "supporting", Snapshot: burpPackageSnapshot("/support")}},
+	}
+	archiveBytes, err := buildBurpReproductionArchive(5, exchanges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := readBurpPackageFiles(t, archiveBytes)
+	if !bytes.Contains(files["requests/001-binding-12-request.http"], []byte("POST /proof HTTP/1.1")) ||
+		!bytes.Contains(files["requests/002-binding-11-request.http"], []byte("POST /baseline HTTP/1.1")) {
+		t.Fatalf("proof request was not placed before supporting evidence: %q", files["README.txt"])
+	}
+	var manifest burpPackageManifest
+	if err := json.Unmarshal(files["manifest.json"], &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Version != 2 || !manifest.ReproductionReady || manifest.PrimaryBindingID != 12 ||
+		manifest.PrimaryRequestFile != "requests/001-binding-12-request.http" {
+		t.Fatalf("manifest does not identify the proof replay entry: %+v", manifest)
+	}
+	if !bytes.Contains(files["README.txt"], []byte(manifest.PrimaryRequestFile)) {
+		t.Fatalf("README does not identify the primary replay entry: %q", files["README.txt"])
+	}
+}
+
+func TestBurpPackageWithoutProofIsEvidenceOnly(t *testing.T) {
+	archiveBytes, err := buildBurpReproductionArchive(6, []burpPackageExchange{{
+		Binding: db.FindingTrafficBinding{ID: 21, Role: "baseline", Snapshot: burpPackageSnapshot("/baseline")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := readBurpPackageFiles(t, archiveBytes)
+	var manifest burpPackageManifest
+	if err := json.Unmarshal(files["manifest.json"], &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.ReproductionReady || manifest.PrimaryBindingID != 0 || manifest.PrimaryRequestFile != "" {
+		t.Fatalf("evidence-only package advertised a replay entry: %+v", manifest)
+	}
+	if !bytes.Contains(files["README.txt"], []byte("不能宣称其中任一请求可直接命中漏洞")) {
+		t.Fatalf("README did not explain the missing proof request: %q", files["README.txt"])
+	}
+}
+
+func burpPackageSnapshot(path string) db.TrafficEvidenceSnapshot {
+	return db.TrafficEvidenceSnapshot{
+		URL:      "https://app.example.test" + path,
+		Method:   "POST",
+		Status:   200,
+		ReqHead:  "POST " + path + " HTTP/1.1\nHost: app.example.test",
+		RespHead: "HTTP/1.1 200 OK",
+	}
+}
+
+func readBurpPackageFiles(t *testing.T, archiveBytes []byte) map[string][]byte {
+	t.Helper()
+	archive, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string][]byte, len(archive.File))
+	for _, file := range archive.File {
+		reader, err := file.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents, readErr := io.ReadAll(reader)
+		closeErr := reader.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("read %s: %v", file.Name, errors.Join(readErr, closeErr))
+		}
+		files[file.Name] = contents
+	}
+	return files
 }

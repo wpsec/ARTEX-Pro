@@ -658,6 +658,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v40")
 	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v41")
 	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v42")
+	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v43")
 	s.upgradeReporterTriggerMessage()    // 老库触发消息同步报告版式与链路图规范
 	s.upgradeReporterTriggerMessageV11() // 移除触发消息中重复的报告写作规则
 	s.seedFindingTrafficTools()          // 增加可选证据参数及只读证据工具，保留用户配置
@@ -866,7 +867,8 @@ func reporterPromptHashNeedsTemplateUpgrade(hash string) bool {
 		"b1810d42660faea41acceac39b21c3fb7def52ddc34d0bcb2d792dec7e507d93", // v38 默认提示词
 		"cd554551fda6c64b19cc7b90394bd7cf1bfcb9baa185b5ffbb3ab2a8a2495ac6", // v39 默认提示词
 		"aafa25ea714783911df067197419e08a32e09ddb0d501d23c52d3e1a94722056", // v40 默认提示词
-		"fdbf9634694918660cd5bedb01707ebd1496b896c71843cbd4a5d2619023a05f": // v41 默认提示词
+		"fdbf9634694918660cd5bedb01707ebd1496b896c71843cbd4a5d2619023a05f", // v41 默认提示词
+		"3a3e4724ab9a6f2f551cd03bbf32cb68558fc7893a98b7e817f5b3a90ab7438d": // v42 默认提示词
 		return true
 	default:
 		return false

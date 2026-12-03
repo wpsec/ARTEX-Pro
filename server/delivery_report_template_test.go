@@ -37,7 +37,7 @@ func TestNormalizeDeliveryNarrativePreservesFactsAndOriginalRecords(t *testing.T
 	want = strings.Replace(
 		want,
 		"证据显示两次返回的列表逐字节相同（87 字节）。文件详情的响应（0 字节），内容未验证。",
-		"测试记录显示两次返回的列表完全相同。文件详情的响应（没有内容），内容未验证。",
+		"两次返回的列表完全相同。文件详情的响应（没有内容），内容未验证。",
 		1,
 	)
 	if got := normalizeDeliveryNarrative(report, false); got != want {
@@ -45,6 +45,10 @@ func TestNormalizeDeliveryNarrativePreservesFactsAndOriginalRecords(t *testing.T
 	}
 	if got := normalizeDeliveryNarrative("内容逐字节相同（seq 5–11）。", true); got != "内容完全相同。" {
 		t.Fatalf("structured draft field normalized to %q", got)
+	}
+	boilerplate := "漏洞现象：经测试发现，普通账号提交他人编号后，状态被修改。\n测试结果表明，详情读取未验证。\n综上所述，需由研发复核。"
+	if got, want := normalizeDeliveryNarrative(boilerplate, true), "漏洞现象：普通账号提交他人编号后，状态被修改。\n详情读取未验证。\n需由研发复核。"; got != want {
+		t.Fatalf("delivery narrative retained boilerplate:\n%s", got)
 	}
 }
 
@@ -254,6 +258,9 @@ func TestReporterTemplateUpgradeRecognizesDefaultsAndPreservesEdits(t *testing.T
 	}
 	if !reporterPromptHashNeedsTemplateUpgrade("fdbf9634694918660cd5bedb01707ebd1496b896c71843cbd4a5d2619023a05f") {
 		t.Fatal("previous v41 stock prompt would use unstructured description and remediation")
+	}
+	if !reporterPromptHashNeedsTemplateUpgrade("3a3e4724ab9a6f2f551cd03bbf32cb68558fc7893a98b7e817f5b3a90ab7438d") {
+		t.Fatal("previous v42 stock prompt would retain formulaic delivery-report wording")
 	}
 	if reporterPromptNeedsTemplateUpgrade(agent.ReporterDefaultPrompt) {
 		t.Fatal("current stock prompt should not be migrated")
