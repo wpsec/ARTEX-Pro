@@ -248,6 +248,7 @@ func (s *Server) pauseOutsideRunWindows() bool {
 			log.Printf("[run-window] task %s 暂停状态保存失败: %v", task.ID, err)
 			continue
 		}
+		s.startScheduledTaskReportRecovery(task)
 		changed = true
 	}
 	return changed

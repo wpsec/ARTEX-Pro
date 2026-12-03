@@ -1458,8 +1458,7 @@ function TaskPinAction({ task, onTogglePinned }: { task: Task; onTogglePinned: (
 }
 
 function manualReportRecoveryReason(task: Task): string | null {
-  if (task.run_window) return "定时任务会自动撰写报告";
-  if (task.status !== "paused") return "暂停普通任务后可撰写报告";
+  if (task.status !== "paused") return "暂停任务后可撰写报告";
   return null;
 }
 
@@ -1473,7 +1472,7 @@ function TaskReportAction({ task, onWriteReports }: { task: Task; onWriteReports
       size="icon"
       disabled={pending || !!blockedReason}
       aria-label={`撰写任务 #${task.id} 的报告`}
-      title={blockedReason ?? "撰写报告"}
+      title={blockedReason ?? "撰写报告（可重新启动失败的报告恢复）"}
       onClick={async () => {
         setPending(true);
         try {

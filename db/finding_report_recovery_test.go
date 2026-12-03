@@ -142,4 +142,27 @@ func TestFindingReportRecoveryClaimLeaseAndCompletion(t *testing.T) {
 			}
 		})
 	}
+
+	if _, err := d.ExecContext(ctx, `UPDATE findings SET report='',report_evidence_version=0 WHERE id=$1`, findingID); err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := d.EnqueueTaskIncompleteFindingReportRecoveries(ctx, task.ID); err != nil || queued != 1 {
+		t.Fatalf("enqueue exhausted recovery queued=%d err=%v", queued, err)
+	}
+	if _, err := d.ExecContext(ctx, `
+		UPDATE finding_report_recoveries
+		SET state='failed',attempts=$2,next_attempt_at=now(),last_error='自动恢复已达到重试上限'
+		WHERE finding_id=$1`, findingID, FindingReportRecoveryMaxAttempts); err != nil {
+		t.Fatal(err)
+	}
+	if restarted, err := d.RestartTaskIncompleteFindingReportRecoveries(ctx, task.ID); err != nil || restarted != 1 {
+		t.Fatalf("restart exhausted recovery restarted=%d err=%v", restarted, err)
+	}
+	claims, err = d.ClaimTaskFindingReportRecoveries(ctx, task.ID, 1, time.Minute)
+	if err != nil || len(claims) != 1 || claims[0].Attempts != 1 {
+		t.Fatalf("claim manually restarted recovery=%+v err=%v", claims, err)
+	}
+	if restarted, err := d.RestartTaskIncompleteFindingReportRecoveries(ctx, task.ID); err != nil || restarted != 0 {
+		t.Fatalf("restart must not disrupt a live recovery lease: restarted=%d err=%v", restarted, err)
+	}
 }

@@ -45,7 +45,7 @@ type FindingReportRecoveryOutcome struct {
 // Ordinary tasks are deliberately excluded: an operator must explicitly request
 // report work.
 func (d *DB) EnqueueIncompleteFindingReportRecoveries(ctx context.Context) (int64, error) {
-	return d.enqueueIncompleteFindingReportRecoveries(ctx, 0, true)
+	return d.enqueueIncompleteFindingReportRecoveries(ctx, 0, true, false)
 }
 
 // EnqueueTaskIncompleteFindingReportRecoveries records report work for one task
@@ -56,10 +56,30 @@ func (d *DB) EnqueueTaskIncompleteFindingReportRecoveries(ctx context.Context, t
 	if taskID <= 0 {
 		return 0, fmt.Errorf("task id must be positive")
 	}
-	return d.enqueueIncompleteFindingReportRecoveries(ctx, taskID, false)
+	return d.enqueueIncompleteFindingReportRecoveries(ctx, taskID, false, false)
 }
 
-func (d *DB) enqueueIncompleteFindingReportRecoveries(ctx context.Context, taskID int64, scheduledOnly bool) (int64, error) {
+// RestartTaskIncompleteFindingReportRecoveries begins a new operator-requested
+// recovery cycle for one paused task. It resets a terminal automatic-retry budget,
+// but never disturbs a Reporter conversation that still owns a live lease.
+func (d *DB) RestartTaskIncompleteFindingReportRecoveries(ctx context.Context, taskID int64) (int64, error) {
+	if taskID <= 0 {
+		return 0, fmt.Errorf("task id must be positive")
+	}
+	return d.enqueueIncompleteFindingReportRecoveries(ctx, taskID, false, true)
+}
+
+// EnqueueScheduledTaskIncompleteFindingReportRecoveries starts automatic recovery
+// for one task paused by its run-window policy. It keeps ordinary paused tasks out
+// of the automatic path.
+func (d *DB) EnqueueScheduledTaskIncompleteFindingReportRecoveries(ctx context.Context, taskID int64) (int64, error) {
+	if taskID <= 0 {
+		return 0, fmt.Errorf("task id must be positive")
+	}
+	return d.enqueueIncompleteFindingReportRecoveries(ctx, taskID, true, false)
+}
+
+func (d *DB) enqueueIncompleteFindingReportRecoveries(ctx context.Context, taskID int64, scheduledOnly, restart bool) (int64, error) {
 	result, err := d.ExecContext(ctx, `
 INSERT INTO finding_report_recoveries(finding_id,task_id,node_id,evidence_version)
 SELECT f.id,f.task_id,f.node_id,f.evidence_version
@@ -88,21 +108,25 @@ ON CONFLICT (finding_id) DO UPDATE SET
     node_id=EXCLUDED.node_id,
     evidence_version=EXCLUDED.evidence_version,
     state=CASE
+        WHEN $3::boolean AND (finding_report_recoveries.state<>'running' OR finding_report_recoveries.next_attempt_at<=now()) THEN 'pending'
         WHEN finding_report_recoveries.evidence_version IS DISTINCT FROM EXCLUDED.evidence_version
           OR finding_report_recoveries.state='complete' THEN 'pending'
         ELSE finding_report_recoveries.state
     END,
     attempts=CASE
+        WHEN $3::boolean AND (finding_report_recoveries.state<>'running' OR finding_report_recoveries.next_attempt_at<=now()) THEN 0
         WHEN finding_report_recoveries.evidence_version IS DISTINCT FROM EXCLUDED.evidence_version
           OR finding_report_recoveries.state='complete' THEN 0
         ELSE finding_report_recoveries.attempts
     END,
     next_attempt_at=CASE
+        WHEN $3::boolean AND (finding_report_recoveries.state<>'running' OR finding_report_recoveries.next_attempt_at<=now()) THEN now()
         WHEN finding_report_recoveries.evidence_version IS DISTINCT FROM EXCLUDED.evidence_version
           OR finding_report_recoveries.state='complete' THEN now()
         ELSE finding_report_recoveries.next_attempt_at
     END,
     last_error=CASE
+        WHEN $3::boolean AND (finding_report_recoveries.state<>'running' OR finding_report_recoveries.next_attempt_at<=now()) THEN '操作员手动重启报告撰写'
         WHEN finding_report_recoveries.evidence_version IS DISTINCT FROM EXCLUDED.evidence_version
           OR finding_report_recoveries.state='complete' THEN ''
         ELSE finding_report_recoveries.last_error
@@ -110,7 +134,8 @@ ON CONFLICT (finding_id) DO UPDATE SET
 WHERE finding_report_recoveries.task_id IS DISTINCT FROM EXCLUDED.task_id
    OR finding_report_recoveries.node_id IS DISTINCT FROM EXCLUDED.node_id
    OR finding_report_recoveries.evidence_version IS DISTINCT FROM EXCLUDED.evidence_version
-	   OR finding_report_recoveries.state='complete'`, taskID, scheduledOnly)
+   OR finding_report_recoveries.state='complete'
+   OR ($3::boolean AND (finding_report_recoveries.state<>'running' OR finding_report_recoveries.next_attempt_at<=now()))`, taskID, scheduledOnly, restart)
 	if err != nil {
 		return 0, fmt.Errorf("enqueue incomplete finding report recoveries: %w", err)
 	}

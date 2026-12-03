@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -70,17 +71,15 @@ func manualReportRecoveryAllowed(task *Task) error {
 	if isTerminalStatus(lifecycle.Status) {
 		return fmt.Errorf("终态任务不能撰写报告")
 	}
-	if task.windowSnapshot().policy != nil {
-		return fmt.Errorf("定时任务会自动恢复报告，无需手动撰写")
-	}
 	if !lifecycle.Paused {
-		return fmt.Errorf("请先暂停普通任务，再撰写报告")
+		return fmt.Errorf("请先暂停任务，再撰写报告")
 	}
 	return nil
 }
 
-// writeTaskReports explicitly starts report-only recovery for one paused ordinary
-// task. It never resumes the task's planner or workers.
+// writeTaskReports explicitly starts report-only recovery for one paused task.
+// It never resumes the task's planner or workers, and establishes a new manual
+// recovery cycle when automatic retries for incomplete reports were exhausted.
 func (s *Server) writeTaskReports(w http.ResponseWriter, r *http.Request) {
 	taskID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || taskID <= 0 {
@@ -108,7 +107,7 @@ func (s *Server) writeTaskReports(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	queued, err := s.m.pg.EnqueueTaskIncompleteFindingReportRecoveries(ctx, taskID)
+	queued, err := s.m.pg.RestartTaskIncompleteFindingReportRecoveries(ctx, taskID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -119,4 +118,38 @@ func (s *Server) writeTaskReports(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, taskReportRecoveryResult{Queued: queued, Started: started})
+}
+
+// startScheduledTaskReportRecovery immediately starts report-only work after a
+// run-window pause. Scheduler reconciliation remains the durable fallback after a
+// process restart; this path removes the normal scheduler-tick delay.
+func (s *Server) startScheduledTaskReportRecovery(task *Task) {
+	if s == nil || s.m == nil || s.m.pg == nil || s.ctx == nil || s.ctx.Err() != nil || task == nil {
+		return
+	}
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return
+	}
+	s.goBackground(func() {
+		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		defer cancel()
+		triggers, err := s.m.pg.ListEnabledTriggers()
+		if err != nil {
+			log.Printf("[reporter] 读取定时任务报告恢复 Trigger 失败 task=%d: %v", taskID, err)
+			return
+		}
+		trigger := reporterRecoveryTrigger(triggers)
+		if trigger == nil {
+			log.Printf("[reporter] Reporter 的 report_finding 触发器未启用，跳过定时任务报告恢复 task=%d", taskID)
+			return
+		}
+		if _, err := s.m.pg.EnqueueScheduledTaskIncompleteFindingReportRecoveries(ctx, taskID); err != nil {
+			log.Printf("[reporter] 写入定时任务报告恢复队列失败 task=%d: %v", taskID, err)
+			return
+		}
+		if _, err := s.startFindingReportRecoveries(ctx, trigger, taskID, reportRecoveryBatch); err != nil {
+			log.Printf("[reporter] 启动定时任务报告恢复失败 task=%d: %v", taskID, err)
+		}
+	})
 }

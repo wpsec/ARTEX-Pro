@@ -15,9 +15,9 @@ func TestManualReportRecoveryAllowed(t *testing.T) {
 		{name: "paused ordinary task", task: Task{ID: "24", Paused: true}, want: true},
 		{name: "ordinary task still running", task: Task{ID: "24"}, want: false},
 		{
-			name: "scheduled task",
+			name: "paused scheduled task",
 			task: Task{ID: "24", Paused: true, runWindow: taskRunWindowState{policy: &db.TaskRunWindow{}}},
-			want: false,
+			want: true,
 		},
 		{name: "terminal task", task: Task{ID: "24", Paused: true, Status: "done"}, want: false},
 	}
