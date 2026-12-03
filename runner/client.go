@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,9 +23,17 @@ type Client struct {
 
 type clientRevokeRequest struct {
 	Capability string `json:"capability"`
+	Cause      string `json:"cause,omitempty"`
 }
 
 func NewClient(endpoint string, signer *Signer) (*Client, error) {
+	return NewClientWithTLS(endpoint, signer, nil)
+}
+
+// NewClientWithTLS creates a Runner client without inheriting process proxy
+// settings. tlsConfig is deployment-owned and may carry a private CA and mTLS
+// certificate for a non-loopback Supervisor endpoint.
+func NewClientWithTLS(endpoint string, signer *Signer, tlsConfig *tls.Config) (*Client, error) {
 	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	if endpoint == "" || signer == nil {
 		return nil, fmt.Errorf("runner endpoint and signer are required")
@@ -45,6 +54,9 @@ func NewClient(endpoint string, signer *Signer) (*Client, error) {
 	}
 	transport := baseTransport.Clone()
 	transport.Proxy = nil
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig.Clone()
+	}
 	return &Client{
 		endpoint: endpoint,
 		signer:   signer,
@@ -90,6 +102,32 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 		return HealthResponse{}, fmt.Errorf("decode runner health response: %w", err)
 	}
 	return health, nil
+}
+
+// SandboxMetrics reads classified lifecycle metrics from a protected Sandbox
+// Supervisor. The endpoint contains no capability, command, target or secret.
+func (c *Client) SandboxMetrics(ctx context.Context) (SandboxMetrics, error) {
+	if c == nil || c.http == nil {
+		return SandboxMetrics{}, fmt.Errorf("runner client is unavailable")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/metrics", nil)
+	if err != nil {
+		return SandboxMetrics{}, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return SandboxMetrics{}, fmt.Errorf("read Sandbox metrics: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return SandboxMetrics{}, fmt.Errorf("read Sandbox metrics: status %d", resp.StatusCode)
+	}
+	var metrics SandboxMetrics
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&metrics); err != nil {
+		return SandboxMetrics{}, fmt.Errorf("decode Sandbox metrics: %w", err)
+	}
+	return metrics, nil
 }
 
 // File executes one scratch-scoped file operation with a single-use capability.
@@ -241,14 +279,24 @@ func (c *Client) RevokeTask(ctx context.Context, taskID int64) error {
 
 // CloseTask stops a task boundary and removes its Runner-only scratch tree.
 func (c *Client) CloseTask(ctx context.Context, taskID int64) error {
+	return c.CloseTaskWithCause(ctx, taskID, TaskDestructionCauseClosed)
+}
+
+// CloseTaskWithCause stops a task boundary with a fixed lifecycle reason. The
+// reason is classification-only and is validated before it leaves the control plane.
+func (c *Client) CloseTaskWithCause(ctx context.Context, taskID int64, cause string) error {
 	if c == nil || c.signer == nil {
 		return fmt.Errorf("runner client is unavailable")
+	}
+	cause, err := NormalizeTaskDestructionCause(cause)
+	if err != nil {
+		return err
 	}
 	capability, err := c.signer.IssueTaskClose(taskID, 30*time.Second)
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(clientRevokeRequest{Capability: capability})
+	body, err := json.Marshal(clientRevokeRequest{Capability: capability, Cause: cause})
 	if err != nil {
 		return err
 	}

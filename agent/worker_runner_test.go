@@ -217,6 +217,52 @@ func TestRemoteRunnerReportsRuntimeIntegritySignal(t *testing.T) {
 	}
 }
 
+func TestRemoteRunnerReportsHTTPHoneypotDetection(t *testing.T) {
+	base := t.TempDir()
+	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := runnerpkg.NewServer(runnerpkg.ServerConfig{PublicKeyPath: filepath.Join(base, "public", "runner.pub"), Workspace: filepath.Join(base, "workspace")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerServer := httptest.NewServer(handler)
+	defer runnerServer.Close()
+	client, err := runnerpkg.NewClient(runnerServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Honeypot", "enabled")
+		_, _ = w.Write([]byte("test target"))
+	}))
+	defer target.Close()
+	detections := make(chan TargetHoneypotHTTPDetection, 1)
+	run := WorkerCommandRun{
+		TaskID: 12, IntentID: 34,
+		TargetHoneypotDetectionReporter: func(detection TargetHoneypotHTTPDetection) error {
+			detections <- detection
+			return nil
+		},
+	}
+	if _, err := remote.ExecuteHTTP(context.Background(), run, runnerpkg.HTTPRequest{Method: http.MethodGet, URL: target.URL}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case detection := <-detections:
+		if detection.TaskID != run.TaskID || detection.IntentID != run.IntentID || detection.TargetURL != target.URL || detection.Signal != "deception_fingerprint" || detection.Confidence != "high" {
+			t.Fatalf("detection=%+v", detection)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("remote Runner did not report the HTTP honeypot detection")
+	}
+}
+
 func TestRemoteRunnerProvidesScratchScopedFileTools(t *testing.T) {
 	runner := &RemoteWorkerCommandRunner{}
 	tools := runner.FileTools(WorkerCommandRun{TaskID: 12, IntentID: 34})

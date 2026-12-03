@@ -10,6 +10,7 @@ import (
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 // 任务级超时协调器(见 docs/任务级超时与收尾设计.md §4/§8.5)。
@@ -235,7 +236,11 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	case won:
 		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
 		if taskID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
-			e.closeRunnerTask(taskID)
+			cause := runner.TaskDestructionCauseTimeout
+			if status == "done" {
+				cause = runner.TaskDestructionCauseCompleted
+			}
+			e.closeRunnerTaskWithCause(taskID, cause)
 		}
 	default:
 		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)

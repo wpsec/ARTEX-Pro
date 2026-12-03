@@ -3,10 +3,10 @@
 ## 已实现
 
 - 新增 `sandbox` 包。`DockerSupervisor` 只接受部署侧固定的镜像 Digest、网络、公钥路径、egress 代理和 CPU/内存/PID 上限；任务请求不能指定镜像、挂载、网络、UID 或启动命令。
-- 每个任务容器复用同一已预置镜像，以 `artex-sandbox-<taskID>` 命名，启动时使用 `--pull=never`，镜像缺失则明确失败；使用非 root UID `65532:65532`、只读根、`cap-drop=ALL`、`no-new-privileges` 和仅含 `/tmp`、`/workspace` 的受限 tmpfs。
+- 每个任务容器复用同一已预置镜像，以 `artex-sandbox-<Supervisor实例>-<taskID>` 命名。实例间的任务 ID 可以重复。启动时使用 `--pull=never`，镜像缺失则明确失败。Runner 使用非 root UID `65532:65532`、只读根、`cap-drop=ALL`、`no-new-privileges` 和仅含 `/tmp`、`/workspace` 的受限 tmpfs。
 - 容器只挂载 Runner 能力公钥、可选的公开 egress CA，以及可选的每任务只读 skills 快照；Docker socket、控制面数据、私钥和可写 skills 不进入容器。
 - Supervisor 网关验证既有 Ed25519 能力票据后，才按其中任务 ID 创建或路由到任务 Runner；控制面继续使用原有 Runner API，不直接访问 Docker 或容器私有 IP。
-- `closeRunnerTask` 的既有调用路径通过 `/v1/tasks/close` 网关销毁该任务容器；不存在的容器按已清理处理，不执行全局 prune。
+- `closeRunnerTask` 通过 `/v1/tasks/close` 关闭任务容器。Supervisor 校验容器用途、所属实例与任务标签，随后按 Docker 容器 ID 操作。出口授权撤销成功后才能删除容器，启动失败也遵循同样的清理顺序。
 - Supervisor 正常退出时仅销毁它自身跟踪的任务容器；不执行 Docker 全局清理，不影响其他服务或镜像。
 - Supervisor 启动时以 `io.artex.supervisor=<实例名>` 精确筛选并回收上一次异常退出遗留的同实例任务容器，随后由任务请求按需重建；不匹配其它 Supervisor 的容器。
 - 新增 `artex -sandbox-supervisor` 独立进程模式。它与 `-runner` 互斥，默认仅监听 `127.0.0.1:8791`。

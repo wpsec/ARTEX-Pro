@@ -619,6 +619,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	if t.AntiHoneypotEnabled {
 		wk.SetTargetHoneypotReporter(s.targetHoneypotSignalReporter(t))
+		wk.SetTargetHoneypotHTTPDetectionReporter(s.targetHoneypotHTTPDetectionReporter(t))
 	}
 	if t.AntiHoneypotEnabled && s.antiHoneypotRunnerAvailable() {
 		wk.SetCommandRunner(s.workerCommandRunner)

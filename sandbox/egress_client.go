@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,12 @@ type EgressAdminClient struct {
 }
 
 func NewEgressAdminClient(endpoint, token, supervisor string) (*EgressAdminClient, error) {
+	return NewEgressAdminClientWithTLS(endpoint, token, supervisor, nil)
+}
+
+// NewEgressAdminClientWithTLS uses deployment-provided trust material for the
+// Supervisor-to-egress control link. It never disables certificate validation.
+func NewEgressAdminClientWithTLS(endpoint, token, supervisor string, tlsConfig *tls.Config) (*EgressAdminClient, error) {
 	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	token = strings.TrimSpace(token)
 	supervisor = strings.TrimSpace(supervisor)
@@ -36,6 +43,9 @@ func NewEgressAdminClient(endpoint, token, supervisor string) (*EgressAdminClien
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig.Clone()
+	}
 	return &EgressAdminClient{
 		endpoint:   endpoint,
 		token:      token,

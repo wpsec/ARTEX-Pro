@@ -3,7 +3,10 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -235,6 +238,32 @@ func TestRunnerClientUsesSignedCapabilities(t *testing.T) {
 	}
 }
 
+func TestRunnerClientUsesConfiguredTLS(t *testing.T) {
+	signer, handler, _ := newRunnerTestServer(t)
+	tlsServer := httptest.NewTLSServer(handler)
+	defer tlsServer.Close()
+
+	untrusted, err := NewClient(tlsServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := untrusted.Health(context.Background()); err == nil {
+		t.Fatal("default trust store accepted the fixture private certificate")
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsServer.Certificate().Raw})
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		t.Fatal("append fixture CA")
+	}
+	trusted, err := NewClientWithTLS(tlsServer.URL, signer, &tls.Config{RootCAs: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := trusted.Health(context.Background()); err != nil {
+		t.Fatalf("configured TLS client health: %v", err)
+	}
+}
+
 func TestRunnerClientUsesTaskRootScratchForMainAgent(t *testing.T) {
 	signer, _, httpServer := newRunnerTestServer(t)
 	client, err := NewClient(httpServer.URL, signer)
@@ -331,7 +360,7 @@ func TestRunnerHealthReportsOnlyDeploymentReadiness(t *testing.T) {
 
 func TestRunnerEnvironmentDoesNotInheritControlValues(t *testing.T) {
 	t.Setenv("ARTEX_TEST_CONTROL_SECRET", "must-not-reach-runner")
-	env := runnerEnv("/scratch", "/scratch/tmp", "", "", "")
+	env := runnerEnv("/scratch", "/scratch/tmp", "", "", "", "")
 	for _, item := range env {
 		if strings.HasPrefix(item, "ARTEX_TEST_CONTROL_SECRET=") {
 			t.Fatalf("control value leaked into runner environment: %q", item)
@@ -343,7 +372,7 @@ func TestRunnerEnvironmentDoesNotInheritControlValues(t *testing.T) {
 }
 
 func TestRunnerEnvironmentExposesOnlyConfiguredSkillsSnapshot(t *testing.T) {
-	env := runnerEnv("/workspace/tasks/1", "/workspace/tasks/1/.tmp", "", "", "/run/artex/skills")
+	env := runnerEnv("/workspace/tasks/1", "/workspace/tasks/1/.tmp", "", "", "/run/artex/skills", "")
 	foundSkills := false
 	for _, item := range env {
 		if item == "ARTEX_SKILL_DIR=/run/artex/skills" {

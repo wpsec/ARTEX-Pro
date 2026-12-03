@@ -47,3 +47,19 @@
 - 命令：`/opt/wafw00f/bin/wafw00f`
 - 许可证全文：`/usr/share/doc/wafw00f/copyright`
 - ARTEX 通过任务代理调用 wafw00f；运行容器不会联网下载或安装工具。
+
+## Docker CLI
+
+- 上游项目：[docker/cli](https://github.com/docker/cli)
+- 固定版本：`29.10.1`，来自 Docker 官方 CLI 镜像的静态客户端
+- 上游许可：Apache License 2.0
+- 运行文件：`/usr/local/bin/docker`；不附带 daemon、containerd 或 runc
+- 许可证全文：`/usr/share/doc/docker-cli/LICENSE`
+- 仅 Sandbox Supervisor 挂载 Docker socket；镜像中的客户端本身不赋予 Docker 权限。
+
+## proxychains-ng
+
+- 上游项目：[rofl0r/proxychains-ng](https://github.com/rofl0r/proxychains-ng)
+- 使用 Debian bookworm 的 `proxychains4` 与 `libproxychains4` 发行包
+- 上游许可与版权声明随包保留：`/usr/share/doc/proxychains4/copyright`、`/usr/share/doc/libproxychains4/copyright`
+- 为隔离 Runner 中支持动态链接 TCP connect 的工具提供 SOCKS5 代理适配。

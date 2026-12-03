@@ -1,0 +1,211 @@
+# Optional Linux x86_64 deployment overlay for the "蜜罐识别与规避" mode.
+# It reuses the release image for the control plane, Supervisor, egress gateway,
+# and disposable task Runners; it never builds or pulls a separate Runner image.
+#
+# Usage is documented in dev_docs/dev/2026-12-03-蜜罐识别与规避部署验收.md.
+services:
+  artex:
+    image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+    command:
+      - -addr
+      - :8787
+      - -proxy
+      - :8788
+      - -sandbox-egress-upstream-proxy
+      - http://sandbox-egress:8795
+      - -runner-url
+      - https://sandbox-supervisor:8791
+      - -runner-public-key-out
+      - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/shared/runner.pub
+      - -runner-tls-ca
+      - /run/artex/sandbox/supervisor-ca.crt
+      - -runner-tls-cert
+      - /run/artex/sandbox/control-plane-client.crt
+      - -runner-tls-key
+      - /run/artex/sandbox/control-plane-client.key
+      - -runner-tls-server-name
+      - sandbox-supervisor
+      - -sandbox-egress-policy-token-file
+      - /run/artex/sandbox/policy.token
+      - -sandbox-egress-policy-addr
+      - ${ARTEX_SANDBOX_CONTROL_ARTEX_IP:?请设置 ARTEX_SANDBOX_CONTROL_ARTEX_IP}:8794
+      - -sandbox-egress-policy-server-tls-cert
+      - /run/artex/sandbox/policy-server.crt
+      - -sandbox-egress-policy-server-tls-key
+      - /run/artex/sandbox/policy-server.key
+      - -sandbox-egress-policy-server-tls-client-ca
+      - /run/artex/sandbox/policy-client-ca.crt
+    volumes:
+      - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/shared:${ARTEX_SANDBOX_HOST_DIR}/shared
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/supervisor-ca.crt:/run/artex/sandbox/supervisor-ca.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/control-plane-client.crt:/run/artex/sandbox/control-plane-client.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/control-plane-client.key:/run/artex/sandbox/control-plane-client.key:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/policy-server.crt:/run/artex/sandbox/policy-server.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/policy-server.key:/run/artex/sandbox/policy-server.key:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/policy-client-ca.crt:/run/artex/sandbox/policy-client-ca.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/secrets/policy.token:/run/artex/sandbox/policy.token:ro
+    networks:
+      default:
+        ipv4_address: ${ARTEX_SANDBOX_CONTROL_ARTEX_IP:?请设置 ARTEX_SANDBOX_CONTROL_ARTEX_IP}
+
+  sandbox-egress:
+    image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+    entrypoint: ["/app/artex"]
+    command:
+      - -sandbox-egress-proxy
+      - -sandbox-egress-addr
+      - ${ARTEX_SANDBOX_EGRESS_SANDBOX_IP:?请设置 ARTEX_SANDBOX_EGRESS_SANDBOX_IP}:8792
+      - -sandbox-egress-socks-addr
+      - ${ARTEX_SANDBOX_EGRESS_SANDBOX_IP}:8796
+      - -sandbox-egress-admin-addr
+      - ${ARTEX_SANDBOX_EGRESS_CONTROL_IP:?请设置 ARTEX_SANDBOX_EGRESS_CONTROL_IP}:8793
+      - -sandbox-egress-upstream-addr
+      - ${ARTEX_SANDBOX_EGRESS_CONTROL_IP}:8795
+      - -sandbox-egress-policy-url
+      - https://artex:8794/api/internal/sandbox-egress
+      - -sandbox-egress-traffic-proxy-url
+      - http://artex:8788
+      - -sandbox-egress-policy-token-file
+      - /run/artex/sandbox/policy.token
+      - -sandbox-egress-protected-cidrs
+      - ${ARTEX_SANDBOX_PROTECTED_CIDRS:?请设置 ARTEX_SANDBOX_PROTECTED_CIDRS}
+      - -sandbox-egress-admin-token-file
+      - /run/artex/sandbox/egress-admin.token
+      - -sandbox-egress-admin-server-tls-cert
+      - /run/artex/sandbox/egress-admin-server.crt
+      - -sandbox-egress-admin-server-tls-key
+      - /run/artex/sandbox/egress-admin-server.key
+      - -sandbox-egress-admin-server-tls-client-ca
+      - /run/artex/sandbox/egress-admin-client-ca.crt
+      - -sandbox-egress-policy-tls-ca
+      - /run/artex/sandbox/policy-ca.crt
+      - -sandbox-egress-policy-tls-cert
+      - /run/artex/sandbox/egress-policy-client.crt
+      - -sandbox-egress-policy-tls-key
+      - /run/artex/sandbox/egress-policy-client.key
+      - -sandbox-egress-policy-tls-server-name
+      - artex
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=64m
+      - /app/data:ro,nosuid,nodev,noexec,mode=0555,size=1m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    volumes:
+      - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/certs/egress-admin-server.crt:/run/artex/sandbox/egress-admin-server.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/egress-admin-server.key:/run/artex/sandbox/egress-admin-server.key:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/egress-admin-client-ca.crt:/run/artex/sandbox/egress-admin-client-ca.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/policy-ca.crt:/run/artex/sandbox/policy-ca.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/egress-policy-client.crt:/run/artex/sandbox/egress-policy-client.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/egress-policy-client.key:/run/artex/sandbox/egress-policy-client.key:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/secrets/egress-admin.token:/run/artex/sandbox/egress-admin.token:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/secrets/policy.token:/run/artex/sandbox/policy.token:ro
+    depends_on:
+      artex:
+        condition: service_started
+    networks:
+      default:
+        ipv4_address: ${ARTEX_SANDBOX_EGRESS_CONTROL_IP:?请设置 ARTEX_SANDBOX_EGRESS_CONTROL_IP}
+      sandbox:
+        ipv4_address: ${ARTEX_SANDBOX_EGRESS_SANDBOX_IP:?请设置 ARTEX_SANDBOX_EGRESS_SANDBOX_IP}
+
+  sandbox-supervisor:
+    image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+    entrypoint: ["/app/artex"]
+    command:
+      - -sandbox-supervisor
+      - -sandbox-addr
+      - ${ARTEX_SANDBOX_SUPERVISOR_IP}:8791
+      - -sandbox-instance
+      - artex-supervisor
+      - -sandbox-public-key
+      - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/shared/runner.pub
+      - -sandbox-image
+      - ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+      - -sandbox-network
+      - artex_sandbox
+      - -sandbox-egress-proxy-url
+      - http://sandbox-egress:8792
+      - -sandbox-egress-socks-proxy-url
+      - socks5h://${ARTEX_SANDBOX_EGRESS_SANDBOX_IP}:8796
+      - -sandbox-egress-proxy-ca
+      - ${ARTEX_SANDBOX_DATA_HOST_DIR:?请设置 ARTEX_SANDBOX_DATA_HOST_DIR}/traffic/_ca/mitmproxy-ca-cert.pem
+      - -sandbox-egress-admin-url
+      - https://sandbox-egress:8793
+      - -sandbox-egress-admin-token-file
+      - /run/artex/sandbox/egress-admin.token
+      - -sandbox-egress-admin-tls-ca
+      - /run/artex/sandbox/egress-admin-ca.crt
+      - -sandbox-egress-admin-tls-cert
+      - /run/artex/sandbox/supervisor-egress-client.crt
+      - -sandbox-egress-admin-tls-key
+      - /run/artex/sandbox/supervisor-egress-client.key
+      - -sandbox-egress-admin-tls-server-name
+      - sandbox-egress
+      - -sandbox-skills-source
+      - ${ARTEX_SANDBOX_SKILLS_SOURCE:?请设置 ARTEX_SANDBOX_SKILLS_SOURCE}
+      - -sandbox-skills-snapshot-root
+      - ${ARTEX_SANDBOX_HOST_DIR}/snapshots
+      - -sandbox-cpus
+      - ${ARTEX_SANDBOX_RUNNER_CPUS:-1.0}
+      - -sandbox-memory
+      - ${ARTEX_SANDBOX_RUNNER_MEMORY:-1g}
+      - -sandbox-pids
+      - ${ARTEX_SANDBOX_RUNNER_PIDS:-256}
+      - -sandbox-tls-cert
+      - /run/artex/sandbox/supervisor-server.crt
+      - -sandbox-tls-key
+      - /run/artex/sandbox/supervisor-server.key
+      - -sandbox-tls-client-ca
+      - /run/artex/sandbox/supervisor-client-ca.crt
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=64m
+      - /app/data:ro,nosuid,nodev,noexec,mode=0555,size=1m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Docker 权限只在此服务挂载 socket；镜像中的 Docker CLI 本身不授予权限。
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/shared:${ARTEX_SANDBOX_HOST_DIR}/shared:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/snapshots:${ARTEX_SANDBOX_HOST_DIR}/snapshots
+      - ${ARTEX_SANDBOX_DATA_HOST_DIR:?请设置 ARTEX_SANDBOX_DATA_HOST_DIR}/traffic/_ca/mitmproxy-ca-cert.pem:${ARTEX_SANDBOX_DATA_HOST_DIR}/traffic/_ca/mitmproxy-ca-cert.pem:ro
+      - ${ARTEX_SANDBOX_SKILLS_SOURCE:?请设置 ARTEX_SANDBOX_SKILLS_SOURCE}:${ARTEX_SANDBOX_SKILLS_SOURCE}:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/supervisor-server.crt:/run/artex/sandbox/supervisor-server.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/supervisor-server.key:/run/artex/sandbox/supervisor-server.key:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/supervisor-client-ca.crt:/run/artex/sandbox/supervisor-client-ca.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/egress-admin-ca.crt:/run/artex/sandbox/egress-admin-ca.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/supervisor-egress-client.crt:/run/artex/sandbox/supervisor-egress-client.crt:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/certs/supervisor-egress-client.key:/run/artex/sandbox/supervisor-egress-client.key:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/secrets/egress-admin.token:/run/artex/sandbox/egress-admin.token:ro
+    depends_on:
+      sandbox-egress:
+        condition: service_started
+    networks:
+      default:
+        ipv4_address: ${ARTEX_SANDBOX_SUPERVISOR_IP:?请设置 ARTEX_SANDBOX_SUPERVISOR_IP}
+      sandbox: {}
+
+networks:
+  default:
+    name: artex_control
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${ARTEX_SANDBOX_CONTROL_SUBNET:?请设置 ARTEX_SANDBOX_CONTROL_SUBNET}
+  sandbox:
+    name: artex_sandbox
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: ${ARTEX_SANDBOX_SANDBOX_SUBNET:?请设置 ARTEX_SANDBOX_SANDBOX_SUBNET}

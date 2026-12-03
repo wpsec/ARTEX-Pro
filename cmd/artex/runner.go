@@ -15,9 +15,9 @@ import (
 
 // runWorkerRunner starts the intentionally narrow command Runner. It does not
 // initialize database, LLM, JWT, skills, traffic capture, or the main API.
-func runWorkerRunner(addr, publicKeyPath, workspace, proxyAddr, proxyCACert, skillsDir string) int {
+func runWorkerRunner(addr, publicKeyPath, workspace, proxyAddr, proxyCACert, skillsDir, socksProxyAddr string) int {
 	handler, err := runner.NewServer(runner.ServerConfig{
-		PublicKeyPath: publicKeyPath, Workspace: workspace, ProxyAddr: proxyAddr, ProxyCACert: proxyCACert, SkillsDir: skillsDir,
+		PublicKeyPath: publicKeyPath, Workspace: workspace, ProxyAddr: proxyAddr, ProxyCACert: proxyCACert, SkillsDir: skillsDir, SocksProxyAddr: socksProxyAddr,
 		RequireNonRoot: true, RequireReadOnlyRoot: true,
 	})
 	if err != nil {

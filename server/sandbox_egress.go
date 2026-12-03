@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -58,7 +59,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	host, err := normalizeSandboxEgressHost(request.Host)
-	if err != nil || request.TaskID <= 0 || request.Port < 1 || request.Port > 65535 || (request.Scheme != "http" && request.Scheme != "https") {
+	if err != nil || request.TaskID <= 0 || request.Port < 1 || request.Port > 65535 || (request.Scheme != "http" && request.Scheme != "https" && request.Scheme != "tcp") {
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "请求目标无效"})
 		return
 	}
@@ -91,7 +92,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		domains = []string{db.DomainKey(request.Host)}
 	}
 	serviceURL := request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port))
-	if decision := db.EvaluateAssetGate(blockRules, taskAllow, domains, ips, []string{serviceURL}); !decision.Allowed {
+	if decision := sandboxEgressAssetGate(blockRules, taskAllow, domains, ips, serviceURL, request); !decision.Allowed {
 		s.writeSandboxEgressDenied(request.TaskID, "intercept")
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
 		return
@@ -158,4 +159,35 @@ func (s *Server) writeSandboxEgressDenied(taskID int64, category string) {
 		// A denial remains fail-closed even if the audit datastore is temporarily unavailable.
 		log.Printf("[sandbox-egress] task %d 写入拒绝审计事件失败: %v", taskID, err)
 	}
+}
+
+// A TCP or TLS tunnel has no path. Reject it when an exact URL block shares its
+// authority, otherwise opening a socket could bypass asset containment.
+func sandboxEgressAssetGate(block, allow []db.AssetInterceptRule, domains, ips []string, serviceURL string, request sandbox.EgressPolicyRequest) db.AssetGateDecision {
+	if request.Scheme == "tcp" || request.Scheme == "https" {
+		for _, rule := range block {
+			if !rule.Enabled || rule.Kind != "exact_url" {
+				continue
+			}
+			u, err := url.Parse(strings.TrimSpace(rule.Pattern))
+			if err != nil || u.Hostname() == "" {
+				continue
+			}
+			host, err := normalizeSandboxEgressHost(u.Hostname())
+			if err != nil || host != request.Host {
+				continue
+			}
+			port := u.Port()
+			if port == "" && u.Scheme == "http" {
+				port = "80"
+			}
+			if port == "" && u.Scheme == "https" {
+				port = "443"
+			}
+			if port == strconv.Itoa(request.Port) {
+				return db.AssetGateDecision{Allowed: false, Reason: rule.Reason()}
+			}
+		}
+	}
+	return db.EvaluateAssetGate(block, allow, domains, ips, []string{serviceURL})
 }

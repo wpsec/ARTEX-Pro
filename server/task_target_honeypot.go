@@ -56,6 +56,37 @@ func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotRe
 	}
 }
 
+// targetHoneypotHTTPDetectionReporter turns an isolated Runner's fixed result
+// into a task-local assessment only after exact intent-asset resolution. The
+// detector never contributes target body, headers or request content.
+func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHoneypotHTTPDetectionReporter {
+	reportSignal := s.targetHoneypotSignalReporter(task)
+	if task == nil || reportSignal == nil {
+		return nil
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		log.Printf("[target-honeypot] 无法为任务 %q 配置 Runner HTTP 检测: %v", task.ID, err)
+		return nil
+	}
+	return func(detection agent.TargetHoneypotHTTPDetection) error {
+		if detection.TaskID != taskID || detection.IntentID <= 0 {
+			return errors.New("Runner HTTP 蜜罐检测上下文无效")
+		}
+		assetID, matched, err := s.m.Assets().MatchIntentTargetURL(taskID, detection.IntentID, detection.TargetURL)
+		if err != nil {
+			return err
+		}
+		if !matched {
+			return nil
+		}
+		return reportSignal(agent.TargetHoneypotSignal{
+			TaskID: taskID, IntentID: detection.IntentID, AssetID: assetID,
+			Signal: detection.Signal, Confidence: detection.Confidence,
+		})
+	}
+}
+
 // avoidTaskTargetHoneypot makes a durable asset-local stop-loss before asking
 // in-flight work to stop. The rule closes the gap if a Worker finishes or a new
 // Worker is claimed while the cancellation request is in flight.

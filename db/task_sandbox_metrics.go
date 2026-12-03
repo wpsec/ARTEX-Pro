@@ -1,0 +1,162 @@
+package db
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+)
+
+const (
+	maxTaskSandboxMetricMillis int64   = 365 * 24 * 60 * 60 * 1000
+	maxTaskSandboxCPUPercent   float64 = 100000
+)
+
+// TaskSandboxMetricInput is the classified lifecycle data collected by the
+// control plane from its mTLS-protected Supervisor. It intentionally has no
+// container identity, task payload, target, command or credential fields.
+type TaskSandboxMetricInput struct {
+	TaskID           int64
+	CreatedAt        time.Time
+	CreationMillis   int64
+	RuntimeSeconds   int64
+	CPUPercentPeak   float64
+	MemoryBytesPeak  uint64
+	DestroyedAt      *time.Time
+	DestructionCause string
+	CollectedAt      time.Time
+}
+
+// HoneypotAvoidanceEventCounts is derived from the append-only classified
+// security audit, rather than trusting an execution-side counter.
+type HoneypotAvoidanceEventCounts struct {
+	NetworkDeniedCount  int64
+	CircuitBreakerCount int64
+}
+
+func normalizeTaskSandboxMetric(input TaskSandboxMetricInput) (TaskSandboxMetricInput, error) {
+	if input.TaskID <= 0 {
+		return TaskSandboxMetricInput{}, fmt.Errorf("task id must be positive")
+	}
+	if input.CreatedAt.IsZero() {
+		return TaskSandboxMetricInput{}, fmt.Errorf("sandbox created at is required")
+	}
+	if input.CreationMillis < 0 || input.CreationMillis > maxTaskSandboxMetricMillis {
+		return TaskSandboxMetricInput{}, fmt.Errorf("sandbox creation duration is invalid")
+	}
+	if input.RuntimeSeconds < 0 || input.RuntimeSeconds > maxTaskSandboxMetricMillis/1000 {
+		return TaskSandboxMetricInput{}, fmt.Errorf("sandbox runtime is invalid")
+	}
+	if input.CPUPercentPeak < 0 || input.CPUPercentPeak > maxTaskSandboxCPUPercent || math.IsNaN(input.CPUPercentPeak) || math.IsInf(input.CPUPercentPeak, 0) {
+		return TaskSandboxMetricInput{}, fmt.Errorf("sandbox CPU peak is invalid")
+	}
+	if input.MemoryBytesPeak > math.MaxInt64 {
+		return TaskSandboxMetricInput{}, fmt.Errorf("sandbox memory peak is invalid")
+	}
+	input.DestructionCause = strings.TrimSpace(input.DestructionCause)
+	if input.DestroyedAt == nil && input.DestructionCause != "" {
+		return TaskSandboxMetricInput{}, fmt.Errorf("sandbox destruction cause requires destruction time")
+	}
+	if input.DestroyedAt != nil && input.DestructionCause == "" {
+		return TaskSandboxMetricInput{}, fmt.Errorf("sandbox destruction cause is required")
+	}
+	if input.DestructionCause != "" && !validTaskSandboxDestructionCause(input.DestructionCause) {
+		return TaskSandboxMetricInput{}, fmt.Errorf("sandbox destruction cause is invalid")
+	}
+	if input.CollectedAt.IsZero() {
+		input.CollectedAt = time.Now()
+	}
+	return input, nil
+}
+
+func validTaskSandboxDestructionCause(cause string) bool {
+	switch cause {
+	case "task_closed", "task_deleted", "honeypot_detected", "task_timeout", "task_completed", "supervisor_shutdown":
+		return true
+	default:
+		return false
+	}
+}
+
+// UpsertTaskSandboxMetrics retains high-water marks and terminal lifecycle data
+// even after the disposable container disappears. Metrics are collected by the
+// control plane, so the Worker never gains database access.
+func (d *DB) UpsertTaskSandboxMetrics(metrics []TaskSandboxMetricInput) error {
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+	if len(metrics) == 0 {
+		return nil
+	}
+	normalized := make([]TaskSandboxMetricInput, 0, len(metrics))
+	for _, metric := range metrics {
+		value, err := normalizeTaskSandboxMetric(metric)
+		if err != nil {
+			return err
+		}
+		normalized = append(normalized, value)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("begin sandbox metrics: %w", err)
+	}
+	defer tx.Rollback()
+	for _, metric := range normalized {
+		_, err := tx.Exec(`
+			INSERT INTO task_sandbox_metrics(
+				task_id, sandbox_created_at, creation_millis, runtime_seconds,
+				cpu_percent_peak, memory_bytes_peak, destroyed_at, destruction_cause,
+				last_collected_at
+			)
+			SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+			WHERE EXISTS (SELECT 1 FROM tasks WHERE id=$1)
+			ON CONFLICT (task_id) DO UPDATE SET
+				sandbox_created_at=EXCLUDED.sandbox_created_at,
+				creation_millis=CASE WHEN EXCLUDED.sandbox_created_at > task_sandbox_metrics.sandbox_created_at
+					THEN EXCLUDED.creation_millis ELSE task_sandbox_metrics.creation_millis END,
+				runtime_seconds=CASE WHEN EXCLUDED.sandbox_created_at > task_sandbox_metrics.sandbox_created_at
+					THEN EXCLUDED.runtime_seconds ELSE GREATEST(task_sandbox_metrics.runtime_seconds, EXCLUDED.runtime_seconds) END,
+				cpu_percent_peak=CASE WHEN EXCLUDED.sandbox_created_at > task_sandbox_metrics.sandbox_created_at
+					THEN EXCLUDED.cpu_percent_peak ELSE GREATEST(task_sandbox_metrics.cpu_percent_peak, EXCLUDED.cpu_percent_peak) END,
+				memory_bytes_peak=CASE WHEN EXCLUDED.sandbox_created_at > task_sandbox_metrics.sandbox_created_at
+					THEN EXCLUDED.memory_bytes_peak ELSE GREATEST(task_sandbox_metrics.memory_bytes_peak, EXCLUDED.memory_bytes_peak) END,
+				destroyed_at=CASE WHEN EXCLUDED.sandbox_created_at > task_sandbox_metrics.sandbox_created_at
+					THEN EXCLUDED.destroyed_at ELSE COALESCE(task_sandbox_metrics.destroyed_at, EXCLUDED.destroyed_at) END,
+				destruction_cause=CASE
+					WHEN EXCLUDED.sandbox_created_at > task_sandbox_metrics.sandbox_created_at THEN EXCLUDED.destruction_cause
+					WHEN task_sandbox_metrics.destroyed_at IS NULL THEN EXCLUDED.destruction_cause
+					ELSE task_sandbox_metrics.destruction_cause
+				END,
+				last_collected_at=CASE WHEN EXCLUDED.sandbox_created_at > task_sandbox_metrics.sandbox_created_at
+					THEN EXCLUDED.last_collected_at ELSE GREATEST(task_sandbox_metrics.last_collected_at, EXCLUDED.last_collected_at) END
+			WHERE EXCLUDED.sandbox_created_at >= task_sandbox_metrics.sandbox_created_at`,
+			metric.TaskID, metric.CreatedAt, metric.CreationMillis, metric.RuntimeSeconds,
+			metric.CPUPercentPeak, int64(metric.MemoryBytesPeak), metric.DestroyedAt,
+			metric.DestructionCause, metric.CollectedAt)
+		if err != nil {
+			return fmt.Errorf("upsert sandbox metric for task %d: %w", metric.TaskID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sandbox metrics: %w", err)
+	}
+	return nil
+}
+
+// HoneypotAvoidanceEventCounts returns only fixed event categories from the
+// task audit trail. It cannot disclose target or Worker execution contents.
+func (d *DB) HoneypotAvoidanceEventCounts() (HoneypotAvoidanceEventCounts, error) {
+	if d == nil || d.DB == nil {
+		return HoneypotAvoidanceEventCounts{}, fmt.Errorf("database is unavailable")
+	}
+	var counts HoneypotAvoidanceEventCounts
+	err := d.QueryRow(`
+		SELECT
+			COUNT(*) FILTER (WHERE event_type='sandbox_egress_denied'),
+			COUNT(*) FILTER (WHERE severity='critical')
+		FROM task_security_events`).Scan(&counts.NetworkDeniedCount, &counts.CircuitBreakerCount)
+	if err != nil {
+		return HoneypotAvoidanceEventCounts{}, fmt.Errorf("query honeypot avoidance event counts: %w", err)
+	}
+	return counts, nil
+}

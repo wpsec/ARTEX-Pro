@@ -18,7 +18,9 @@ type fakeResolver struct {
 	ensure   []int64
 	lookup   []int64
 	stopped  []int64
+	causes   []string
 	readyErr error
+	metrics  runner.SandboxMetrics
 }
 
 func (f *fakeResolver) Ensure(_ context.Context, taskID int64) (string, error) {
@@ -31,12 +33,17 @@ func (f *fakeResolver) Lookup(_ context.Context, taskID int64) (string, bool, er
 	return f.endpoint, f.endpoint != "", nil
 }
 
-func (f *fakeResolver) Stop(_ context.Context, taskID int64) error {
+func (f *fakeResolver) Stop(_ context.Context, taskID int64, cause string) error {
 	f.stopped = append(f.stopped, taskID)
+	f.causes = append(f.causes, cause)
 	return nil
 }
 
 func (f *fakeResolver) Ready(context.Context) error { return f.readyErr }
+
+func (f *fakeResolver) SandboxMetrics(context.Context) (runner.SandboxMetrics, error) {
+	return f.metrics, nil
+}
 
 func newSandboxServer(t *testing.T, resolver *fakeResolver) (*runner.Signer, *Server) {
 	t.Helper()
@@ -192,8 +199,33 @@ func TestSandboxServerClosesOnlyVerifiedTaskSandbox(t *testing.T) {
 	if result.Code != http.StatusNoContent {
 		t.Fatalf("close status = %d: %s", result.Code, result.Body.String())
 	}
-	if len(resolver.stopped) != 1 || resolver.stopped[0] != 42 {
-		t.Fatalf("Stop calls = %#v", resolver.stopped)
+	if len(resolver.stopped) != 1 || resolver.stopped[0] != 42 || resolver.causes[0] != runner.TaskDestructionCauseClosed {
+		t.Fatalf("Stop calls = %#v causes=%#v", resolver.stopped, resolver.causes)
+	}
+}
+
+func TestSandboxServerMetricsExposeOnlyClassifiedLifecycleData(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	resolver := &fakeResolver{metrics: runner.SandboxMetrics{
+		CollectedAt:   now,
+		ActiveRunners: 1,
+		Tasks: []runner.SandboxTaskMetric{{
+			TaskID: 42, CreatedAt: now.Add(-time.Minute), CreationMillis: 80,
+			RuntimeSeconds: 60, CPUPercentPeak: 3.5, MemoryBytesPeak: 16 << 20,
+		}},
+	}}
+	_, gateway := newSandboxServer(t, resolver)
+	result := httptest.NewRecorder()
+	gateway.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if result.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d: %s", result.Code, result.Body.String())
+	}
+	var metrics runner.SandboxMetrics
+	if err := json.NewDecoder(result.Body).Decode(&metrics); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.ActiveRunners != 1 || len(metrics.Tasks) != 1 || metrics.Tasks[0].TaskID != 42 {
+		t.Fatalf("metrics = %#v", metrics)
 	}
 }
 

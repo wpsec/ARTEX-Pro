@@ -30,6 +30,7 @@ type ServerConfig struct {
 	PublicKeyPath       string
 	Workspace           string
 	ProxyAddr           string
+	SocksProxyAddr      string
 	ProxyCACert         string
 	SkillsDir           string
 	RequireNonRoot      bool
@@ -87,6 +88,7 @@ type Server struct {
 	publicKey           ed25519.PublicKey
 	workspace           string
 	proxyAddr           string
+	socksProxyAddr      string
 	proxyCA             string
 	skillsDir           string
 	requireNonRoot      bool
@@ -164,11 +166,17 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			return nil, fmt.Errorf("runner proxy CA must be a file")
 		}
 	}
+	socksProxy := strings.TrimSpace(cfg.SocksProxyAddr)
+	if socksProxy != "" {
+		if _, err := runnerSOCKSConfig(socksProxy); err != nil {
+			return nil, err
+		}
+	}
 	publicKey, err := loadPublicKey(cfg.PublicKeyPath)
 	if err != nil {
 		return nil, fmt.Errorf("load runner public key: %w", err)
 	}
-	return &Server{publicKey: publicKey, workspace: workspace, proxyAddr: proxyAddr, proxyCA: proxyCA, skillsDir: skillsDir, requireNonRoot: cfg.RequireNonRoot, requireReadOnlyRoot: cfg.RequireReadOnlyRoot,
+	return &Server{publicKey: publicKey, workspace: workspace, proxyAddr: proxyAddr, socksProxyAddr: socksProxy, proxyCA: proxyCA, skillsDir: skillsDir, requireNonRoot: cfg.RequireNonRoot, requireReadOnlyRoot: cfg.RequireReadOnlyRoot,
 		used: make(map[string]int64), revoked: make(map[int64]int64), active: make(map[int64]map[*exec.Cmd]struct{}), activeHTTP: make(map[int64]map[*activeHTTPRequest]struct{}), scratchTTL: defaultScratchTTL}, nil
 }
 
@@ -481,7 +489,18 @@ func (s *Server) runCommand(ctx context.Context, claim Capability, request Comma
 	defer cancel()
 	cmd := exec.Command("/bin/sh", "-c", request.Command)
 	cmd.Dir = workDir
-	cmd.Env = runnerEnv(workDir, tempDir, s.proxyAddr, s.proxyCA, s.skillsDir)
+	cmd.Env = runnerEnv(workDir, tempDir, s.proxyAddr, s.proxyCA, s.skillsDir, s.socksProxyAddr)
+	if s.socksProxyAddr != "" {
+		proxyConfig, err := runnerSOCKSConfig(s.socksProxyAddr)
+		if err != nil {
+			return CommandResponse{}, err
+		}
+		proxyPath := filepath.Join(tempDir, "proxychains.conf")
+		if err := os.WriteFile(proxyPath, []byte(proxyConfig), 0o600); err != nil {
+			return CommandResponse{}, fmt.Errorf("prepare TCP proxy configuration: %w", err)
+		}
+		cmd.Env = append(cmd.Env, "ARTEX_TCP_PROXY_CONFIG="+proxyPath)
+	}
 	prepareCommandGroup(cmd)
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
@@ -570,7 +589,7 @@ func (s *Server) workspaceIntegrityEvent() *IntegrityEvent {
 	return nil
 }
 
-func runnerEnv(workDir, tempDir, proxyAddr, proxyCA, skillsDir string) []string {
+func runnerEnv(workDir, tempDir, proxyAddr, proxyCA, skillsDir, socksProxyAddr string) []string {
 	env := []string{
 		"HOME=" + workDir,
 		"TMPDIR=" + tempDir,
@@ -581,13 +600,17 @@ func runnerEnv(workDir, tempDir, proxyAddr, proxyCA, skillsDir string) []string 
 	if skillsDir != "" {
 		env = append(env, "ARTEX_SKILL_DIR="+skillsDir)
 	}
+	if socksProxyAddr != "" {
+		env = append(env, "ALL_PROXY="+socksProxyAddr, "all_proxy="+socksProxyAddr)
+	} else if proxyAddr != "" {
+		env = append(env, "ALL_PROXY="+proxyAddr, "all_proxy="+proxyAddr)
+	}
 	if proxyAddr == "" {
 		return env
 	}
 	env = append(env,
 		"HTTP_PROXY="+proxyAddr, "HTTPS_PROXY="+proxyAddr,
 		"http_proxy="+proxyAddr, "https_proxy="+proxyAddr,
-		"ALL_PROXY="+proxyAddr, "all_proxy="+proxyAddr,
 		"NODE_USE_ENV_PROXY=1",
 	)
 	if proxyCA != "" {

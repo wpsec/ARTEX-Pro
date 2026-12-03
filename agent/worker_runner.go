@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,11 +24,12 @@ import (
 // not expose task stores, LLM credentials, JWT material, or arbitrary process
 // environment to the command surface.
 type WorkerCommandRun struct {
-	TaskID      int64
-	IntentID    int64
-	WorkingDir  string
-	ProxyAddr   string
-	ProxyCACert string
+	TaskID                          int64
+	IntentID                        int64
+	WorkingDir                      string
+	ProxyAddr                       string
+	ProxyCACert                     string
+	TargetHoneypotDetectionReporter TargetHoneypotHTTPDetectionReporter
 }
 
 // WorkerCommandRunner supplies process and scratch-file capabilities for one
@@ -62,6 +64,12 @@ type TaskCommandCloser interface {
 	CloseTask(context.Context, int64) error
 }
 
+// TaskCommandCloserWithCause keeps disposal diagnostics classified without
+// exposing a generic metadata channel across the Runner boundary.
+type TaskCommandCloserWithCause interface {
+	CloseTaskWithCause(context.Context, int64, string) error
+}
+
 // TaskHTTPExecutor routes a rendered custom HTTP tool request through the
 // task's Runner instead of letting the control plane originate target traffic.
 type TaskHTTPExecutor interface {
@@ -72,6 +80,12 @@ type TaskHTTPExecutor interface {
 // eligible for 蜜罐识别与规避任务 without exposing its control-plane state.
 type DedicatedWorkerRunnerHealthChecker interface {
 	CheckDedicatedRunner(context.Context) error
+}
+
+// DedicatedWorkerRunnerMetrics is available only from the disposable-container
+// Supervisor. It carries classified lifecycle data, never task payloads.
+type DedicatedWorkerRunnerMetrics interface {
+	SandboxMetrics(context.Context) (runner.SandboxMetrics, error)
 }
 
 // RunnerIntegritySignal contains only a fixed Runner self-integrity
@@ -172,6 +186,10 @@ func (r *RemoteWorkerCommandRunner) CloseTask(ctx context.Context, taskID int64)
 	return r.client.CloseTask(ctx, taskID)
 }
 
+func (r *RemoteWorkerCommandRunner) CloseTaskWithCause(ctx context.Context, taskID int64, cause string) error {
+	return r.client.CloseTaskWithCause(ctx, taskID, cause)
+}
+
 func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerCommandRun, request runner.HTTPRequest) (runner.HTTPResponse, error) {
 	response, err := r.client.HTTP(ctx, run.TaskID, run.IntentID, request)
 	if err != nil {
@@ -179,6 +197,16 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 	}
 	if response.IntegrityEvent != nil {
 		r.reportIntegrity(run, response.IntegrityEvent)
+	}
+	if signal := response.HoneypotSignal; signal != nil && run.TargetHoneypotDetectionReporter != nil {
+		if err := run.TargetHoneypotDetectionReporter(TargetHoneypotHTTPDetection{
+			TaskID: run.TaskID, IntentID: run.IntentID, TargetURL: request.URL,
+			Signal: signal.Signal, Confidence: signal.Confidence,
+		}); err != nil {
+			// The target request already completed. A temporary reporting problem must
+			// not turn a successful bounded operation into an unexplainable tool error.
+			log.Printf("[target-honeypot] 上报 Runner HTTP 检测结果失败: %v", err)
+		}
 	}
 	return response, nil
 }
@@ -201,6 +229,13 @@ func (r *RemoteWorkerCommandRunner) CheckDedicatedRunner(ctx context.Context) er
 		return fmt.Errorf("runner deployment is not ready")
 	}
 	return nil
+}
+
+func (r *RemoteWorkerCommandRunner) SandboxMetrics(ctx context.Context) (runner.SandboxMetrics, error) {
+	if r == nil || r.client == nil {
+		return runner.SandboxMetrics{}, fmt.Errorf("runner client is unavailable")
+	}
+	return r.client.SandboxMetrics(ctx)
 }
 
 func (r *RemoteWorkerCommandRunner) SetRunnerIntegritySignalHandler(handler func(RunnerIntegritySignal)) {

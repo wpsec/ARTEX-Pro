@@ -1218,10 +1218,35 @@ export interface Settings {
   // 兼容旧客户端的字段；新代码应使用 honeypot_avoidance_*。
   anti_honeypot_enabled?: boolean;
   anti_honeypot_runner_available?: boolean;
+  honeypot_avoidance_metrics?: HoneypotAvoidanceMetrics;
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+}
+
+export interface SandboxTaskMetric {
+  task_id: number;
+  created_at: string;
+  creation_millis: number;
+  runtime_seconds: number;
+  cpu_percent_peak: number;
+  memory_bytes_peak: number;
+  destroyed_at?: string;
+  destruction_cause?: string;
+}
+
+export interface HoneypotAvoidanceMetrics {
+  available: boolean;
+  active_runners: number;
+  queued_tasks: number;
+  oldest_queue_wait_seconds: number;
+  network_denied_count: number;
+  circuit_breaker_count: number;
+  cpu_percent_peak: number;
+  memory_bytes_peak: number;
+  collected_at?: string;
+  tasks?: SandboxTaskMetric[];
 }
 
 // ---- 漏洞 IM 推送 ----

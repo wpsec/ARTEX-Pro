@@ -6,7 +6,10 @@
 # 不再模拟 Next/Go 编译，速度快得多。
 #
 # 本地镜像构建请先用 build.sh 编译匹配架构的二进制，再按 README 的 Compose 命令构建。
+ARG DOCKER_CLI_VERSION=29.10.1
 ARG ZAP_VERSION=2.17.0
+FROM docker:${DOCKER_CLI_VERSION}-cli AS docker-cli-runtime
+
 FROM ghcr.io/zaproxy/zaproxy:${ZAP_VERSION} AS zap-runtime
 ARG ZAP_VERSION=2.17.0
 ARG ZAP_MCP_ADDON_VERSION=0.4.0
@@ -63,7 +66,7 @@ ARG TARGETARCH
 # Node 从 NodeSource 装 20.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap proxychains4 \
       openjdk-17-jre-headless \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
@@ -80,6 +83,8 @@ RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@late
 RUN npm install -g puppeteer-core@23.11.1 \
     && chromium_path="$(NODE_PATH="$(npm root -g)" node -e 'process.stdout.write(require("playwright").chromium.executablePath())')" \
     && ln -sf "$chromium_path" /usr/bin/chromium
+COPY --from=docker-cli-runtime /usr/local/bin/docker /usr/local/bin/docker
+COPY third_party/docker-cli/LICENSE /usr/share/doc/docker-cli/LICENSE
 COPY --from=zap-runtime /zap /opt/zap
 COPY --from=zap-runtime /zap/ApacheLicense-2.0.txt /usr/share/doc/puppeteer-core/LICENSE
 COPY --from=wafw00f-runtime /opt/wafw00f /opt/wafw00f

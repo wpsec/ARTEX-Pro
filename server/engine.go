@@ -19,6 +19,7 @@ import (
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/intercept"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 // isFKViolation reports whether err is a Postgres foreign-key violation (SQLSTATE
@@ -161,7 +162,7 @@ type Engine struct {
 	pauseLLM func(t *Task, errorKind string) bool
 	// runnerTaskClose destroys the remote task boundary after a terminal state or
 	// critical signal. It is configured once during Server startup.
-	runnerTaskClose func(taskID int64)
+	runnerTaskClose func(taskID int64, cause string)
 }
 
 type taskRuntime struct {
@@ -508,7 +509,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
 	if numericID, err := strconv.ParseInt(taskID, 10, 64); err == nil && numericID > 0 {
-		e.closeRunnerTask(numericID)
+		e.closeRunnerTaskWithCause(numericID, runner.TaskDestructionCauseDeleted)
 	}
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
@@ -641,11 +642,27 @@ func (e *Engine) SetLLMPauseHandler(fn func(t *Task, errorKind string) bool) {
 	e.pauseLLM = fn
 }
 
-func (e *Engine) SetRunnerTaskCloser(fn func(taskID int64)) { e.runnerTaskClose = fn }
+func (e *Engine) SetRunnerTaskCloser(fn func(taskID int64)) {
+	if fn == nil {
+		e.runnerTaskClose = nil
+		return
+	}
+	e.runnerTaskClose = func(taskID int64, _ string) { fn(taskID) }
+}
+
+// SetRunnerTaskCloserWithCause preserves the classified reason at the control
+// plane rather than inferring it after a Runner has already been removed.
+func (e *Engine) SetRunnerTaskCloserWithCause(fn func(taskID int64, cause string)) {
+	e.runnerTaskClose = fn
+}
 
 func (e *Engine) closeRunnerTask(taskID int64) {
+	e.closeRunnerTaskWithCause(taskID, runner.TaskDestructionCauseClosed)
+}
+
+func (e *Engine) closeRunnerTaskWithCause(taskID int64, cause string) {
 	if taskID > 0 && e.runnerTaskClose != nil {
-		e.runnerTaskClose(taskID)
+		e.runnerTaskClose(taskID, cause)
 	}
 }
 
@@ -1160,7 +1177,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
 					if taskID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
-						e.closeRunnerTask(taskID)
+						e.closeRunnerTaskWithCause(taskID, runner.TaskDestructionCauseCompleted)
 					}
 				}
 			}
@@ -1213,7 +1230,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
 				// 归为 stopped(而非 blocked)。
 				e.cancelExec(t.ID, agent.AbortGoalMet)
-				e.closeRunnerTask(taskIDInt)
+				e.closeRunnerTaskWithCause(taskIDInt, runner.TaskDestructionCauseCompleted)
 			}
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)

@@ -13,7 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { HoneypotAvoidanceMetrics, Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 
@@ -45,6 +45,7 @@ export default function SystemSettingsPage() {
   const [noaCompaction, setNoaCompaction] = React.useState(false);
   const [honeypotAvoidance, setHoneypotAvoidance] = React.useState(false);
   const [honeypotAvoidanceRunnerAvailable, setHoneypotAvoidanceRunnerAvailable] = React.useState(false);
+  const [honeypotAvoidanceMetrics, setHoneypotAvoidanceMetrics] = React.useState<HoneypotAvoidanceMetrics | null>(null);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
   const honeypotAvoidanceStatusLabel = (() => {
@@ -69,6 +70,7 @@ export default function SystemSettingsPage() {
     setNoaCompaction(!!s.noa_compaction);
     setHoneypotAvoidance(!!(s.honeypot_avoidance_enabled ?? s.anti_honeypot_enabled));
     setHoneypotAvoidanceRunnerAvailable(!!(s.honeypot_avoidance_runner_available ?? s.anti_honeypot_runner_available));
+    setHoneypotAvoidanceMetrics(s.honeypot_avoidance_metrics ?? null);
   }, []);
 
   const saveWorkers = () => {
@@ -341,9 +343,24 @@ export default function SystemSettingsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="honeypot-avoidance" className="font-normal text-muted-foreground text-sm">
-              {honeypotAvoidanceStatusLabel}
-            </Label>
+            <div className="space-y-1">
+              <Label htmlFor="honeypot-avoidance" className="font-normal text-muted-foreground text-sm">
+                {honeypotAvoidanceStatusLabel}
+              </Label>
+              {honeypotAvoidanceMetrics?.available ? (
+                <p className="text-muted-foreground text-xs">
+                  隔离 Runner：{honeypotAvoidanceMetrics.active_runners} 个；排队任务：
+                  {honeypotAvoidanceMetrics.queued_tasks} 个
+                  {honeypotAvoidanceMetrics.oldest_queue_wait_seconds > 0
+                    ? `；最长等待 ${honeypotAvoidanceMetrics.oldest_queue_wait_seconds} 秒`
+                    : ""}
+                  ；网络拒绝：{honeypotAvoidanceMetrics.network_denied_count} 次；任务熔断：
+                  {honeypotAvoidanceMetrics.circuit_breaker_count} 次；资源峰值：
+                  {honeypotAvoidanceMetrics.cpu_percent_peak.toFixed(1)}% CPU /
+                  {Math.ceil(honeypotAvoidanceMetrics.memory_bytes_peak / (1024 * 1024))} MiB 内存
+                </p>
+              ) : null}
+            </div>
             <Switch
               id="honeypot-avoidance"
               aria-describedby="honeypot-avoidance-description"

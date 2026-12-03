@@ -585,6 +585,25 @@ CREATE TABLE IF NOT EXISTS task_security_events (
 );
 CREATE INDEX IF NOT EXISTS idx_task_security_events_task_created
     ON task_security_events(task_id, created_at DESC, id DESC);
+
+-- 隔离 Runner 生命周期指标由控制面轮询 Supervisor 后写入。表中只保存固定的
+-- 资源与处置分类，不保存容器 ID、命令、目标、流量或控制面凭据。
+CREATE TABLE IF NOT EXISTS task_sandbox_metrics (
+    task_id             BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    sandbox_created_at  TIMESTAMPTZ NOT NULL,
+    creation_millis     BIGINT NOT NULL CHECK (creation_millis >= 0),
+    runtime_seconds     BIGINT NOT NULL DEFAULT 0 CHECK (runtime_seconds >= 0),
+    cpu_percent_peak    DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (cpu_percent_peak >= 0),
+    memory_bytes_peak   BIGINT NOT NULL DEFAULT 0 CHECK (memory_bytes_peak >= 0),
+    destroyed_at        TIMESTAMPTZ,
+    destruction_cause   TEXT NOT NULL DEFAULT '' CHECK (destruction_cause IN (
+                            '', 'task_closed', 'task_deleted', 'honeypot_detected',
+                            'task_timeout', 'task_completed', 'supervisor_shutdown'
+                        )),
+    last_collected_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_sandbox_metrics_collected
+    ON task_sandbox_metrics(last_collected_at DESC);
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.

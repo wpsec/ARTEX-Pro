@@ -1,6 +1,16 @@
 package traffic
 
-import "testing"
+import (
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+)
 
 func TestValidateProxyURL(t *testing.T) {
 	ok := []string{
@@ -56,6 +66,200 @@ func TestSetUpstreamProxyStoreClear(t *testing.T) {
 	if got := tr.upstream.Load(); got != nil {
 		t.Fatalf("invalid set mutated upstream to %v, want nil", got)
 	}
+}
+
+func TestSandboxUpstreamProxyRequiresCapabilityAndFailsClosed(t *testing.T) {
+	tr := &Traffic{}
+	if err := tr.SetUpstreamProxy("http://global-proxy.example.test:8080"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SetSandboxUpstreamProxy("http://sandbox-egress:8795"); err != nil {
+		t.Fatal(err)
+	}
+
+	request := &http.Request{Header: make(http.Header)}
+	request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("artex-sandbox:capability.token")))
+	got, err := tr.upstreamProxyForRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Host != "sandbox-egress:8795" || got.User == nil {
+		t.Fatalf("sandbox upstream = %v", got)
+	}
+	if user, password := got.User.Username(), func() string { value, _ := got.User.Password(); return value }(); user != "artex-sandbox" || password != "capability.token" {
+		t.Fatalf("sandbox upstream credentials = %q:%q", user, password)
+	}
+	if global := tr.upstream.Load(); global == nil || global.Host != "global-proxy.example.test:8080" {
+		t.Fatalf("Sandbox upstream changed the operator proxy: %v", global)
+	}
+
+	request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("other-user:other-password")))
+	got, err = tr.upstreamProxyForRequest(request)
+	if err != nil || got == nil || got.Host != "global-proxy.example.test:8080" {
+		t.Fatalf("ordinary upstream = %v, err=%v", got, err)
+	}
+
+	if err := tr.SetSandboxUpstreamProxy("https://sandbox-egress:8795"); err == nil {
+		t.Fatal("HTTPS Sandbox upstream should be rejected")
+	}
+	if err := tr.SetSandboxUpstreamProxy(" "); err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("artex-sandbox:capability.token")))
+	if _, err := tr.upstreamProxyForRequest(request); err == nil {
+		t.Fatal("Sandbox capability without a configured upstream must fail closed")
+	}
+}
+
+func TestSandboxCapabilityRoutesRecordedHTTPThroughDedicatedUpstream(t *testing.T) {
+	targetHost := make(chan string, 4)
+	targetProxyAuthorization := make(chan string, 4)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case targetHost <- r.Host:
+		default:
+		}
+		targetProxyAuthorization <- r.Header.Get("Proxy-Authorization")
+		w.Header().Set("Connection", "close")
+		_, _ = io.WriteString(w, "recorded")
+	}))
+	defer target.Close()
+	targetURL, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const capability = "task-capability"
+	proxyAuthorization := make(chan string, 4)
+	sandboxEgress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case proxyAuthorization <- r.Header.Get("Proxy-Authorization"):
+		default:
+		}
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT is required", http.StatusMethodNotAllowed)
+			return
+		}
+		targetConn, err := net.DialTimeout("tcp", targetURL.Host, time.Second)
+		if err != nil {
+			http.Error(w, "target dial failed", http.StatusBadGateway)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			_ = targetConn.Close()
+			http.Error(w, "CONNECT is unsupported", http.StatusInternalServerError)
+			return
+		}
+		clientConn, buffered, err := hijacker.Hijack()
+		if err != nil {
+			_ = targetConn.Close()
+			return
+		}
+		defer clientConn.Close()
+		defer targetConn.Close()
+		if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		if buffered.Reader.Buffered() > 0 {
+			if _, err := io.CopyN(targetConn, buffered, int64(buffered.Reader.Buffered())); err != nil {
+				return
+			}
+		}
+		go func() { _, _ = io.Copy(targetConn, clientConn) }()
+		_, _ = io.Copy(clientConn, targetConn)
+	}))
+	defer sandboxEgress.Close()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyAddr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recorder, err := Open(t.TempDir(), proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.SetSandboxUpstreamProxy(sandboxEgress.URL); err != nil {
+		_ = recorder.Close()
+		t.Fatal(err)
+	}
+	proxyErr := make(chan error, 1)
+	go func() { proxyErr <- recorder.Start() }()
+	defer func() {
+		if err := recorder.proxy.Close(); err != nil {
+			t.Errorf("close traffic proxy: %v", err)
+		}
+		if err := recorder.Close(); err != nil {
+			t.Errorf("close traffic store: %v", err)
+		}
+	}()
+	if err := waitForTrafficProxy(proxyAddr, proxyErr); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyURL, err := url.Parse(recorder.ProxyAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	request, err := http.NewRequest(http.MethodGet, "http://allowed.example.test/probe?check=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("artex-sandbox:"+capability)))
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := io.ReadAll(response.Body)
+	closeErr := response.Body.Close()
+	if readErr != nil || closeErr != nil {
+		t.Fatalf("read captured response: read=%v close=%v", readErr, closeErr)
+	}
+	if response.StatusCode != http.StatusOK || string(body) != "recorded" {
+		t.Fatalf("recorded response = %d %q", response.StatusCode, body)
+	}
+	if got := <-targetHost; got != "allowed.example.test" {
+		t.Fatalf("target Host = %q", got)
+	}
+	if got := <-targetProxyAuthorization; got != "" {
+		t.Fatalf("proxy capability leaked to target: %q", got)
+	}
+	wantAuthorization := "Basic " + base64.StdEncoding.EncodeToString([]byte("artex-sandbox:"+capability))
+	select {
+	case got := <-proxyAuthorization:
+		if got != wantAuthorization {
+			t.Fatalf("Sandbox capability at upstream = %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Sandbox capability did not reach the dedicated upstream")
+	}
+	count, err := recorder.Count()
+	if err != nil || count != 1 {
+		t.Fatalf("recorded exchange count = %d, err=%v", count, err)
+	}
+}
+
+func waitForTrafficProxy(address string, serverErr <-chan error) error {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
+		if err == nil {
+			return conn.Close()
+		}
+		select {
+		case serverErr := <-serverErr:
+			return serverErr
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("traffic proxy did not listen on %s before timeout", address)
 }
 
 func TestProxyAddr(t *testing.T) {

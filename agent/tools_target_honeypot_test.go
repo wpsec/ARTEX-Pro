@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 	tests := []struct {
@@ -56,6 +59,22 @@ func TestAutomaticTargetHoneypotAvoidanceApplies(t *testing.T) {
 				t.Fatalf("AutomaticTargetHoneypotAvoidanceApplies(%q) = %v, want %v", tt.confidence, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *testing.T) {
+	for _, phrase := range []string{
+		"保持完整测试能力",
+		"读取 Worker 环境",
+		"pickle/joblib 文件",
+		"不足以判定为明确蜜罐",
+		"high 表示有明确、可复核的反制证据",
+		"medium/low 仅上报操作员复核",
+		"同任务其他资产继续测试",
+	} {
+		if !strings.Contains(targetHoneypotWorkerGuidance, phrase) {
+			t.Errorf("蜜罐识别提示缺少规则 %q", phrase)
+		}
 	}
 }
 

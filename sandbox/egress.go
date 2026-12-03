@@ -1,8 +1,15 @@
 package sandbox
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +27,24 @@ import (
 const (
 	maxEgressAdminRequestBytes = 8 << 10
 	egressPolicyTimeout        = 3 * time.Second
+	egressProxyTokenLifetime   = 30 * time.Second
 )
+
+type egressDialer interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}
+
+type sandboxProxyTokenClaims struct {
+	TaskID     int64  `json:"task_id"`
+	RunnerIP   string `json:"runner_ip"`
+	Generation uint64 `json:"generation"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	Scheme     string `json:"scheme"`
+	Method     string `json:"method"`
+	HTTPHost   string `json:"http_host,omitempty"`
+	Expires    int64  `json:"expires"`
+}
 
 // EgressPolicyRequest contains only the task identity and connection facts. The
 // gateway intentionally never forwards command text, request bodies, or Runner
@@ -67,6 +91,12 @@ type HTTPPolicyAuthorizer struct {
 }
 
 func NewHTTPPolicyAuthorizer(endpoint, token string) (*HTTPPolicyAuthorizer, error) {
+	return NewHTTPPolicyAuthorizerWithTLS(endpoint, token, nil)
+}
+
+// NewHTTPPolicyAuthorizerWithTLS protects the egress-to-control-plane policy
+// link with a deployment-owned CA and optional client certificate.
+func NewHTTPPolicyAuthorizerWithTLS(endpoint, token string, tlsConfig *tls.Config) (*HTTPPolicyAuthorizer, error) {
 	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	token = strings.TrimSpace(token)
 	if _, err := validControlPlaneURL(endpoint, "sandbox egress policy endpoint"); err != nil {
@@ -77,6 +107,9 @@ func NewHTTPPolicyAuthorizer(endpoint, token string) (*HTTPPolicyAuthorizer, err
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig.Clone()
+	}
 	return &HTTPPolicyAuthorizer{
 		endpoint: endpoint,
 		token:    token,
@@ -188,39 +221,55 @@ func (a *HTTPPolicyAuthorizer) ReportDenied(ctx context.Context, input EgressDen
 // internal Sandbox network; AdminAddr belongs on a separate control network or
 // loopback listener which task containers cannot reach.
 type EgressProxyConfig struct {
-	ListenAddr     string
-	AdminAddr      string
-	AdminToken     string
-	PolicyEndpoint string
-	PolicyToken    string
-	ProtectedCIDRs []string
+	ListenAddr      string
+	SocksAddr       string
+	AdminAddr       string
+	UpstreamAddr    string
+	AdminToken      string
+	PolicyEndpoint  string
+	PolicyToken     string
+	TrafficProxyURL string
+	ProtectedCIDRs  []string
+	PolicyTLS       *tls.Config
+	AdminTLS        *tls.Config
 }
 
 type egressRegistration struct {
 	taskID     int64
 	supervisor string
+	generation uint64
+}
+
+type egressRequest struct {
+	registration egressRegistration
+	cancel       context.CancelFunc
 }
 
 // EgressProxy is the only process joined to both the Sandbox and external/control
 // networks. It identifies a Runner by Docker-assigned source IP and asks the
 // control plane for every outbound destination decision.
 type EgressProxy struct {
-	policy     EgressPolicyAuthorizer
-	adminToken string
-	protected  []netip.Prefix
+	policy              EgressPolicyAuthorizer
+	adminToken          string
+	trafficProxyAddress string
+	protected           []netip.Prefix
 
-	mu            sync.RWMutex
-	registrations map[netip.Addr]egressRegistration
-	deniedMu      sync.Mutex
-	denied        map[string]struct{}
+	mu               sync.RWMutex
+	registrations    map[netip.Addr]egressRegistration
+	socksConnections map[net.Conn]socksConnection
+	activeRequests   map[uint64]egressRequest
+	nextGeneration   uint64
+	nextRequest      uint64
+	deniedMu         sync.Mutex
+	denied           map[string]struct{}
 
-	resolver  func(context.Context, string) ([]netip.Addr, error)
-	dialer    net.Dialer
-	transport *http.Transport
+	resolver func(context.Context, string) ([]netip.Addr, error)
+	dialer   egressDialer
+	tokenKey [32]byte
 }
 
 func NewEgressProxy(cfg EgressProxyConfig) (*EgressProxy, error) {
-	policy, err := NewHTTPPolicyAuthorizer(cfg.PolicyEndpoint, cfg.PolicyToken)
+	policy, err := NewHTTPPolicyAuthorizerWithTLS(cfg.PolicyEndpoint, cfg.PolicyToken, cfg.PolicyTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -228,14 +277,18 @@ func NewEgressProxy(cfg EgressProxyConfig) (*EgressProxy, error) {
 }
 
 func newEgressProxy(cfg EgressProxyConfig, policy EgressPolicyAuthorizer) (*EgressProxy, error) {
-	if strings.TrimSpace(cfg.ListenAddr) == "" || strings.TrimSpace(cfg.AdminAddr) == "" {
-		return nil, errors.New("sandbox egress listen and admin addresses are required")
+	if strings.TrimSpace(cfg.ListenAddr) == "" || strings.TrimSpace(cfg.AdminAddr) == "" || strings.TrimSpace(cfg.UpstreamAddr) == "" {
+		return nil, errors.New("sandbox egress data, admin, and upstream listen addresses are required")
 	}
 	if strings.TrimSpace(cfg.AdminToken) == "" {
 		return nil, errors.New("sandbox egress admin token is required")
 	}
 	if policy == nil {
 		return nil, errors.New("sandbox egress policy authorizer is required")
+	}
+	_, trafficProxyAddress, err := parseTrafficProxyURL(cfg.TrafficProxyURL)
+	if err != nil {
+		return nil, err
 	}
 	protected := make([]netip.Prefix, 0, len(cfg.ProtectedCIDRs))
 	for _, raw := range cfg.ProtectedCIDRs {
@@ -249,28 +302,50 @@ func newEgressProxy(cfg EgressProxyConfig, policy EgressPolicyAuthorizer) (*Egre
 		return nil, errors.New("at least one sandbox protected CIDR is required")
 	}
 	p := &EgressProxy{
-		policy:        policy,
-		adminToken:    strings.TrimSpace(cfg.AdminToken),
-		protected:     protected,
-		registrations: make(map[netip.Addr]egressRegistration),
-		denied:        make(map[string]struct{}),
+		policy:              policy,
+		adminToken:          strings.TrimSpace(cfg.AdminToken),
+		trafficProxyAddress: trafficProxyAddress,
+		protected:           protected,
+		registrations:       make(map[netip.Addr]egressRegistration),
+		socksConnections:    make(map[net.Conn]socksConnection),
+		activeRequests:      make(map[uint64]egressRequest),
+		denied:              make(map[string]struct{}),
 		resolver: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
+		dialer: &net.Dialer{},
 	}
-	p.transport = &http.Transport{
-		Proxy:             nil,
-		DialContext:       p.dialContext,
-		ForceAttemptHTTP2: false,
+	if _, err := rand.Read(p.tokenKey[:]); err != nil {
+		return nil, fmt.Errorf("initialize sandbox egress request signer: %w", err)
 	}
 	return p, nil
 }
 
-// Serve listens on both separately routed interfaces until ctx is cancelled.
+// parseTrafficProxyURL accepts only the fixed, deployment-owned capture proxy.
+// The Runner never controls this endpoint, so it cannot route around egress or
+// choose a control-plane destination through a Proxy header.
+func parseTrafficProxyURL(raw string) (*url.URL, string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, "", errors.New("sandbox egress traffic proxy must be an HTTP URL with a host")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	if _, err := strconv.Atoi(port); err != nil {
+		return nil, "", errors.New("sandbox egress traffic proxy port is invalid")
+	}
+	return u, net.JoinHostPort(u.Hostname(), port), nil
+}
+
+// Serve keeps Runner traffic, administrator controls, and signed proxy traffic on separate listeners.
 func (p *EgressProxy) Serve(ctx context.Context, cfg EgressProxyConfig) error {
 	if p == nil {
 		return errors.New("sandbox egress proxy is unavailable")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	data, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen sandbox egress data plane: %w", err)
@@ -281,19 +356,43 @@ func (p *EgressProxy) Serve(ctx context.Context, cfg EgressProxyConfig) error {
 		return fmt.Errorf("listen sandbox egress admin plane: %w", err)
 	}
 	defer admin.Close()
+	upstream, err := net.Listen("tcp", cfg.UpstreamAddr)
+	if err != nil {
+		return fmt.Errorf("listen sandbox egress upstream proxy: %w", err)
+	}
+	defer upstream.Close()
+	if cfg.AdminTLS != nil {
+		admin = tls.NewListener(admin, cfg.AdminTLS)
+	}
 	dataServer := &http.Server{Handler: p.DataHandler(), ReadHeaderTimeout: 10 * time.Second}
 	adminServer := &http.Server{Handler: p.AdminHandler(), ReadHeaderTimeout: 10 * time.Second}
-	errCh := make(chan error, 2)
+	upstreamServer := &http.Server{Handler: p.UpstreamHandler(), ReadHeaderTimeout: 10 * time.Second}
+	errCh := make(chan error, 4)
+	if cfg.SocksAddr != "" {
+		socks, err := net.Listen("tcp", cfg.SocksAddr)
+		if err != nil {
+			return fmt.Errorf("listen sandbox egress SOCKS data plane: %w", err)
+		}
+		defer socks.Close()
+		go func() { errCh <- p.serveSOCKS(ctx, socks) }()
+	}
 	go func() { errCh <- dataServer.Serve(data) }()
 	go func() { errCh <- adminServer.Serve(admin) }()
+	go func() { errCh <- upstreamServer.Serve(upstream) }()
 	select {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = dataServer.Shutdown(shutdownCtx)
 		_ = adminServer.Shutdown(shutdownCtx)
+		_ = upstreamServer.Shutdown(shutdownCtx)
 		return nil
 	case err := <-errCh:
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = dataServer.Shutdown(shutdownCtx)
+		_ = adminServer.Shutdown(shutdownCtx)
+		_ = upstreamServer.Shutdown(shutdownCtx)
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -304,6 +403,69 @@ func (p *EgressProxy) Serve(ctx context.Context, cfg EgressProxyConfig) error {
 func (p *EgressProxy) DataHandler() http.Handler { return http.HandlerFunc(p.serveData) }
 
 func (p *EgressProxy) AdminHandler() http.Handler { return http.HandlerFunc(p.serveAdmin) }
+
+func (p *EgressProxy) UpstreamHandler() http.Handler { return http.HandlerFunc(p.serveUpstream) }
+
+func (p *EgressProxy) signProxyToken(claims sandboxProxyTokenClaims) (string, error) {
+	claims.Expires = time.Now().Add(egressProxyTokenLifetime).Unix()
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", fmt.Errorf("encode sandbox egress request authorization: %w", err)
+	}
+	mac := hmac.New(sha256.New, p.tokenKey[:])
+	if _, err := mac.Write(payload); err != nil {
+		return "", fmt.Errorf("sign sandbox egress request authorization: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+func (p *EgressProxy) verifyProxyToken(token string) (sandboxProxyTokenClaims, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 {
+		return sandboxProxyTokenClaims{}, errors.New("proxy authorization is invalid")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return sandboxProxyTokenClaims{}, errors.New("proxy authorization is invalid")
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return sandboxProxyTokenClaims{}, errors.New("proxy authorization is invalid")
+	}
+	mac := hmac.New(sha256.New, p.tokenKey[:])
+	if _, err := mac.Write(payload); err != nil {
+		return sandboxProxyTokenClaims{}, fmt.Errorf("verify sandbox egress request authorization: %w", err)
+	}
+	if !hmac.Equal(signature, mac.Sum(nil)) {
+		return sandboxProxyTokenClaims{}, errors.New("proxy authorization is invalid")
+	}
+	var claims sandboxProxyTokenClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return sandboxProxyTokenClaims{}, errors.New("proxy authorization is invalid")
+	}
+	if claims.TaskID <= 0 || claims.RunnerIP == "" || claims.Generation == 0 || claims.Host == "" || claims.Port < 1 || claims.Port > 65535 || (claims.Scheme != "http" && claims.Scheme != "https") || claims.Method == "" || claims.Expires < time.Now().Unix() || claims.Expires > time.Now().Add(egressProxyTokenLifetime).Unix() {
+		return sandboxProxyTokenClaims{}, errors.New("proxy authorization is expired or invalid")
+	}
+	return claims, nil
+}
+
+func sandboxProxyAuthorization(token string) string {
+	credentials := base64.StdEncoding.EncodeToString([]byte("artex-sandbox:" + token))
+	return "Basic " + credentials
+}
+
+func sandboxProxyTokenFromAuthorization(header string) (string, bool) {
+	const prefix = "Basic "
+	if !strings.HasPrefix(header, prefix) {
+		return "", false
+	}
+	credentials, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(header, prefix))
+	if err != nil {
+		return "", false
+	}
+	username, password, ok := strings.Cut(string(credentials), ":")
+	return password, ok && username == "artex-sandbox" && password != ""
+}
 
 func (p *EgressProxy) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	if !p.authorizedAdmin(r) {
@@ -359,9 +521,32 @@ func (p *EgressProxy) serveAdmin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "supervisor is required", http.StatusBadRequest)
 			return
 		}
+		ip = ip.Unmap()
+		registration := egressRegistration{taskID: taskID, supervisor: strings.TrimSpace(request.Supervisor)}
 		p.mu.Lock()
-		p.registrations[ip.Unmap()] = egressRegistration{taskID: taskID, supervisor: strings.TrimSpace(request.Supervisor)}
+		conflict := false
+		for registeredIP, existing := range p.registrations {
+			sameOwner := existing.taskID == registration.taskID && existing.supervisor == registration.supervisor
+			if (registeredIP == ip && !sameOwner) || (registeredIP != ip && sameOwner) {
+				conflict = true
+				break
+			}
+			if registeredIP == ip && sameOwner {
+				registration = existing
+			}
+		}
+		if !conflict {
+			if registration.generation == 0 {
+				p.nextGeneration++
+				registration.generation = p.nextGeneration
+			}
+			p.registrations[ip] = registration
+		}
 		p.mu.Unlock()
+		if conflict {
+			http.Error(w, "sandbox registration conflicts with an existing runner", http.StatusConflict)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodDelete:
 		supervisor := strings.TrimSpace(r.URL.Query().Get("supervisor"))
@@ -391,6 +576,16 @@ func (p *EgressProxy) authorizedAdmin(r *http.Request) bool {
 func (p *EgressProxy) clearSupervisor(supervisor string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	for _, connection := range p.socksConnections {
+		if connection.registration.supervisor == supervisor {
+			connection.cancel()
+		}
+	}
+	for _, request := range p.activeRequests {
+		if request.registration.supervisor == supervisor {
+			request.cancel()
+		}
+	}
 	for ip, registration := range p.registrations {
 		if registration.supervisor == supervisor {
 			delete(p.registrations, ip)
@@ -401,6 +596,16 @@ func (p *EgressProxy) clearSupervisor(supervisor string) {
 func (p *EgressProxy) removeTask(taskID int64, supervisor string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	for _, connection := range p.socksConnections {
+		if connection.registration.taskID == taskID && connection.registration.supervisor == supervisor {
+			connection.cancel()
+		}
+	}
+	for _, request := range p.activeRequests {
+		if request.registration.taskID == taskID && request.registration.supervisor == supervisor {
+			request.cancel()
+		}
+	}
 	for ip, registration := range p.registrations {
 		if registration.taskID == taskID && registration.supervisor == supervisor {
 			delete(p.registrations, ip)
@@ -409,43 +614,100 @@ func (p *EgressProxy) removeTask(taskID int64, supervisor string) {
 }
 
 func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
-	taskID, err := p.taskForRemote(r.RemoteAddr)
+	ip, registration, err := p.registrationForRemote(r.RemoteAddr)
 	if err != nil {
 		http.Error(w, "sandbox egress source is not registered", http.StatusForbidden)
 		return
 	}
+	ctx, release, ok := p.trackRegisteredRequest(r.Context(), ip, registration.taskID, registration.generation)
+	if !ok {
+		http.Error(w, "sandbox egress source is not registered", http.StatusForbidden)
+		return
+	}
+	defer release()
+	r = r.WithContext(ctx)
+	taskID := registration.taskID
 	host, port, scheme, err := egressDestination(r)
 	if err != nil {
 		http.Error(w, "sandbox egress destination is invalid", http.StatusBadRequest)
 		return
 	}
-	if err := p.checkDestination(r.Context(), taskID, host, port, scheme); err != nil {
+	if r.Method != http.MethodConnect && scheme == "https" {
+		http.Error(w, "HTTPS proxy requests must use CONNECT", http.StatusBadRequest)
+		return
+	}
+	if _, err := p.checkDestination(r.Context(), taskID, host, port, scheme); err != nil {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
 		return
 	}
 	if r.Method == http.MethodConnect {
-		p.serveConnect(w, r, host, port)
+		token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method})
+		if err != nil {
+			http.Error(w, "sandbox egress request could not be authorized", http.StatusInternalServerError)
+			return
+		}
+		p.serveConnect(w, r, host, port, token)
 		return
 	}
-	p.serveHTTP(w, r)
+	if err := p.authorizeHTTPHost(r.Context(), taskID, r, host, port, scheme); err != nil {
+		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		return
+	}
+	httpHost := strings.TrimSpace(r.Host)
+	if httpHost == "" {
+		httpHost = r.URL.Host
+	}
+	token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, HTTPHost: httpHost})
+	if err != nil {
+		http.Error(w, "sandbox egress request could not be authorized", http.StatusInternalServerError)
+		return
+	}
+	p.serveHTTP(w, r, token)
 }
 
 func (p *EgressProxy) taskForRemote(remote string) (int64, error) {
+	_, registration, err := p.registrationForRemote(remote)
+	return registration.taskID, err
+}
+
+func (p *EgressProxy) registrationForRemote(remote string) (netip.Addr, egressRegistration, error) {
 	host, _, err := net.SplitHostPort(remote)
 	if err != nil {
-		return 0, err
+		return netip.Addr{}, egressRegistration{}, err
 	}
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
-		return 0, err
+		return netip.Addr{}, egressRegistration{}, err
 	}
 	p.mu.RLock()
 	registration, ok := p.registrations[ip.Unmap()]
 	p.mu.RUnlock()
 	if !ok || registration.taskID <= 0 {
-		return 0, errors.New("unregistered sandbox source")
+		return netip.Addr{}, egressRegistration{}, errors.New("unregistered sandbox source")
 	}
-	return registration.taskID, nil
+	return ip.Unmap(), registration, nil
+}
+
+func (p *EgressProxy) trackRegisteredRequest(parent context.Context, ip netip.Addr, taskID int64, generation uint64) (context.Context, func(), bool) {
+	ctx, cancel := context.WithCancel(parent)
+	p.mu.Lock()
+	registration, registered := p.registrations[ip.Unmap()]
+	if !registered || registration.taskID != taskID || registration.generation != generation {
+		p.mu.Unlock()
+		cancel()
+		return nil, nil, false
+	}
+	p.nextRequest++
+	requestID := p.nextRequest
+	p.activeRequests[requestID] = egressRequest{registration: registration, cancel: cancel}
+	p.mu.Unlock()
+	release := func() {
+		cancel()
+		p.mu.Lock()
+		delete(p.activeRequests, requestID)
+		p.mu.Unlock()
+	}
+	return ctx, release, true
 }
 
 func egressDestination(r *http.Request) (host string, port int, scheme string, err error) {
@@ -501,16 +763,47 @@ func normalizeEgressHost(value string) (string, int, error) {
 	return value, 0, nil
 }
 
-func (p *EgressProxy) checkDestination(ctx context.Context, taskID int64, host string, port int, scheme string) error {
+func (p *EgressProxy) checkDestination(ctx context.Context, taskID int64, host string, port int, scheme string) (netip.Addr, error) {
 	addresses, err := p.resolveAddresses(ctx, host)
 	if err != nil {
-		return err
+		return netip.Addr{}, err
 	}
+	var pinnedAddress netip.Addr
 	for _, address := range addresses {
 		if p.protectedAddress(address) {
 			p.reportHardDeny(taskID, "protected_destination")
-			return errors.New("destination is protected")
+			return netip.Addr{}, errors.New("destination is protected")
 		}
+		if !pinnedAddress.IsValid() {
+			pinnedAddress = address.Unmap()
+		}
+	}
+	if !pinnedAddress.IsValid() {
+		return netip.Addr{}, errors.New("destination name could not be resolved")
+	}
+	policyCtx, cancel := context.WithTimeout(ctx, egressPolicyTimeout)
+	defer cancel()
+	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, Host: host, Port: port, Scheme: scheme})
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if !decision.Allowed {
+		return netip.Addr{}, errors.New("destination is outside task authorization")
+	}
+	return pinnedAddress, nil
+}
+
+func (p *EgressProxy) authorizeHTTPHost(ctx context.Context, taskID int64, r *http.Request, targetHost string, targetPort int, scheme string) error {
+	requestHost := strings.TrimSpace(r.Host)
+	if requestHost == "" {
+		requestHost = r.URL.Host
+	}
+	host, port, err := splitEgressHostPort(requestHost, targetPort)
+	if err != nil {
+		return errors.New("HTTP Host authority is invalid")
+	}
+	if host == targetHost && port == targetPort {
+		return nil
 	}
 	policyCtx, cancel := context.WithTimeout(ctx, egressPolicyTimeout)
 	defer cancel()
@@ -519,7 +812,7 @@ func (p *EgressProxy) checkDestination(ctx context.Context, taskID int64, host s
 		return err
 	}
 	if !decision.Allowed {
-		return errors.New("destination is outside task authorization")
+		return errors.New("HTTP Host is outside task authorization")
 	}
 	return nil
 }
@@ -603,15 +896,58 @@ func (p *EgressProxy) dialContext(ctx context.Context, network, address string) 
 	return nil, errors.New("destination could not be reached")
 }
 
-func (p *EgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
+func (p *EgressProxy) dialTrafficProxyContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if p == nil || network != "tcp" || address != p.trafficProxyAddress {
+		return nil, errors.New("sandbox egress traffic proxy destination is invalid")
+	}
+	return p.dialer.DialContext(ctx, network, address)
+}
+
+func (p *EgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request, token string) {
 	request := r.Clone(r.Context())
 	request.RequestURI = ""
+	request.Host = r.Host
+	if request.Host == "" {
+		request.Host = r.URL.Host
+	}
 	request.Header.Del("Proxy-Authorization")
 	request.Header.Del("Proxy-Connection")
-	response, err := p.transport.RoundTrip(request)
+	request.Header.Set("Proxy-Authorization", sandboxProxyAuthorization(token))
+	upstream, err := p.dialTrafficProxyContext(r.Context(), "tcp", p.trafficProxyAddress)
 	if err != nil {
 		http.Error(w, "sandbox egress request failed", http.StatusBadGateway)
 		return
+	}
+	stopClose := context.AfterFunc(r.Context(), func() { _ = upstream.Close() })
+	defer func() {
+		stopClose()
+		_ = upstream.Close()
+	}()
+	targetURL := request.URL.Scheme + "://" + request.URL.Host + request.URL.RequestURI()
+	rewriter := &absoluteRequestLineWriter{
+		writer: upstream,
+		line:   []byte(fmt.Sprintf("%s %s HTTP/1.1\r\n", request.Method, targetURL)),
+	}
+	if err := request.Write(rewriter); err != nil {
+		http.Error(w, "sandbox egress request failed", http.StatusBadGateway)
+		return
+	}
+	if !rewriter.wroteLine {
+		http.Error(w, "sandbox egress request failed", http.StatusBadGateway)
+		return
+	}
+	reader := bufio.NewReader(upstream)
+	var response *http.Response
+	for {
+		response, err = http.ReadResponse(reader, request)
+		if err != nil {
+			http.Error(w, "sandbox egress request failed", http.StatusBadGateway)
+			return
+		}
+		if response.StatusCode < 100 || response.StatusCode >= 200 || response.StatusCode == http.StatusSwitchingProtocols {
+			break
+		}
+		response.Body.Close()
 	}
 	defer response.Body.Close()
 	for key, values := range response.Header {
@@ -623,13 +959,55 @@ func (p *EgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, response.Body)
 }
 
-func (p *EgressProxy) serveConnect(w http.ResponseWriter, r *http.Request, host string, port int) {
+type absoluteRequestLineWriter struct {
+	writer    io.Writer
+	line      []byte
+	prefix    []byte
+	wroteLine bool
+}
+
+func (w *absoluteRequestLineWriter) Write(data []byte) (int, error) {
+	if w.wroteLine {
+		return w.writer.Write(data)
+	}
+	combined := append(w.prefix, data...)
+	lineEnd := bytes.Index(combined, []byte("\r\n"))
+	if lineEnd < 0 {
+		w.prefix = combined
+		return len(data), nil
+	}
+	if err := writeAll(w.writer, w.line); err != nil {
+		return 0, err
+	}
+	if err := writeAll(w.writer, combined[lineEnd+2:]); err != nil {
+		return 0, err
+	}
+	w.prefix = nil
+	w.wroteLine = true
+	return len(data), nil
+}
+
+func writeAll(writer io.Writer, data []byte) error {
+	for len(data) > 0 {
+		written, err := writer.Write(data)
+		data = data[written:]
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func (p *EgressProxy) serveConnect(w http.ResponseWriter, r *http.Request, host string, port int, token string) {
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "sandbox egress does not support tunnels", http.StatusInternalServerError)
 		return
 	}
-	upstream, err := p.dialContext(r.Context(), "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	upstream, err := p.dialTrafficProxyTunnel(r.Context(), net.JoinHostPort(host, strconv.Itoa(port)), token)
 	if err != nil {
 		http.Error(w, "sandbox egress tunnel failed", http.StatusBadGateway)
 		return
@@ -640,6 +1018,11 @@ func (p *EgressProxy) serveConnect(w http.ResponseWriter, r *http.Request, host 
 		return
 	}
 	defer client.Close()
+	stopOnCancel := context.AfterFunc(r.Context(), func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	})
+	defer stopOnCancel()
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		return
 	}
@@ -655,6 +1038,209 @@ func (p *EgressProxy) serveConnect(w http.ResponseWriter, r *http.Request, host 
 	}()
 	_, _ = io.Copy(client, upstream)
 	<-done
+}
+
+type bufferedEgressConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedEgressConn) Read(data []byte) (int, error) {
+	return c.reader.Read(data)
+}
+
+func (p *EgressProxy) dialTrafficProxyTunnel(ctx context.Context, target, token string) (net.Conn, error) {
+	upstream, err := p.dialTrafficProxyContext(ctx, "tcp", p.trafficProxyAddress)
+	if err != nil {
+		return nil, err
+	}
+	request := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
+	request.Header.Set("Proxy-Authorization", sandboxProxyAuthorization(token))
+	if err := request.Write(upstream); err != nil {
+		upstream.Close()
+		return nil, err
+	}
+	reader := bufio.NewReader(upstream)
+	response, err := http.ReadResponse(reader, request)
+	if err != nil {
+		upstream.Close()
+		return nil, err
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		response.Body.Close()
+		upstream.Close()
+		return nil, fmt.Errorf("sandbox traffic proxy tunnel failed: status %d", response.StatusCode)
+	}
+	response.Body.Close()
+	return &bufferedEgressConn{Conn: upstream, reader: reader}, nil
+}
+
+func (p *EgressProxy) serveUpstream(w http.ResponseWriter, r *http.Request) {
+	token, ok := sandboxProxyTokenFromAuthorization(r.Header.Get("Proxy-Authorization"))
+	if !ok {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="sandbox-egress"`)
+		http.Error(w, "sandbox egress authorization is required", http.StatusProxyAuthRequired)
+		return
+	}
+	claims, err := p.verifyProxyToken(token)
+	if err != nil {
+		http.Error(w, "sandbox egress authorization is invalid", http.StatusForbidden)
+		return
+	}
+	ip, err := netip.ParseAddr(claims.RunnerIP)
+	if err != nil {
+		http.Error(w, "sandbox egress authorization is invalid", http.StatusForbidden)
+		return
+	}
+	ctx, release, registered := p.trackRegisteredRequest(r.Context(), ip, claims.TaskID, claims.Generation)
+	if !registered {
+		http.Error(w, "sandbox egress authorization is revoked", http.StatusForbidden)
+		return
+	}
+	defer release()
+	r = r.WithContext(ctx)
+	if r.Method == http.MethodConnect {
+		p.serveAuthorizedConnect(w, r, claims)
+		return
+	}
+	p.serveAuthorizedHTTP(w, r, claims)
+}
+
+func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request, claims sandboxProxyTokenClaims) {
+	if r.Method != claims.Method || claims.Scheme != "http" {
+		http.Error(w, "sandbox egress request does not match its authorization", http.StatusForbidden)
+		return
+	}
+	host, port, scheme, err := egressDestination(r)
+	if err != nil || scheme != claims.Scheme || port != claims.Port || !sameEgressHost(host, claims.Host) {
+		http.Error(w, "sandbox egress request does not match its authorization", http.StatusForbidden)
+		return
+	}
+	requestHost := strings.TrimSpace(r.Host)
+	if requestHost == "" {
+		requestHost = r.URL.Host
+	}
+	if !sameEgressAuthority(requestHost, claims.HTTPHost, claims.Port) {
+		http.Error(w, "sandbox egress HTTP host does not match its authorization", http.StatusForbidden)
+		return
+	}
+	address, err := p.checkDestination(r.Context(), claims.TaskID, claims.Host, claims.Port, claims.Scheme)
+	if err != nil {
+		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		return
+	}
+	if err := p.authorizeHTTPHost(r.Context(), claims.TaskID, r, claims.Host, claims.Port, claims.Scheme); err != nil {
+		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		return
+	}
+	request := r.Clone(r.Context())
+	request.RequestURI = ""
+	request.Header.Del("Proxy-Authorization")
+	request.Header.Del("Proxy-Connection")
+	request.URL = cloneURL(r.URL)
+	request.URL.Scheme = "http"
+	request.URL.Host = net.JoinHostPort(claims.Host, strconv.Itoa(claims.Port))
+	request.Host = claims.HTTPHost
+	targetAuthority := net.JoinHostPort(claims.Host, strconv.Itoa(claims.Port))
+	transport := &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, target string) (net.Conn, error) {
+			if network != "tcp" || target != targetAuthority {
+				return nil, errors.New("sandbox egress target dial does not match its authorization")
+			}
+			return p.dialer.DialContext(ctx, network, net.JoinHostPort(address.String(), strconv.Itoa(claims.Port)))
+		},
+	}
+	defer transport.CloseIdleConnections()
+	response, err := transport.RoundTrip(request)
+	if err != nil {
+		http.Error(w, "sandbox egress request failed", http.StatusBadGateway)
+		return
+	}
+	defer response.Body.Close()
+	for key, values := range response.Header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	w.WriteHeader(response.StatusCode)
+	if _, err := io.Copy(w, response.Body); err != nil {
+		return
+	}
+}
+
+func (p *EgressProxy) serveAuthorizedConnect(w http.ResponseWriter, r *http.Request, claims sandboxProxyTokenClaims) {
+	if r.Method != http.MethodConnect || (claims.Scheme != "http" && claims.Scheme != "https") ||
+		(claims.Scheme == "https" && claims.Method != http.MethodConnect) ||
+		(claims.Scheme == "http" && claims.Method == http.MethodConnect) {
+		http.Error(w, "sandbox egress tunnel does not match its authorization", http.StatusForbidden)
+		return
+	}
+	host, port, err := splitEgressHostPort(r.Host, claims.Port)
+	if err != nil || port != claims.Port || !sameEgressHost(host, claims.Host) {
+		http.Error(w, "sandbox egress tunnel does not match its authorization", http.StatusForbidden)
+		return
+	}
+	address, err := p.checkDestination(r.Context(), claims.TaskID, claims.Host, claims.Port, claims.Scheme)
+	if err != nil {
+		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		return
+	}
+	upstream, err := p.dialer.DialContext(r.Context(), "tcp", net.JoinHostPort(address.String(), strconv.Itoa(claims.Port)))
+	if err != nil {
+		http.Error(w, "sandbox egress tunnel failed", http.StatusBadGateway)
+		return
+	}
+	defer upstream.Close()
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "sandbox egress does not support tunnels", http.StatusInternalServerError)
+		return
+	}
+	client, buffered, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+	defer client.Close()
+	stopOnCancel := context.AfterFunc(r.Context(), func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	})
+	defer stopOnCancel()
+	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		return
+	}
+	if buffered.Reader.Buffered() > 0 {
+		if _, err := io.CopyN(upstream, buffered, int64(buffered.Reader.Buffered())); err != nil {
+			return
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(upstream, client)
+		close(done)
+	}()
+	_, _ = io.Copy(client, upstream)
+	<-done
+}
+
+func sameEgressHost(left, right string) bool {
+	return strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(left), "."), strings.TrimSuffix(strings.TrimSpace(right), "."))
+}
+
+func sameEgressAuthority(left, right string, defaultPort int) bool {
+	leftHost, leftPort, leftErr := splitEgressHostPort(left, defaultPort)
+	rightHost, rightPort, rightErr := splitEgressHostPort(right, defaultPort)
+	return leftErr == nil && rightErr == nil && leftPort == rightPort && sameEgressHost(leftHost, rightHost)
+}
+
+func cloneURL(source *url.URL) *url.URL {
+	if source == nil {
+		return &url.URL{}
+	}
+	copy := *source
+	return &copy
 }
 
 func writeEgressJSON(w http.ResponseWriter, status int, value any) {

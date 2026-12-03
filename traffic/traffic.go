@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -174,6 +175,9 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// sandboxUpstream receives only short-lived, task-bound capabilities issued by
+	// the Sandbox gateway. It is separate from the operator-configured global proxy.
+	sandboxUpstream atomic.Pointer[url.URL]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -227,7 +231,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	p.SetUpstreamProxy(t.upstreamProxyForRequest)
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -336,6 +340,61 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	return nil
 }
 
+// SetSandboxUpstreamProxy routes only requests carrying a Sandbox-issued proxy
+// capability to the isolated egress gateway.
+func (t *Traffic) SetSandboxUpstreamProxy(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		t.sandboxUpstream.Store(nil)
+		return nil
+	}
+	u, err := ValidateProxyURL(raw)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return errors.New("Sandbox egress upstream must be a plain HTTP proxy URL without credentials or path")
+	}
+	copy := *u
+	copy.Path = ""
+	t.sandboxUpstream.Store(&copy)
+	return nil
+}
+
+func (t *Traffic) upstreamProxyForRequest(request *http.Request) (*url.URL, error) {
+	if request != nil {
+		token, marked := trafficSandboxProxyToken(request.Header.Get("Proxy-Authorization"))
+		if marked {
+			if token == "" {
+				return nil, errors.New("Sandbox egress capability is empty")
+			}
+			upstream := t.sandboxUpstream.Load()
+			if upstream == nil {
+				return nil, errors.New("Sandbox egress upstream is not configured")
+			}
+			copy := *upstream
+			copy.User = url.UserPassword("artex-sandbox", token)
+			return &copy, nil
+		}
+	}
+	return t.upstream.Load(), nil
+}
+
+func trafficSandboxProxyToken(header string) (string, bool) {
+	const prefix = "Basic "
+	if !strings.HasPrefix(header, prefix) {
+		return "", false
+	}
+	credentials, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(header, prefix))
+	if err != nil {
+		return "", false
+	}
+	username, password, ok := strings.Cut(string(credentials), ":")
+	if !ok || username != "artex-sandbox" {
+		return "", false
+	}
+	return password, true
+}
+
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
 // user:pass), returning the parsed URL. Exposed so callers can validate a global
 // proxy before persisting it even when the traffic proxy itself is disabled.
@@ -398,6 +457,15 @@ type sink struct {
 	t *Traffic
 }
 
+func (s *sink) Requestheaders(flow *mproxy.Flow) {
+	if flow == nil || flow.Request == nil {
+		return
+	}
+	flow.Request.Header = flow.Request.Header.Clone()
+	flow.Request.Header.Del("Proxy-Authorization")
+	flow.Request.Header.Del("Proxy-Connection")
+}
+
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
@@ -447,16 +515,17 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	host := f.Request.URL.Hostname()
+	recordedURL := displayRequestURL(f.Request.URL, requestHost(f.Request))
+	host := recordedURL.Hostname()
 	method := f.Request.Method
-	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
+	tmpl := db.TemplatePath(recordedURL.EscapedPath())
 	n := t.seq.Add(1)
 	now := time.Now()
 	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
 
 	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
-	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
+	url := recordedURL.String()
+	reqHead := fmt.Sprintf("%s %s %s\n%s", method, recordedURL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
@@ -516,6 +585,32 @@ VALUES(?,?,?,?,?,?,?)`,
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
 	}
+}
+
+func requestHost(request *mproxy.Request) string {
+	if request == nil {
+		return ""
+	}
+	if raw := request.Raw(); raw != nil {
+		return raw.Host
+	}
+	return ""
+}
+
+func displayRequestURL(requestURL *url.URL, host string) *url.URL {
+	if requestURL == nil {
+		return &url.URL{}
+	}
+	displayURL := *requestURL
+	if net.ParseIP(displayURL.Hostname()) == nil || strings.TrimSpace(host) == "" {
+		return &displayURL
+	}
+	host = strings.TrimSpace(host)
+	if parsed, err := url.Parse("//" + host); err != nil || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" {
+		return &displayURL
+	}
+	displayURL.Host = host
+	return &displayURL
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in

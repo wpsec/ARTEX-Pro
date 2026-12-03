@@ -39,6 +39,7 @@ type HTTPResponse struct {
 	IsError        bool            `json:"is_error"`
 	Error          string          `json:"error,omitempty"`
 	IntegrityEvent *IntegrityEvent `json:"integrity_event,omitempty"`
+	HoneypotSignal *HoneypotSignal `json:"honeypot_signal,omitempty"`
 }
 
 func (s *Server) httpRequest(w http.ResponseWriter, r *http.Request) {
@@ -156,7 +157,12 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	if err != nil {
 		return HTTPResponse{IsError: true, Error: "读取 HTTP 响应失败"}
 	}
-	return HTTPResponse{Status: resp.StatusCode, Body: string(body), RedirectURL: resp.Header.Get("Location")}
+	return HTTPResponse{
+		Status:         resp.StatusCode,
+		Body:           string(body),
+		RedirectURL:    resp.Header.Get("Location"),
+		HoneypotSignal: detectHTTPHoneypot(resp.Header, body),
+	}
 }
 
 func runnerHTTPTransport(proxyAddr, proxyCA string) (*http.Transport, error) {

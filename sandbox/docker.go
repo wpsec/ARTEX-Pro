@@ -5,7 +5,9 @@ package sandbox
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -26,13 +28,15 @@ import (
 )
 
 const (
-	runnerUID      = "65532:65532"
-	runnerPort     = "8790"
-	publicKeyMount = "/run/artex/runner.pub"
-	proxyCAMount   = "/run/artex/egress-ca.pem"
-	skillsMount    = "/run/artex/skills"
+	runnerUID            = "65532:65532"
+	runnerPort           = "8790"
+	publicKeyMount       = "/run/artex/runner.pub"
+	proxyCAMount         = "/run/artex/egress-ca.pem"
+	skillsMount          = "/run/artex/skills"
+	runnerEmptyDataMount = "/app/data:ro,nosuid,nodev,noexec,mode=0555,size=1m"
 
-	maxSkillSnapshotBytes int64 = 64 << 20
+	maxSkillSnapshotBytes       int64 = 64 << 20
+	maxRetainedDestroyedMetrics       = 256
 )
 
 var dockerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
@@ -43,17 +47,21 @@ var dockerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 // deployed as its only path to an external network, so target traffic keeps its
 // dynamic capability without giving a task Runner a direct control-plane route.
 type Config struct {
-	Instance          string
-	Image             string
-	Network           string
-	PublicKeyPath     string
-	EgressProxyURL    string
+	Instance            string
+	Image               string
+	Network             string
+	PublicKeyPath       string
+	EgressProxyURL      string
+	EgressSocksProxyURL string
+	// EgressProxyCAPath is the traffic recorder CA mounted read-only into every
+	// Runner. Requiring it prevents HTTPS capture from silently degrading.
 	EgressProxyCAPath string
 	// EgressAdminURL is on the Supervisor control path, never on the task
 	// network. It binds the Docker-assigned Runner IP to exactly one task before
 	// that Runner can use the shared egress gateway.
 	EgressAdminURL   string
 	EgressAdminToken string
+	EgressAdminTLS   *tls.Config
 	// SkillsSourcePath and SkillsSnapshotRoot are deployment-owned. When both
 	// are present, each task receives a private immutable copy rather than a
 	// writable bind of the control-plane skills tree.
@@ -78,10 +86,20 @@ type DockerSupervisor struct {
 	cfg     Config
 	command commandRunner
 
-	mu        sync.Mutex
-	endpoints map[int64]string
-	http      *http.Client
-	egress    egressAdmin
+	mu              sync.Mutex
+	closing         bool
+	endpoints       map[int64]string
+	knownContainers map[int64]string
+	pendingCleanup  map[int64]string
+	expectedOrphans map[int64]string
+	metrics         map[int64]*sandboxTaskMetric
+	http            *http.Client
+	egress          egressAdmin
+}
+
+type sandboxTaskMetric struct {
+	metric      runner.SandboxTaskMetric
+	containerID string
 }
 
 type egressAdmin interface {
@@ -108,7 +126,7 @@ func NewDockerSupervisor(cfg Config) (*DockerSupervisor, error) {
 }
 
 func newDockerSupervisor(cfg Config, command commandRunner) (*DockerSupervisor, error) {
-	egress, err := NewEgressAdminClient(cfg.EgressAdminURL, cfg.EgressAdminToken, cfg.Instance)
+	egress, err := NewEgressAdminClientWithTLS(cfg.EgressAdminURL, cfg.EgressAdminToken, cfg.Instance, cfg.EgressAdminTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -129,11 +147,15 @@ func newDockerSupervisorWithEgress(cfg Config, command commandRunner, egress egr
 		return nil, err
 	}
 	return &DockerSupervisor{
-		cfg:       cfg,
-		command:   command,
-		endpoints: make(map[int64]string),
-		http:      &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}},
-		egress:    egress,
+		cfg:             cfg,
+		command:         command,
+		endpoints:       make(map[int64]string),
+		knownContainers: make(map[int64]string),
+		pendingCleanup:  make(map[int64]string),
+		expectedOrphans: make(map[int64]string),
+		metrics:         make(map[int64]*sandboxTaskMetric),
+		http:            &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}},
+		egress:          egress,
 	}, nil
 }
 
@@ -157,8 +179,14 @@ func (c Config) validate() error {
 	if err != nil || proxy.Host == "" || (proxy.Scheme != "http" && proxy.Scheme != "https") {
 		return fmt.Errorf("sandbox egress proxy must be an HTTP URL with a host")
 	}
-	if strings.TrimSpace(c.EgressProxyCAPath) != "" && !filepath.IsAbs(c.EgressProxyCAPath) {
-		return fmt.Errorf("sandbox egress proxy CA path must be absolute")
+	if c.EgressSocksProxyURL != "" {
+		u, err := url.Parse(c.EgressSocksProxyURL)
+		if err != nil || u.Hostname() == "" || u.Port() == "" || u.Scheme != "socks5h" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("sandbox SOCKS proxy must be a socks5h URL with host and port")
+		}
+	}
+	if strings.TrimSpace(c.EgressProxyCAPath) == "" || !filepath.IsAbs(c.EgressProxyCAPath) {
+		return fmt.Errorf("sandbox traffic proxy CA path must be absolute")
 	}
 	if _, err := NewEgressAdminClient(c.EgressAdminURL, c.EgressAdminToken, c.Instance); err != nil {
 		return err
@@ -218,21 +246,30 @@ func (s *DockerSupervisor) Reconcile(ctx context.Context) error {
 	if s.egress == nil {
 		return fmt.Errorf("sandbox egress admin client is unavailable")
 	}
-	output, err := s.command.Run(ctx, "docker", "ps", "--quiet", "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor="+s.cfg.Instance)
+	output, err := s.command.Run(ctx, "docker", "ps", "--all", "--no-trunc", "--format", "{{.ID}}|{{.State}}", "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor="+s.cfg.Instance)
 	if err != nil {
 		return fmt.Errorf("list orphaned task sandboxes: %w", err)
 	}
-	orphans := strings.Fields(string(output))
-	for _, containerID := range orphans {
-		if err := s.disconnectSandboxNetwork(ctx, containerID); err != nil {
-			return fmt.Errorf("disconnect orphaned task sandbox network: %w", err)
+	var orphans []string
+	for _, entry := range strings.Fields(string(output)) {
+		containerID, state, ok := strings.Cut(entry, "|")
+		if !ok || containerID == "" || state == "" {
+			return fmt.Errorf("list orphaned task sandboxes: unexpected container state")
+		}
+		orphans = append(orphans, containerID)
+		switch state {
+		case "created", "exited", "dead":
+		default:
+			if err := s.disconnectSandboxNetwork(ctx, containerID); err != nil {
+				return fmt.Errorf("disconnect orphaned task sandbox network: %w", err)
+			}
 		}
 	}
 	if err := s.egress.ClearSupervisor(ctx); err != nil {
 		return fmt.Errorf("clear stale sandbox egress registrations: %w", err)
 	}
 	for _, containerID := range orphans {
-		if _, err := s.command.Run(ctx, "docker", "rm", "--force", containerID); err != nil {
+		if err := s.removeLocked(ctx, containerID); err != nil {
 			return fmt.Errorf("remove orphaned task sandbox: %w", err)
 		}
 	}
@@ -248,37 +285,153 @@ func (s *DockerSupervisor) Start(ctx context.Context, taskID int64) (Sandbox, er
 	if s == nil || s.command == nil {
 		return Sandbox{}, fmt.Errorf("sandbox supervisor is unavailable")
 	}
-	name, err := sandboxName(taskID)
+	name, err := s.sandboxName(taskID)
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return s.start(ctx, name, taskID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return Sandbox{}, fmt.Errorf("sandbox supervisor is closing")
+	}
+	if _, pending := s.pendingCleanup[taskID]; pending {
+		return Sandbox{}, fmt.Errorf("task sandbox cleanup is pending")
+	}
+	if s.endpoints[taskID] != "" || s.knownContainers[taskID] != "" {
+		return Sandbox{}, fmt.Errorf("task sandbox is already active")
+	}
+	box, err := s.start(ctx, name, taskID)
+	if err == nil {
+		s.knownContainers[taskID] = box.ContainerID
+	}
+	return box, err
 }
 
-// Stop destroys only taskID's deterministic Runner container. It is intentionally
-// a Docker rm --force rather than a broad prune so unrelated images and containers
-// cannot be removed by 蜜罐识别与规避 cleanup.
-func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64) error {
+// Stop verifies container ownership before revoking access or destroying a Runner.
+func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64, cause string) error {
 	if s == nil || s.command == nil {
 		return fmt.Errorf("sandbox supervisor is unavailable")
 	}
-	name, err := sandboxName(taskID)
+	cause, err := runner.NormalizeTaskDestructionCause(cause)
 	if err != nil {
 		return err
 	}
+	name, err := s.sandboxName(taskID)
+	if err != nil {
+		return err
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.unregisterEgressLocked(ctx, taskID, name); err != nil {
-		return err
-	}
-	if err := s.removeLocked(ctx, name); err != nil {
-		return err
-	}
-	if err := s.removeSkillSnapshot(taskID); err != nil {
-		return err
-	}
 	delete(s.endpoints, taskID)
+	s.pendingCleanup[taskID] = cause
+	id, err := s.findTaskContainer(cleanupCtx, name, taskID)
+	if err != nil {
+		return err
+	}
+	if expected := s.expectedOrphans[taskID]; expected != "" && id != "" && id != expected {
+		return fmt.Errorf("task sandbox container ID changed")
+	}
+	if err := s.destroyTaskContainerLocked(cleanupCtx, taskID, id); err != nil {
+		return err
+	}
+	s.markDestroyedLocked(taskID, cause)
+	delete(s.pendingCleanup, taskID)
+	delete(s.expectedOrphans, taskID)
+	delete(s.knownContainers, taskID)
+	s.pruneDestroyedMetricsLocked()
 	return nil
+}
+
+// RetryPendingCleanup keeps failed cleanup attempts from leaving task Runners
+// behind until the Supervisor exits. Each attempt is bounded independently.
+func (s *DockerSupervisor) RetryPendingCleanup(ctx context.Context) error {
+	if s == nil || s.command == nil {
+		return fmt.Errorf("sandbox supervisor is unavailable")
+	}
+	s.mu.Lock()
+	taskIDs := make([]int64, 0, len(s.pendingCleanup))
+	for taskID := range s.pendingCleanup {
+		taskIDs = append(taskIDs, taskID)
+	}
+	s.mu.Unlock()
+	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
+	var failures []error
+	for _, taskID := range taskIDs {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		s.mu.Lock()
+		cause, pending := s.pendingCleanup[taskID]
+		if pending {
+			name, err := s.sandboxName(taskID)
+			if err == nil {
+				var id string
+				id, err = s.findTaskContainer(attemptCtx, name, taskID)
+				if expected := s.expectedOrphans[taskID]; err == nil && expected != "" && id != "" && id != expected {
+					err = fmt.Errorf("task sandbox container ID changed")
+				}
+				if err == nil {
+					err = s.destroyTaskContainerLocked(attemptCtx, taskID, id)
+				}
+			}
+			if err != nil {
+				failures = append(failures, fmt.Errorf("task %d: %w", taskID, err))
+			} else {
+				s.markDestroyedLocked(taskID, cause)
+				s.pruneDestroyedMetricsLocked()
+				delete(s.pendingCleanup, taskID)
+				delete(s.expectedOrphans, taskID)
+				delete(s.knownContainers, taskID)
+			}
+		}
+		s.mu.Unlock()
+		cancel()
+	}
+	return errors.Join(failures...)
+}
+
+// DiscoverOrphanedRunners catches containers created after an interrupted Docker
+// request. Ownership and ID are rechecked before scheduling any cleanup.
+func (s *DockerSupervisor) DiscoverOrphanedRunners(ctx context.Context) error {
+	if s == nil || s.command == nil {
+		return fmt.Errorf("sandbox supervisor is unavailable")
+	}
+	output, err := s.command.Run(ctx, "docker", "ps", "--all", "--no-trunc", "--format", `{{.ID}}|{{.Label "io.artex.task-id"}}`, "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor="+s.cfg.Instance)
+	if err != nil {
+		return fmt.Errorf("list task sandboxes: %w", err)
+	}
+	var failures []error
+	for _, entry := range strings.Fields(string(output)) {
+		id, rawTaskID, ok := strings.Cut(entry, "|")
+		taskID, parseErr := strconv.ParseInt(rawTaskID, 10, 64)
+		if !ok || id == "" || parseErr != nil || taskID <= 0 {
+			failures = append(failures, fmt.Errorf("list task sandboxes: invalid container metadata"))
+			continue
+		}
+		s.mu.Lock()
+		if s.closing || s.knownContainers[taskID] != "" || s.endpoints[taskID] != "" || s.pendingCleanup[taskID] != "" {
+			s.mu.Unlock()
+			continue
+		}
+		name, nameErr := s.sandboxName(taskID)
+		var currentID string
+		if nameErr == nil {
+			currentID, nameErr = s.findTaskContainer(ctx, name, taskID)
+		}
+		if nameErr != nil {
+			failures = append(failures, fmt.Errorf("inspect orphan task %d: %w", taskID, nameErr))
+		} else if currentID == id {
+			s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+			s.expectedOrphans[taskID] = id
+		} else if currentID != "" {
+			failures = append(failures, fmt.Errorf("inspect orphan task %d: container ID changed", taskID))
+		}
+		s.mu.Unlock()
+	}
+	return errors.Join(failures...)
 }
 
 // Close removes every Runner container this Supervisor started before its own
@@ -290,29 +443,52 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closing = true
 	var firstErr error
 	taskIDs := make([]int64, 0, len(s.endpoints))
 	for taskID := range s.endpoints {
 		taskIDs = append(taskIDs, taskID)
 	}
+	for taskID := range s.pendingCleanup {
+		if _, active := s.endpoints[taskID]; !active {
+			taskIDs = append(taskIDs, taskID)
+		}
+	}
+	for taskID := range s.knownContainers {
+		if _, active := s.endpoints[taskID]; !active {
+			if _, pending := s.pendingCleanup[taskID]; !pending {
+				taskIDs = append(taskIDs, taskID)
+			}
+		}
+	}
 	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
 	for _, taskID := range taskIDs {
-		name, err := sandboxName(taskID)
+		name, err := s.sandboxName(taskID)
 		if err == nil {
-			err = s.unregisterEgressLocked(ctx, taskID, name)
-		}
-		if err == nil {
-			err = s.removeLocked(ctx, name)
+			var id string
+			id, err = s.findTaskContainer(ctx, name, taskID)
+			if expected := s.expectedOrphans[taskID]; err == nil && expected != "" && id != "" && id != expected {
+				err = fmt.Errorf("task sandbox container ID changed")
+			}
+			if err == nil {
+				err = s.destroyTaskContainerLocked(ctx, taskID, id)
+			}
 		}
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 		if err == nil {
-			if cleanupErr := s.removeSkillSnapshot(taskID); cleanupErr != nil && firstErr == nil {
-				firstErr = cleanupErr
+			cause := s.pendingCleanup[taskID]
+			if cause == "" {
+				cause = runner.TaskDestructionCauseSupervisorShutdown
 			}
+			s.markDestroyedLocked(taskID, cause)
+			s.pruneDestroyedMetricsLocked()
+			delete(s.endpoints, taskID)
+			delete(s.pendingCleanup, taskID)
+			delete(s.expectedOrphans, taskID)
+			delete(s.knownContainers, taskID)
 		}
-		delete(s.endpoints, taskID)
 	}
 	return firstErr
 }
@@ -321,6 +497,8 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 // task Runner are already present. The supervisor never pulls images, so a
 // health response must not advertise readiness when the pinned image or the
 // constrained network is absent.
+const sandboxNetworkIsolationFormat = `{{.Internal}}|{{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}|{{.EnableIPv6}}|{{index .Options "com.docker.network.bridge.gateway_mode_ipv6"}}`
+
 func (s *DockerSupervisor) Ready(ctx context.Context) error {
 	if s == nil || s.command == nil {
 		return fmt.Errorf("sandbox supervisor is unavailable")
@@ -338,9 +516,13 @@ func (s *DockerSupervisor) Ready(ctx context.Context) error {
 			return fmt.Errorf("%s", check.failure)
 		}
 	}
-	network, err := s.command.Run(ctx, "docker", "network", "inspect", "--format", "{{.Internal}}", s.cfg.Network)
-	if err != nil || strings.TrimSpace(string(network)) != "true" {
+	network, err := s.command.Run(ctx, "docker", "network", "inspect", "--format", sandboxNetworkIsolationFormat, s.cfg.Network)
+	fields := strings.Split(strings.TrimSpace(string(network)), "|")
+	if err != nil || len(fields) != 4 || fields[0] != "true" {
 		return fmt.Errorf("sandbox network must be internal")
+	}
+	if fields[1] != "isolated" || (fields[2] == "true" && fields[3] != "isolated") {
+		return fmt.Errorf("sandbox network must use isolated gateway mode (Docker Engine 28+) to prevent access to host services")
 	}
 	if s.egress == nil {
 		return fmt.Errorf("sandbox egress admin client is unavailable")
@@ -360,20 +542,40 @@ func (s *DockerSupervisor) Ensure(ctx context.Context, taskID int64) (string, er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closing {
+		return "", fmt.Errorf("sandbox supervisor is closing")
+	}
+	if _, pending := s.pendingCleanup[taskID]; pending {
+		return "", fmt.Errorf("task sandbox cleanup is pending")
+	}
 	if endpoint := s.endpoints[taskID]; endpoint != "" {
 		return endpoint, nil
 	}
-	name, err := sandboxName(taskID)
+	name, err := s.sandboxName(taskID)
 	if err != nil {
 		return "", err
 	}
-	endpoint, inspectErr := s.inspectEndpoint(ctx, name)
-	if inspectErr != nil {
-		if _, err := s.start(ctx, name, taskID); err != nil {
+	startedAt := time.Now()
+	id, err := s.findTaskContainer(ctx, name, taskID)
+	if err != nil {
+		return "", err
+	}
+	if id != "" && s.knownContainers[taskID] != id {
+		if s.knownContainers[taskID] != "" {
+			return "", fmt.Errorf("task sandbox container ID changed")
+		}
+		s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+		s.expectedOrphans[taskID] = id
+		return "", fmt.Errorf("untracked task sandbox requires cleanup")
+	}
+	if id == "" {
+		sandbox, err := s.start(ctx, name, taskID)
+		if err != nil {
 			return "", err
 		}
-		endpoint, inspectErr = s.inspectEndpoint(ctx, name)
+		id = sandbox.ContainerID
 	}
+	endpoint, inspectErr := s.inspectEndpoint(ctx, id)
 	if inspectErr == nil {
 		if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
 			inspectErr = err
@@ -383,14 +585,157 @@ func (s *DockerSupervisor) Ensure(ctx context.Context, taskID int64) (string, er
 		inspectErr = s.waitReady(ctx, endpoint)
 	}
 	if inspectErr != nil {
-		_ = s.unregisterEgressLocked(context.Background(), taskID, name)
-		if cleanupErr := s.removeLocked(context.Background(), name); cleanupErr == nil {
-			_ = s.removeSkillSnapshot(taskID)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := s.destroyTaskContainerLocked(cleanupCtx, taskID, id); err != nil {
+			s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+			return "", fmt.Errorf("%w; clean up task sandbox: %w", inspectErr, err)
 		}
+		delete(s.knownContainers, taskID)
 		return "", inspectErr
 	}
 	s.endpoints[taskID] = endpoint
+	s.knownContainers[taskID] = id
+	if entry := s.metrics[taskID]; entry == nil || entry.containerID != id {
+		s.metrics[taskID] = &sandboxTaskMetric{metric: runner.SandboxTaskMetric{
+			TaskID: taskID, CreatedAt: startedAt, CreationMillis: time.Since(startedAt).Milliseconds(),
+		}, containerID: id}
+	}
 	return endpoint, nil
+}
+
+// SandboxMetrics returns bounded, classified Runner lifecycle information. It
+// samples Docker on demand instead of giving task containers any Docker access.
+func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMetrics, error) {
+	if s == nil || s.command == nil {
+		return runner.SandboxMetrics{}, fmt.Errorf("sandbox supervisor is unavailable")
+	}
+	type sampleTarget struct {
+		taskID      int64
+		containerID string
+	}
+	s.mu.Lock()
+	targets := make([]sampleTarget, 0, len(s.metrics))
+	for taskID, entry := range s.metrics {
+		if entry != nil && entry.metric.DestroyedAt == nil {
+			targets = append(targets, sampleTarget{taskID: taskID, containerID: entry.containerID})
+		}
+	}
+	s.mu.Unlock()
+	for _, target := range targets {
+		output, err := s.command.Run(ctx, "docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}|{{.MemUsage}}", target.containerID)
+		if err != nil {
+			continue
+		}
+		cpu, memory, ok := parseDockerStats(string(output))
+		if !ok {
+			continue
+		}
+		s.mu.Lock()
+		if entry := s.metrics[target.taskID]; entry != nil && entry.metric.DestroyedAt == nil && entry.containerID == target.containerID {
+			if cpu > entry.metric.CPUPercentPeak {
+				entry.metric.CPUPercentPeak = cpu
+			}
+			if memory > entry.metric.MemoryBytesPeak {
+				entry.metric.MemoryBytesPeak = memory
+			}
+		}
+		s.mu.Unlock()
+	}
+	now := time.Now()
+	s.mu.Lock()
+	result := runner.SandboxMetrics{CollectedAt: now, Tasks: make([]runner.SandboxTaskMetric, 0, len(s.metrics))}
+	for _, entry := range s.metrics {
+		if entry == nil {
+			continue
+		}
+		metric := entry.metric
+		end := now
+		if metric.DestroyedAt != nil {
+			end = *metric.DestroyedAt
+		} else {
+			result.ActiveRunners++
+		}
+		metric.RuntimeSeconds = int64(end.Sub(metric.CreatedAt).Seconds())
+		if metric.RuntimeSeconds < 0 {
+			metric.RuntimeSeconds = 0
+		}
+		result.Tasks = append(result.Tasks, metric)
+	}
+	s.mu.Unlock()
+	sort.Slice(result.Tasks, func(i, j int) bool { return result.Tasks[i].TaskID < result.Tasks[j].TaskID })
+	return result, nil
+}
+
+func (s *DockerSupervisor) markDestroyedLocked(taskID int64, cause string) {
+	entry := s.metrics[taskID]
+	if entry == nil || entry.metric.DestroyedAt != nil {
+		return
+	}
+	now := time.Now()
+	entry.metric.DestroyedAt = &now
+	entry.metric.DestructionCause = cause
+}
+
+// pruneDestroyedMetricsLocked bounds Supervisor memory. The control plane polls
+// this endpoint continuously and owns durable history, so only a recent terminal
+// window must remain in the Docker-owning process.
+func (s *DockerSupervisor) pruneDestroyedMetricsLocked() {
+	type retiredMetric struct {
+		taskID      int64
+		destroyedAt time.Time
+	}
+	retired := make([]retiredMetric, 0)
+	for taskID, entry := range s.metrics {
+		if entry != nil && entry.metric.DestroyedAt != nil {
+			retired = append(retired, retiredMetric{taskID: taskID, destroyedAt: *entry.metric.DestroyedAt})
+		}
+	}
+	if len(retired) <= maxRetainedDestroyedMetrics {
+		return
+	}
+	sort.Slice(retired, func(i, j int) bool { return retired[i].destroyedAt.Before(retired[j].destroyedAt) })
+	for _, metric := range retired[:len(retired)-maxRetainedDestroyedMetrics] {
+		delete(s.metrics, metric.taskID)
+	}
+}
+
+func parseDockerStats(output string) (float64, uint64, bool) {
+	parts := strings.Split(strings.TrimSpace(output), "|")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	cpu, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(parts[0]), "%"), 64)
+	if err != nil || cpu < 0 {
+		return 0, 0, false
+	}
+	used := strings.TrimSpace(strings.SplitN(parts[1], "/", 2)[0])
+	memory, ok := parseDockerBytes(used)
+	return cpu, memory, ok
+}
+
+func parseDockerBytes(value string) (uint64, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "--" {
+		return 0, false
+	}
+	cut := 0
+	for cut < len(value) && (value[cut] == '.' || value[cut] >= '0' && value[cut] <= '9') {
+		cut++
+	}
+	if cut == 0 {
+		return 0, false
+	}
+	number, err := strconv.ParseFloat(value[:cut], 64)
+	if err != nil || number < 0 {
+		return 0, false
+	}
+	multipliers := map[string]float64{"B": 1, "kB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+	multiplier, ok := multipliers[strings.TrimSpace(value[cut:])]
+	if !ok {
+		return 0, false
+	}
+	return uint64(number * multiplier), true
 }
 
 // Lookup returns a known in-memory task endpoint without creating a new
@@ -412,19 +757,37 @@ func (s *DockerSupervisor) start(ctx context.Context, name string, taskID int64)
 	}
 	output, err := s.command.Run(ctx, "docker", s.startArgs(name, taskID, skillSnapshot)...)
 	if err != nil {
-		_ = s.removeSkillSnapshot(taskID)
+		s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
 		return Sandbox{}, fmt.Errorf("start task sandbox: %w", err)
 	}
 	containerID := strings.TrimSpace(string(output))
 	if containerID == "" {
-		_ = s.removeSkillSnapshot(taskID)
+		s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
 		return Sandbox{}, fmt.Errorf("start task sandbox: Docker returned no container ID")
 	}
 	return Sandbox{TaskID: taskID, Name: name, ContainerID: containerID}, nil
 }
 
-func (s *DockerSupervisor) inspectEndpoint(ctx context.Context, name string) (string, error) {
-	output, err := s.command.Run(ctx, "docker", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
+const taskContainerOwnershipFormat = `{{.Id}}|{{index .Config.Labels "io.artex.sandbox"}}|{{index .Config.Labels "io.artex.supervisor"}}|{{index .Config.Labels "io.artex.task-id"}}`
+
+func (s *DockerSupervisor) findTaskContainer(ctx context.Context, name string, taskID int64) (string, error) {
+	output, err := s.command.Run(ctx, "docker", "container", "inspect", "--format", taskContainerOwnershipFormat, name)
+	if err != nil {
+		if dockerContainerNotFound(output, err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect task sandbox ownership: %w", err)
+	}
+	fields := strings.Split(strings.TrimSpace(string(output)), "|")
+	if len(fields) != 4 || fields[0] == "" || fields[1] != "worker-runner" || fields[2] != s.cfg.Instance || fields[3] != strconv.FormatInt(taskID, 10) {
+		return "", fmt.Errorf("task sandbox container does not belong to this Supervisor and task")
+	}
+	return fields[0], nil
+}
+
+func (s *DockerSupervisor) inspectEndpoint(ctx context.Context, id string) (string, error) {
+	format := fmt.Sprintf(`{{with index .NetworkSettings.Networks %q}}{{.IPAddress}}{{end}}`, s.cfg.Network)
+	output, err := s.command.Run(ctx, "docker", "container", "inspect", "--format", format, id)
 	if err != nil {
 		return "", fmt.Errorf("inspect task sandbox: %w", err)
 	}
@@ -481,27 +844,41 @@ func dockerContainerNotFound(output []byte, err error) bool {
 	return strings.Contains(strings.ToLower(text), "no such container")
 }
 
-func (s *DockerSupervisor) removeLocked(ctx context.Context, name string) error {
-	output, err := s.command.Run(ctx, "docker", "rm", "--force", name)
+func (s *DockerSupervisor) destroyTaskContainerLocked(ctx context.Context, taskID int64, id string) error {
+	if err := s.unregisterEgressLocked(ctx, taskID, id); err != nil {
+		return err
+	}
+	if id != "" {
+		if err := s.removeLocked(ctx, id); err != nil {
+			return err
+		}
+	}
+	return s.removeSkillSnapshot(taskID)
+}
+
+func (s *DockerSupervisor) removeLocked(ctx context.Context, id string) error {
+	output, err := s.command.Run(ctx, "docker", "rm", "--force", id)
 	if err != nil && !dockerContainerNotFound(output, err) {
 		return fmt.Errorf("destroy task sandbox: %w", err)
 	}
 	return nil
 }
 
-// unregisterEgressLocked revokes the source-IP policy before removing a
-// container. If the gateway cannot confirm revocation, disconnect the task from
-// the only Sandbox network and leave it allocated for a later retry; deleting it
-// first could let Docker reuse a still-authorized IP for another task.
-func (s *DockerSupervisor) unregisterEgressLocked(ctx context.Context, taskID int64, name string) error {
+// unregisterEgressLocked leaves the Runner record available for a later retry
+// when revocation fails. Disconnecting it stops further requests from this Runner.
+func (s *DockerSupervisor) unregisterEgressLocked(ctx context.Context, taskID int64, id string) error {
 	if s.egress == nil {
 		return fmt.Errorf("sandbox egress admin client is unavailable")
 	}
 	if err := s.egress.Unregister(ctx, taskID); err == nil {
 		return nil
 	} else {
-		if disconnectErr := s.disconnectSandboxNetwork(ctx, name); disconnectErr != nil {
-			return fmt.Errorf("revoke sandbox egress registration: %w; disconnect sandbox network: %v", err, disconnectErr)
+		if id != "" {
+			disconnectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if disconnectErr := s.disconnectSandboxNetwork(disconnectCtx, id); disconnectErr != nil {
+				return fmt.Errorf("revoke sandbox egress registration: %w; disconnect sandbox network: %v", err, disconnectErr)
+			}
 		}
 		return fmt.Errorf("revoke sandbox egress registration: %w", err)
 	}
@@ -545,6 +922,8 @@ func (s *DockerSupervisor) startArgs(name string, taskID int64, skillSnapshot st
 		"--cpus", s.cfg.CPU,
 		"--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=128m",
 		"--tmpfs", "/workspace:rw,nosuid,nodev,mode=0777,size=512m",
+		// Override the shared image VOLUME so Runners get no persistent data volume.
+		"--tmpfs", runnerEmptyDataMount,
 		"--mount", "type=bind,src=" + filepath.Clean(s.cfg.PublicKeyPath) + ",dst=" + publicKeyMount + ",readonly",
 	}
 	if s.cfg.EgressProxyCAPath != "" {
@@ -561,6 +940,9 @@ func (s *DockerSupervisor) startArgs(name string, taskID int64, skillSnapshot st
 		"-runner-workspace", "/workspace",
 		"-runner-proxy", s.cfg.EgressProxyURL,
 	)
+	if s.cfg.EgressSocksProxyURL != "" {
+		args = append(args, "-runner-socks-proxy", s.cfg.EgressSocksProxyURL)
+	}
 	if s.cfg.EgressProxyCAPath != "" {
 		args = append(args, "-runner-proxy-ca", proxyCAMount)
 	}
@@ -712,6 +1094,9 @@ func copySkillTree(source, destination string) error {
 		if closeErr != nil {
 			return closeErr
 		}
+		if err := os.Chmod(target, 0o600|(info.Mode().Perm()&0o111)); err != nil {
+			return err
+		}
 		copied += written
 		if copied > maxSkillSnapshotBytes {
 			return fmt.Errorf("sandbox skills snapshot exceeds %d bytes", maxSkillSnapshotBytes)
@@ -739,9 +1124,10 @@ func makeReadOnlyTree(root string) error {
 		if err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("sandbox skills snapshot contains unsupported file")
 		}
-		mode := info.Mode().Perm() & 0o555
-		if mode&0o444 == 0 {
-			mode = 0o444
+		// Snapshot files belong to the Supervisor, while the Runner has another UID.
+		mode := os.FileMode(0o444)
+		if info.Mode().Perm()&0o111 != 0 {
+			mode = 0o555
 		}
 		return os.Chmod(path, mode)
 	})
@@ -771,9 +1157,9 @@ func pathInside(root, candidate string) bool {
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator))
 }
 
-func sandboxName(taskID int64) (string, error) {
+func (s *DockerSupervisor) sandboxName(taskID int64) (string, error) {
 	if taskID <= 0 {
 		return "", fmt.Errorf("sandbox task ID must be positive")
 	}
-	return fmt.Sprintf("artex-sandbox-%d", taskID), nil
+	return fmt.Sprintf("artex-sandbox-%s-%d", s.cfg.Instance, taskID), nil
 }

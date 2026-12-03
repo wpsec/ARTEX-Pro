@@ -1,8 +1,12 @@
 package sandbox
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeEgressPolicy struct {
@@ -18,6 +23,41 @@ type fakeEgressPolicy struct {
 	response EgressPolicyResponse
 	requests []EgressPolicyRequest
 	reports  []EgressDenyReport
+}
+
+type blockingEgressPolicy struct {
+	started chan struct{}
+}
+
+func (p *blockingEgressPolicy) Ready(context.Context) error { return nil }
+func (p *blockingEgressPolicy) Authorize(ctx context.Context, _ EgressPolicyRequest) (EgressPolicyResponse, error) {
+	close(p.started)
+	<-ctx.Done()
+	return EgressPolicyResponse{}, ctx.Err()
+}
+
+type fakeEgressDialer struct {
+	mu      sync.Mutex
+	address string
+	calls   int
+	serve   func(net.Conn)
+}
+
+func (d *fakeEgressDialer) DialContext(_ context.Context, network, address string) (net.Conn, error) {
+	d.mu.Lock()
+	d.calls++
+	d.address = network + ":" + address
+	d.mu.Unlock()
+	client, server := net.Pipe()
+	if d.serve != nil {
+		go func() {
+			defer server.Close()
+			d.serve(server)
+		}()
+	} else {
+		_ = server.Close()
+	}
+	return client, nil
 }
 
 func (f *fakeEgressPolicy) ReportDenied(_ context.Context, report EgressDenyReport) error {
@@ -39,8 +79,8 @@ func (f *fakeEgressPolicy) Authorize(_ context.Context, request EgressPolicyRequ
 func newTestEgressProxy(t *testing.T, policy *fakeEgressPolicy) *EgressProxy {
 	t.Helper()
 	proxy, err := newEgressProxy(EgressProxyConfig{
-		ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", AdminToken: "admin-token",
-		ProtectedCIDRs: []string{"10.0.0.0/8"},
+		ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token",
+		TrafficProxyURL: "http://127.0.0.1:1", ProtectedCIDRs: []string{"10.0.0.0/8"},
 	}, policy)
 	if err != nil {
 		t.Fatal(err)
@@ -56,6 +96,17 @@ func newTestEgressProxy(t *testing.T, policy *fakeEgressPolicy) *EgressProxy {
 		}
 	}
 	return proxy
+}
+
+func TestEgressProxyRequiresFixedTrafficProxy(t *testing.T) {
+	t.Parallel()
+	_, err := newEgressProxy(EgressProxyConfig{
+		ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token",
+		ProtectedCIDRs: []string{"10.0.0.0/8"},
+	}, &fakeEgressPolicy{})
+	if err == nil || !strings.Contains(err.Error(), "traffic proxy") {
+		t.Fatalf("missing traffic proxy error = %v", err)
+	}
 }
 
 func TestEgressAdminRegistrationRequiresTokenAndScopesSourceIP(t *testing.T) {
@@ -80,6 +131,142 @@ func TestEgressAdminRegistrationRequiresTokenAndScopesSourceIP(t *testing.T) {
 	}
 }
 
+func TestEgressAdminRejectsConflictingRunnerRegistrations(t *testing.T) {
+	t.Parallel()
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{})
+	request := func(method, path, body string) int {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer admin-token")
+		resp := httptest.NewRecorder()
+		proxy.AdminHandler().ServeHTTP(resp, req)
+		return resp.Code
+	}
+	const first = `{"runner_ip":"192.0.2.10","supervisor":"a"}`
+	for _, tc := range []struct {
+		path string
+		body string
+		want int
+	}{
+		{path: "/v1/registrations/42", body: first, want: http.StatusNoContent},
+		{path: "/v1/registrations/42", body: first, want: http.StatusNoContent},
+		{path: "/v1/registrations/43", body: first, want: http.StatusConflict},
+		{path: "/v1/registrations/42", body: `{"runner_ip":"192.0.2.10","supervisor":"b"}`, want: http.StatusConflict},
+		{path: "/v1/registrations/42", body: `{"runner_ip":"192.0.2.11","supervisor":"a"}`, want: http.StatusConflict},
+	} {
+		if got := request(http.MethodPut, tc.path, tc.body); got != tc.want {
+			t.Fatalf("registration %s status = %d, want %d", tc.path, got, tc.want)
+		}
+	}
+	if taskID, err := proxy.taskForRemote("192.0.2.10:12345"); err != nil || taskID != 42 {
+		t.Fatalf("original registration changed: task=%d err=%v", taskID, err)
+	}
+	if got := request(http.MethodDelete, "/v1/registrations/42?supervisor=a", ""); got != http.StatusNoContent {
+		t.Fatalf("unregister status = %d", got)
+	}
+	if got := request(http.MethodPut, "/v1/registrations/43", first); got != http.StatusNoContent {
+		t.Fatalf("registration after cleanup status = %d", got)
+	}
+}
+
+func TestEgressUpstreamRejectsTokenAfterRunnerRevocation(t *testing.T) {
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
+	register := func() {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/v1/registrations/42", strings.NewReader(`{"runner_ip":"192.0.2.10","supervisor":"a"}`))
+		req.Header.Set("Authorization", "Bearer admin-token")
+		resp := httptest.NewRecorder()
+		proxy.AdminHandler().ServeHTTP(resp, req)
+		if resp.Code != http.StatusNoContent {
+			t.Fatalf("registration status = %d", resp.Code)
+		}
+	}
+	register()
+	ip, registration, err := proxy.registrationForRemote("192.0.2.10:12345")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{TaskID: 42, RunnerIP: ip.String(), Generation: registration.generation, Host: "allowed.example.test", Port: 80, Scheme: "http", Method: http.MethodGet, HTTPHost: "allowed.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.removeTask(42, "a")
+	register()
+	req := httptest.NewRequest(http.MethodGet, "http://allowed.example.test/", nil)
+	req.Header.Set("Proxy-Authorization", sandboxProxyAuthorization(token))
+	resp := httptest.NewRecorder()
+	proxy.UpstreamHandler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusForbidden {
+		t.Fatalf("old token status = %d", resp.Code)
+	}
+}
+
+func TestEgressUpstreamCancelsInFlightAuthorizationOnRevocation(t *testing.T) {
+	policy := &blockingEgressPolicy{started: make(chan struct{})}
+	proxy, err := newEgressProxy(EgressProxyConfig{ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token", TrafficProxyURL: "http://127.0.0.1:1", ProtectedCIDRs: []string{"10.0.0.0/8"}}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.resolver = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+	}
+	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{TaskID: 42, RunnerIP: "192.0.2.10", Generation: 1, Host: "allowed.example.test", Port: 80, Scheme: "http", Method: http.MethodGet, HTTPHost: "allowed.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://allowed.example.test/", nil)
+	req.Header.Set("Proxy-Authorization", sandboxProxyAuthorization(token))
+	resp := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { proxy.UpstreamHandler().ServeHTTP(resp, req); close(done) }()
+	select {
+	case <-policy.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request did not reach policy authorization")
+	}
+	proxy.removeTask(42, "a")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight request was not cancelled")
+	}
+	if resp.Code != http.StatusForbidden {
+		t.Fatalf("cancelled request status = %d", resp.Code)
+	}
+}
+
+func TestEgressDataCancelsInFlightAuthorizationOnRevocation(t *testing.T) {
+	policy := &blockingEgressPolicy{started: make(chan struct{})}
+	proxy, err := newEgressProxy(EgressProxyConfig{ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token", TrafficProxyURL: "http://127.0.0.1:1", ProtectedCIDRs: []string{"10.0.0.0/8"}}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.resolver = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://allowed.example.test/", nil)
+	req.RemoteAddr = "192.0.2.10:12345"
+	resp := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { proxy.DataHandler().ServeHTTP(resp, req); close(done) }()
+	select {
+	case <-policy.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("data request did not reach policy authorization")
+	}
+	proxy.removeTask(42, "a")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("data request was not cancelled")
+	}
+	if resp.Code != http.StatusForbidden {
+		t.Fatalf("cancelled data request status = %d", resp.Code)
+	}
+}
+
 func TestEgressProxyRejectsUnregisteredAndProtectedDestinationsBeforePolicy(t *testing.T) {
 	t.Parallel()
 	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
@@ -92,7 +279,7 @@ func TestEgressProxyRejectsUnregisteredAndProtectedDestinationsBeforePolicy(t *t
 		t.Fatalf("unregistered source status = %d", response.Code)
 	}
 	proxy.mu.Lock()
-	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a"}
+	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
 	proxy.mu.Unlock()
 	request = httptest.NewRequest(http.MethodGet, "http://protected.example.test/", nil)
 	request.RemoteAddr = "192.0.2.10:12345"
@@ -116,7 +303,7 @@ func TestEgressProxyUsesTaskPolicyForEveryAllowedDestination(t *testing.T) {
 	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: false, Reason: "outside scope"}}
 	proxy := newTestEgressProxy(t, policy)
 	proxy.mu.Lock()
-	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a"}
+	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
 	proxy.mu.Unlock()
 	request := httptest.NewRequest(http.MethodGet, "http://allowed.example.test:8080/path", nil)
 	request.RemoteAddr = "192.0.2.10:12345"
@@ -132,6 +319,397 @@ func TestEgressProxyUsesTaskPolicyForEveryAllowedDestination(t *testing.T) {
 	}
 	if got := policy.requests[0]; got.TaskID != 42 || got.Host != "allowed.example.test" || got.Port != 8080 || got.Scheme != "http" {
 		t.Fatalf("policy request = %#v", got)
+	}
+}
+
+func TestEgressProxyForwardsHTTPThroughFixedTrafficProxy(t *testing.T) {
+	t.Parallel()
+	var requestURI, host, proxyAuthorization string
+	trafficProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestURI, host = r.RequestURI, r.Host
+		proxyAuthorization = r.Header.Get("Proxy-Authorization")
+		w.Header().Set("X-Captured-By", "traffic-proxy")
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(trafficProxy.Close)
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
+	proxy, err := newEgressProxy(EgressProxyConfig{
+		ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token",
+		TrafficProxyURL: trafficProxy.URL, ProtectedCIDRs: []string{"10.0.0.0/8"},
+	}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolverCalls := 0
+	proxy.resolver = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		resolverCalls++
+		if resolverCalls == 1 {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("10.1.2.3")}, nil
+	}
+	proxy.mu.Lock()
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.mu.Unlock()
+	request := httptest.NewRequest(http.MethodGet, "http://allowed.example.test:8080/path?value=1", nil)
+	request.Host = "allowed.example.test:8080"
+	request.Header.Set("Proxy-Authorization", "Bearer runner-controlled-value")
+	request.RemoteAddr = "127.0.0.1:12345"
+	response := httptest.NewRecorder()
+	proxy.DataHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusCreated || response.Header().Get("X-Captured-By") != "traffic-proxy" {
+		t.Fatalf("response = %d, headers=%#v", response.Code, response.Header())
+	}
+	if requestURI != "http://allowed.example.test:8080/path?value=1" || host != "allowed.example.test:8080" {
+		t.Fatalf("traffic proxy request = %q host=%q", requestURI, host)
+	}
+	if resolverCalls != 1 {
+		t.Fatalf("destination DNS lookups = %d, want 1", resolverCalls)
+	}
+	token, ok := sandboxProxyTokenFromAuthorization(proxyAuthorization)
+	if !ok {
+		t.Fatalf("traffic proxy did not receive a signed Sandbox capability: %q", proxyAuthorization)
+	}
+	claims, err := proxy.verifyProxyToken(token)
+	if err != nil || claims.TaskID != 42 || claims.Host != "allowed.example.test" || claims.HTTPHost != "allowed.example.test:8080" {
+		t.Fatalf("traffic proxy capability claims = %#v, err=%v", claims, err)
+	}
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	if len(policy.requests) != 1 || policy.requests[0].Host != "allowed.example.test" {
+		t.Fatalf("task policy requests = %#v", policy.requests)
+	}
+}
+
+func TestEgressProxyTunnelsConnectThroughFixedTrafficProxy(t *testing.T) {
+	t.Parallel()
+	trafficListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = trafficListener.Close() })
+	trafficRequest := make(chan *http.Request, 1)
+	trafficErr := make(chan error, 1)
+	go func() {
+		conn, err := trafficListener.Accept()
+		if err != nil {
+			trafficErr <- err
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		request, err := http.ReadRequest(reader)
+		if err != nil {
+			trafficErr <- err
+			return
+		}
+		trafficRequest <- request
+		if _, err := fmt.Fprint(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			trafficErr <- err
+			return
+		}
+		payload := make([]byte, len("probe"))
+		if _, err := io.ReadFull(reader, payload); err != nil {
+			trafficErr <- err
+			return
+		}
+		if string(payload) != "probe" {
+			trafficErr <- fmt.Errorf("tunnel payload = %q", payload)
+			return
+		}
+		_, err = conn.Write([]byte("captured"))
+		trafficErr <- err
+	}()
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
+	proxy, err := newEgressProxy(EgressProxyConfig{
+		ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token",
+		TrafficProxyURL: "http://" + trafficListener.Addr().String(), ProtectedCIDRs: []string{"10.0.0.0/8"},
+	}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.resolver = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+	}
+	proxy.mu.Lock()
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.mu.Unlock()
+	egress := httptest.NewServer(proxy.DataHandler())
+	t.Cleanup(egress.Close)
+	client, err := net.Dial("tcp", strings.TrimPrefix(egress.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := fmt.Fprint(client, "CONNECT allowed.example.test:443 HTTP/1.1\r\nHost: allowed.example.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	status, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(status, "200") {
+		t.Fatalf("CONNECT status = %q, err=%v", status, err)
+	}
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	if _, err := client.Write([]byte("probe")); err != nil {
+		t.Fatal(err)
+	}
+	response := make([]byte, len("captured"))
+	if _, err := io.ReadFull(reader, response); err != nil || string(response) != "captured" {
+		t.Fatalf("tunnel response = %q, err=%v", response, err)
+	}
+	request := <-trafficRequest
+	if request.Method != http.MethodConnect || request.Host != "allowed.example.test:443" {
+		t.Fatalf("traffic proxy CONNECT = %s %s", request.Method, request.Host)
+	}
+	if _, ok := sandboxProxyTokenFromAuthorization(request.Header.Get("Proxy-Authorization")); !ok {
+		t.Fatal("traffic proxy CONNECT is missing its signed Sandbox capability")
+	}
+	if err := <-trafficErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEgressUpstreamRechecksDNSBeforeDial(t *testing.T) {
+	t.Parallel()
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
+	proxy := newTestEgressProxy(t, policy)
+	resolverCalls := 0
+	proxy.resolver = func(context.Context, string) ([]netip.Addr, error) {
+		resolverCalls++
+		if resolverCalls == 1 {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("10.1.2.3")}, nil
+	}
+	proxy.mu.Lock()
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.mu.Unlock()
+	var signedAuthorization string
+	trafficProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signedAuthorization = r.Header.Get("Proxy-Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(trafficProxy.Close)
+	proxy.trafficProxyAddress = strings.TrimPrefix(trafficProxy.URL, "http://")
+	request := httptest.NewRequest(http.MethodGet, "http://allowed.example.test:8080/path", nil)
+	request.Host = "allowed.example.test:8080"
+	request.RemoteAddr = "127.0.0.1:12345"
+	response := httptest.NewRecorder()
+	proxy.DataHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("initial egress response = %d, body=%s", response.Code, response.Body.String())
+	}
+
+	trafficRequest := httptest.NewRequest(http.MethodGet, "http://allowed.example.test:8080/path", nil)
+	trafficRequest.Host = "allowed.example.test:8080"
+	trafficRequest.Header.Set("Proxy-Authorization", signedAuthorization)
+	upstreamResponse := httptest.NewRecorder()
+	proxy.UpstreamHandler().ServeHTTP(upstreamResponse, trafficRequest)
+	if upstreamResponse.Code != http.StatusForbidden {
+		t.Fatalf("rebound destination status = %d, body=%s", upstreamResponse.Code, upstreamResponse.Body.String())
+	}
+	if resolverCalls != 2 {
+		t.Fatalf("destination DNS lookups = %d, want initial and pre-dial lookups", resolverCalls)
+	}
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	if len(policy.requests) != 1 || policy.requests[0].TaskID != 42 {
+		t.Fatalf("rechecked task policy calls = %#v", policy.requests)
+	}
+}
+
+func TestEgressUpstreamUsesPinnedIPAndPreservesHTTPHost(t *testing.T) {
+	t.Parallel()
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
+	proxy := newTestEgressProxy(t, policy)
+	proxy.resolver = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+	}
+	observed := make(chan *http.Request, 1)
+	dialer := &fakeEgressDialer{serve: func(conn net.Conn) {
+		request, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		observed <- request
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	}}
+	proxy.dialer = dialer
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{
+		TaskID: 42, RunnerIP: "127.0.0.1", Generation: 1, Host: "allowed.example.test", Port: 8080, Scheme: "http", Method: http.MethodGet, HTTPHost: "allowed.example.test:8080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "http://allowed.example.test:8080/path", nil)
+	request.Host = "allowed.example.test:8080"
+	request.Header.Set("Proxy-Authorization", sandboxProxyAuthorization(token))
+	response := httptest.NewRecorder()
+	proxy.UpstreamHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Body.String() != "ok" {
+		t.Fatalf("upstream response = %d %q", response.Code, response.Body.String())
+	}
+	forwarded := <-observed
+	if forwarded.Host != "allowed.example.test:8080" || forwarded.URL.Path != "/path" || forwarded.Header.Get("Proxy-Authorization") != "" {
+		t.Fatalf("target request host/path/proxy auth = %q %q %q", forwarded.Host, forwarded.URL.Path, forwarded.Header.Get("Proxy-Authorization"))
+	}
+	dialer.mu.Lock()
+	defer dialer.mu.Unlock()
+	if dialer.calls != 1 || dialer.address != "tcp:192.0.2.20:8080" {
+		t.Fatalf("target dial = %d calls to %q", dialer.calls, dialer.address)
+	}
+}
+
+func TestEgressUpstreamConnectRechecksAndPinsDestination(t *testing.T) {
+	t.Parallel()
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
+	proxy := newTestEgressProxy(t, policy)
+	proxy.resolver = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+	}
+	observed := make(chan string, 1)
+	dialer := &fakeEgressDialer{serve: func(conn net.Conn) {
+		payload := make([]byte, len("probe"))
+		if _, err := io.ReadFull(conn, payload); err != nil {
+			return
+		}
+		observed <- string(payload)
+		_, _ = io.WriteString(conn, "captured")
+	}}
+	proxy.dialer = dialer
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{
+		TaskID: 42, RunnerIP: "127.0.0.1", Generation: 1, Host: "allowed.example.test", Port: 443, Scheme: "https", Method: http.MethodConnect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(proxy.UpstreamHandler())
+	t.Cleanup(upstream.Close)
+	client, err := net.Dial("tcp", strings.TrimPrefix(upstream.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	request := "CONNECT allowed.example.test:443 HTTP/1.1\r\nHost: allowed.example.test:443\r\nProxy-Authorization: " + sandboxProxyAuthorization(token) + "\r\n\r\n"
+	if _, err := io.WriteString(client, request); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	status, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(status, "200") {
+		t.Fatalf("upstream CONNECT status = %q, err=%v", status, err)
+	}
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	if _, err := io.WriteString(client, "probe"); err != nil {
+		t.Fatal(err)
+	}
+	response := make([]byte, len("captured"))
+	if _, err := io.ReadFull(reader, response); err != nil || string(response) != "captured" {
+		t.Fatalf("upstream CONNECT payload = %q, err=%v", response, err)
+	}
+	if got := <-observed; got != "probe" {
+		t.Fatalf("target tunnel payload = %q", got)
+	}
+	dialer.mu.Lock()
+	defer dialer.mu.Unlock()
+	if dialer.calls != 1 || dialer.address != "tcp:192.0.2.20:443" {
+		t.Fatalf("target dial = %d calls to %q", dialer.calls, dialer.address)
+	}
+}
+
+func TestEgressUpstreamClosesEstablishedTunnelOnRevocation(t *testing.T) {
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) { _, _ = io.Copy(io.Discard, conn) }}
+	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{TaskID: 42, RunnerIP: "127.0.0.1", Generation: 1, Host: "allowed.example.test", Port: 443, Scheme: "https", Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(proxy.UpstreamHandler())
+	defer server.Close()
+	client, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	request := "CONNECT allowed.example.test:443 HTTP/1.1\r\nHost: allowed.example.test:443\r\nProxy-Authorization: " + sandboxProxyAuthorization(token) + "\r\n\r\n"
+	if _, err := io.WriteString(client, request); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response=%v err=%v", response, err)
+	}
+	proxy.removeTask(42, "a")
+	if _, err := reader.ReadByte(); err != io.EOF {
+		t.Fatalf("tunnel remained open after revocation: %v", err)
+	}
+}
+
+func TestEgressDataClosesEstablishedTunnelOnRevocation(t *testing.T) {
+	traffic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, conn)
+	}))
+	defer traffic.Close()
+	proxy, err := newEgressProxy(EgressProxyConfig{ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token", TrafficProxyURL: traffic.URL, ProtectedCIDRs: []string{"10.0.0.0/8"}}, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.resolver = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+	}
+	server := httptest.NewServer(proxy.DataHandler())
+	defer server.Close()
+	client, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(client, "CONNECT allowed.example.test:443 HTTP/1.1\r\nHost: allowed.example.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response=%v err=%v", response, err)
+	}
+	proxy.removeTask(42, "a")
+	if _, err := reader.ReadByte(); err != io.EOF {
+		t.Fatalf("data tunnel remained open after revocation: %v", err)
 	}
 }
 

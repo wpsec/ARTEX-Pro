@@ -20,8 +20,14 @@ const maxRunnerRequestBytes = 1 << 20
 type TaskRunnerResolver interface {
 	Ensure(context.Context, int64) (string, error)
 	Lookup(context.Context, int64) (string, bool, error)
-	Stop(context.Context, int64) error
+	Stop(context.Context, int64, string) error
 	Ready(context.Context) error
+}
+
+// TaskRunnerMetricsProvider is optional because non-Docker test resolvers only
+// implement the execution boundary. Production Supervisor deployments provide it.
+type TaskRunnerMetricsProvider interface {
+	SandboxMetrics(context.Context) (runner.SandboxMetrics, error)
 }
 
 // Server is the narrow Supervisor gateway. It handles only the existing Runner
@@ -60,6 +66,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.health(w, r)
 		return
 	}
+	if r.Method == http.MethodGet && r.URL.Path == "/metrics" {
+		s.metrics(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.NotFound(w, r)
 		return
@@ -94,7 +104,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.forward(w, r, endpoint, body)
 	case "/v1/tasks/close":
-		if err := s.resolver.Stop(r.Context(), claim.TaskID); err != nil {
+		var request struct {
+			Cause string `json:"cause"`
+		}
+		if err := json.Unmarshal(body, &request); err != nil {
+			http.Error(w, "invalid Runner request", http.StatusBadRequest)
+			return
+		}
+		cause, err := runner.NormalizeTaskDestructionCause(request.Cause)
+		if err != nil {
+			http.Error(w, "invalid task destruction cause", http.StatusBadRequest)
+			return
+		}
+		if err := s.resolver.Stop(r.Context(), claim.TaskID, cause); err != nil {
 			http.Error(w, "task Runner cleanup failed", http.StatusBadGateway)
 			return
 		}
@@ -102,6 +124,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	provider, ok := s.resolver.(TaskRunnerMetricsProvider)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	metrics, err := provider.SandboxMetrics(r.Context())
+	if err != nil {
+		http.Error(w, "sandbox metrics are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(metrics)
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {

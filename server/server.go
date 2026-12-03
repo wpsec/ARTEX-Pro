@@ -270,7 +270,15 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 			}
 		})
 	}
-	if closer, ok := options.WorkerCommandRunner.(agent.TaskCommandCloser); ok {
+	if closer, ok := options.WorkerCommandRunner.(agent.TaskCommandCloserWithCause); ok {
+		s.engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := closer.CloseTaskWithCause(ctx, taskID, cause); err != nil {
+				log.Printf("[runner] 销毁任务 %d 的 scratch 失败: %v", taskID, err)
+			}
+		})
+	} else if closer, ok := options.WorkerCommandRunner.(agent.TaskCommandCloser); ok {
 		s.engine.SetRunnerTaskCloser(func(taskID int64) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -286,6 +294,9 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 				log.Printf("[runner] 撤销任务 %d 的能力失败: %v", taskID, err)
 			}
 		})
+	}
+	if _, ok := options.WorkerCommandRunner.(agent.DedicatedWorkerRunnerMetrics); ok {
+		s.goBackground(s.collectSandboxMetricsLoop)
 	}
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -3678,6 +3689,7 @@ func (s *Server) settingsPayload() map[string]any {
 		// 蜜罐识别与规避只决定后续新建任务的策略快照；不会重启或重配正在运行的任务。
 		"honeypot_avoidance_enabled":          s.m.AntiHoneypotEnabled(),
 		"honeypot_avoidance_runner_available": s.antiHoneypotRunnerAvailable(),
+		"honeypot_avoidance_metrics":          s.honeypotAvoidanceMetrics(),
 		// 兼容旧客户端；服务端持久化键暂不迁移，以免已创建任务的策略快照失效。
 		"anti_honeypot_enabled":          s.m.AntiHoneypotEnabled(),
 		"anti_honeypot_runner_available": s.antiHoneypotRunnerAvailable(),
@@ -3686,6 +3698,121 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+	}
+}
+
+// honeypotAvoidanceMetrics is deliberately best-effort: an unavailable
+// Supervisor must not make settings reads fail, and metrics must never include
+// task payloads, targets, credentials or container identifiers.
+func (s *Server) honeypotAvoidanceMetrics() map[string]any {
+	payload := map[string]any{
+		"available":                 false,
+		"active_runners":            0,
+		"queued_tasks":              0,
+		"oldest_queue_wait_seconds": 0,
+		"network_denied_count":      int64(0),
+		"circuit_breaker_count":     int64(0),
+		"cpu_percent_peak":          float64(0),
+		"memory_bytes_peak":         uint64(0),
+	}
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return payload
+	}
+	if tasks, err := s.m.pg.ListTasks(); err == nil {
+		now := time.Now()
+		var oldest time.Time
+		for _, task := range tasks {
+			if task == nil || !task.AntiHoneypotEnabled || !task.Queued {
+				continue
+			}
+			payload["queued_tasks"] = payload["queued_tasks"].(int) + 1
+			if task.QueuedAt != nil && (oldest.IsZero() || task.QueuedAt.Before(oldest)) {
+				oldest = *task.QueuedAt
+			}
+		}
+		if !oldest.IsZero() {
+			wait := int(now.Sub(oldest).Seconds())
+			if wait > 0 {
+				payload["oldest_queue_wait_seconds"] = wait
+			}
+		}
+	}
+	if counts, err := s.m.pg.HoneypotAvoidanceEventCounts(); err == nil {
+		payload["network_denied_count"] = counts.NetworkDeniedCount
+		payload["circuit_breaker_count"] = counts.CircuitBreakerCount
+	}
+	provider, ok := s.workerCommandRunner.(agent.DedicatedWorkerRunnerMetrics)
+	if !ok {
+		return payload
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	metrics, err := provider.SandboxMetrics(ctx)
+	if err != nil {
+		return payload
+	}
+	payload["available"] = true
+	payload["active_runners"] = metrics.ActiveRunners
+	payload["collected_at"] = metrics.CollectedAt
+	payload["tasks"] = metrics.Tasks
+	for _, task := range metrics.Tasks {
+		if task.CPUPercentPeak > payload["cpu_percent_peak"].(float64) {
+			payload["cpu_percent_peak"] = task.CPUPercentPeak
+		}
+		if task.MemoryBytesPeak > payload["memory_bytes_peak"].(uint64) {
+			payload["memory_bytes_peak"] = task.MemoryBytesPeak
+		}
+	}
+	return payload
+}
+
+const sandboxMetricsPollInterval = 15 * time.Second
+
+// collectSandboxMetricsLoop keeps lifecycle records durable without assigning
+// database access to the Supervisor or any Worker container.
+func (s *Server) collectSandboxMetricsLoop() {
+	s.collectSandboxMetrics()
+	ticker := time.NewTicker(sandboxMetricsPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.collectSandboxMetrics()
+		}
+	}
+}
+
+func (s *Server) collectSandboxMetrics() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	provider, ok := s.workerCommandRunner.(agent.DedicatedWorkerRunnerMetrics)
+	if !ok {
+		return
+	}
+	base := s.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, 5*time.Second)
+	defer cancel()
+	metrics, err := provider.SandboxMetrics(ctx)
+	if err != nil {
+		return
+	}
+	inputs := make([]db.TaskSandboxMetricInput, 0, len(metrics.Tasks))
+	for _, metric := range metrics.Tasks {
+		inputs = append(inputs, db.TaskSandboxMetricInput{
+			TaskID: metric.TaskID, CreatedAt: metric.CreatedAt, CreationMillis: metric.CreationMillis,
+			RuntimeSeconds: metric.RuntimeSeconds, CPUPercentPeak: metric.CPUPercentPeak,
+			MemoryBytesPeak: metric.MemoryBytesPeak, DestroyedAt: metric.DestroyedAt,
+			DestructionCause: metric.DestructionCause, CollectedAt: metrics.CollectedAt,
+		})
+	}
+	if err := s.m.pg.UpsertTaskSandboxMetrics(inputs); err != nil {
+		log.Printf("[sandbox-metrics] 持久化隔离 Runner 指标失败: %v", err)
 	}
 }
 

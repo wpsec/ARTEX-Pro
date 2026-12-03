@@ -7,6 +7,7 @@ import (
 
 	"github.com/wpsec/ARTEX-local/agent"
 	pgdb "github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 var ErrHoneypotAuditUnavailable = errors.New("蜜罐识别与规避事件存储不可用")
@@ -32,7 +33,7 @@ func (e *Engine) TripHoneypot(t *Task, intentID int64, source, eventType, detail
 	// A single task execution context covers parallel workers, so this interrupts
 	// every in-flight Planner/Worker call before any best-effort persistence work.
 	e.Pause(t.ID, agent.AbortHoneypotDetected)
-	e.closeRunnerTask(taskID)
+	e.closeRunnerTaskWithCause(taskID, runner.TaskDestructionCauseHoneypotDetected)
 
 	if e.m == nil || e.m.pg == nil {
 		return ErrHoneypotAuditUnavailable
