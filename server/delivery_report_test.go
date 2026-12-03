@@ -117,7 +117,7 @@ func TestDeliveryReportRequestLineIndexPreservesEncodedPathsAndCounts(t *testing
 	}
 }
 
-func TestDeliveryReportUsesAllBoundPacketsWithoutRedactingCredentials(t *testing.T) {
+func TestDeliveryReportUsesReproductionPacketsWithoutRedactingCredentials(t *testing.T) {
 	dataDir := t.TempDir()
 	managerDir := filepath.Join(dataDir, "manager")
 	storeDir := filepath.Join(managerDir, "evidence")
@@ -149,18 +149,17 @@ func TestDeliveryReportUsesAllBoundPacketsWithoutRedactingCredentials(t *testing
 		ReqHash:  proofRequestHash, ReqLen: proofRequestLen, RespHash: proofResponseHash, RespLen: proofResponseLen,
 	}
 	s := &Server{m: &Manager{dir: managerDir}}
-	request, response, err := s.deliveryTrafficPackets([]db.FindingTrafficBinding{
+	bindings := []db.FindingTrafficBinding{
 		{Role: "baseline", Snapshot: baseline},
 		{Role: "proof", Snapshot: proof},
-	})
+	}
+	request, response, err := s.deliveryTrafficPackets(deliveryReproductionBindings(bindings))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, check := range []struct{ packet, want string }{
 		{request, "POST /proof"},
-		{request, "baseline request"},
 		{request, "proof request"},
-		{response, "baseline response"},
 		{response, "proof response"},
 	} {
 		if !strings.Contains(check.packet, check.want) {
@@ -179,6 +178,9 @@ func TestDeliveryReportUsesAllBoundPacketsWithoutRedactingCredentials(t *testing
 			t.Fatalf("delivery packet omitted original evidence %q: %s\n%s", evidence.want, request, response)
 		}
 	}
+	if strings.Contains(request, "baseline request") || strings.Contains(response, "baseline response") {
+		t.Fatalf("delivery packet included traffic outside the reproduction chain:\n%s\n%s", request, response)
+	}
 }
 
 func TestDeliveryTrafficEvidencePairsSeparatePacketsWithinEvidenceSection(t *testing.T) {
@@ -191,28 +193,33 @@ func TestDeliveryTrafficEvidencePairsSeparatePacketsWithinEvidenceSection(t *tes
 	proof.SourceTrafficID = "proof-source"
 	proof.URL = "https://report.test/write"
 	proof.CapturedAt = 1700000001
-	appendix, err := renderDeliveryTrafficEvidence(store, []db.FindingTrafficBinding{
+	appendix, err := renderDeliveryReproductionEvidence(store, []db.FindingTrafficBinding{
 		{ID: 11, Role: "baseline", Note: "写入前读取记录数", Snapshot: baseline},
 		{ID: 12, Role: "proof", Note: "验证写入结果\n## 不能变成章节", Snapshot: proof},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(appendix, "\n## ") || strings.Count(appendix, "```http\n") != 4 {
+	if strings.Contains(appendix, "\n## ") || strings.Count(appendix, "```http\n") != 2 {
 		t.Fatalf("evidence changed the report's section structure or combined packets: %s", appendix)
 	}
-	for _, want := range []string{"2023-11-15T06:13:20+08:00", "baseline-source", "proof-source", "写入前读取记录数", "头部由平台采集时整理", "HTTP 200\nContent-Type: application/json"} {
+	for _, want := range []string{"2023-11-15T06:13:21+08:00", "验证写入结果", "按利用顺序标记的复现链路", "POST /write HTTP/1.1", `{"id":3}`} {
 		if !strings.Contains(appendix, want) {
 			t.Errorf("evidence omitted provenance or stored bytes %q", want)
 		}
 	}
 	last := -1
-	for _, want := range []string{"#### 证据绑定 11", "GET /before HTTP/1.1", `{"count":2}`, "#### 证据绑定 12", "POST /write HTTP/1.1", `{"id":3}`} {
+	for _, want := range []string{"#### 复现步骤 1：验证写入结果", "POST /write HTTP/1.1", `{"id":3}`} {
 		index := strings.Index(appendix, want)
 		if index <= last {
 			t.Fatalf("request and response did not remain paired at %q: %s", want, appendix)
 		}
 		last = index
+	}
+	for _, unexpected := range []string{"baseline-source", "GET /before HTTP/1.1", `{"count":2}`, "证据绑定 11", "证据绑定 12"} {
+		if strings.Contains(appendix, unexpected) {
+			t.Fatalf("reproduction appendix included unrelated internal evidence %q: %s", unexpected, appendix)
+		}
 	}
 	for _, chunk := range strings.Split(appendix, "```http\n")[1:] {
 		packet, _, found := strings.Cut(chunk, "\n```")
@@ -237,7 +244,7 @@ func TestDeliveryTrafficEvidenceMarksMissingAndBinaryMaterial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"采集时间：未留存", "源流量编号：未留存", "报文头未留存", "Base64", "AP8B", "不能直接粘贴重放", "HTTP 200"} {
+	for _, want := range []string{"采集时间：未留存", "请求地址：未留存", "报文头未留存", "Base64", "AP8B", "不能直接粘贴重放", "HTTP 200"} {
 		if !strings.Contains(appendix, want) {
 			t.Errorf("evidence omitted the limitation %q: %s", want, appendix)
 		}
@@ -248,6 +255,10 @@ func TestDeliveryTrafficEvidenceMarksMissingAndBinaryMaterial(t *testing.T) {
 	missing, err := renderDeliveryTrafficEvidence(nil, nil)
 	if err != nil || !strings.Contains(missing, "未绑定 ARTEX HTTP 流量") || strings.Contains(missing, "\n## ") {
 		t.Fatalf("missing traffic was not reported inside the existing section: %q, %v", missing, err)
+	}
+	missingReproduction, err := renderDeliveryReproductionEvidence(nil, nil)
+	if err != nil || !strings.Contains(missingReproduction, "未绑定 ARTEX HTTP 流量") || strings.Contains(missingReproduction, "尚未标记") {
+		t.Fatalf("missing reproduction traffic was reported incorrectly: %q, %v", missingReproduction, err)
 	}
 }
 
@@ -504,7 +515,7 @@ CVSS 4.0：%s  评分待复核
 
 ~~~http
 GET /test HTTP/1.1
-Host: <需从授权账号重新捕获>
+Host: report-fixture.example.test
 ~~~
 
 ## 修复建议

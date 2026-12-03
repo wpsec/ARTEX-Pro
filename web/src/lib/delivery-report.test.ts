@@ -1,4 +1,8 @@
-import { formatDeveloperDeliveryReport, formatRecordedFindingReport } from "./delivery-report";
+import {
+  formatDeveloperDeliveryReport,
+  formatRecordedFindingReport,
+  prepareDeveloperDeliveryReport,
+} from "./delivery-report";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -73,17 +77,18 @@ test("legacy reports present the selected title, scored CVSS and the agreed deve
   assert.deepEqual(report.match(/^#{1,3} .+$/gm), [
     "# 记录查询权限校验缺失",
     "## 漏洞描述",
+    "## 攻击链路",
     "## 测试过程",
-    "### Burp 复现包",
-    "### 攻击链路",
-    "### 复现脚本（Python）",
+    "## Burp 复现",
+    "### Python 自动复现",
     "## 修复建议",
   ]);
   assert.match(report, /仍可读取不属于自己的示例记录/);
   assert.match(report, /记录可被其他账号查看/);
-  assert.match(report, /漏洞 #42/);
+  assert.doesNotMatch(report, /漏洞 #42/);
   assert.match(report, /查询前校验当前用户的访问权限/);
-  assert.doesNotMatch(report, /1\.0|旧标题|证据|上传腿|seq|GET|Host:|来自附件|内部记录/);
+  assert.doesNotMatch(report, /1\.0|旧标题|证据：|上传腿|seq|Host:|来自附件/);
+  assert.match(report, /GET \/fixture/);
 });
 
 test("plain language keeps the meaningful observation without internal measurements and test labels", () => {
@@ -129,12 +134,16 @@ test("keeps business findings and outcomes written alongside inline endpoint ref
     ].join("\n"),
   );
 
-  assert.match(report, /## 漏洞描述\n\n在文档预览的运行会话中，相关接口会向未登录用户显示其他部门的目录名称。/);
   assert.match(
     report,
-    /## 测试过程\n\n预期未登录时不显示目录名称。在相关路径的响应中看到了该目录名称。已登录用户仍可看到自己的目录名称。/,
+    /## 漏洞描述\n\n在文档预览的运行会话中，\\`GET \/fixture\/preview\\` 会向未登录用户显示其他部门的目录名称。/,
   );
-  assert.doesNotMatch(report, /GET|\/fixture|发送请求|运行工具|对照|Authorization|synthetic-placeholder/);
+  assert.match(
+    report,
+    /## 测试过程\n\n预期未登录时不显示目录名称。在 \\`\/fixture\/preview\\` 的响应中看到了该目录名称。已登录用户仍可看到自己的目录名称。/,
+  );
+  assert.match(report, /GET \/fixture\/preview|\/fixture\/preview/);
+  assert.doesNotMatch(report, /发送请求|运行工具|对照/);
 });
 
 test("places a documented browser entry and ordinary action after the finding description", () => {
@@ -147,7 +156,7 @@ test("places a documented browser entry and ordinary action after the finding de
     "测试发现目录显示范围超出预期。",
   ].join("\n");
   const findingLocation =
-    /## 漏洞描述\n\n文档预览的目录显示范围超出预期。\n\n触发位置：文档中心 → 预览页，日常操作是打开本人文档的预览。\n\n## 测试过程/;
+    /## 漏洞描述\n\n文档预览的目录显示范围超出预期。\n\n触发位置：文档中心 → 预览页，日常操作是打开本人文档的预览。\n\n## 攻击链路[\s\S]*## 测试过程/;
   const report = formatDeveloperDeliveryReport(source);
   assert.match(report, findingLocation);
   assert.match(formatDeveloperDeliveryReport(report), findingLocation);
@@ -189,7 +198,7 @@ test("keeps expectations, actual results and limits together when no attack chai
   );
 
   assert.match(report, /## 测试过程\n\n预期只显示当前部门的记录。请求已被拒绝。其他部门的文件内容未验证。/);
-  assert.match(report, /### 攻击链路\n\n已观察到的影响见漏洞描述和测试过程。/);
+  assert.match(report, /## 攻击链路\n\n攻击入口、请求动作与实际影响待核实。/);
   assert.doesNotMatch(report, /请求其他部门的记录/);
 });
 
@@ -332,7 +341,7 @@ test("appendices and actionable fragments never appear in the delivered Markdown
   assert.match(report, /修复建议待补充/);
 });
 
-test("legacy prose retains complete observations beside tool records and generalizes internal paths in fixes", () => {
+test("legacy prose retains complete observations and exact remediation locations", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 文件预览异常",
@@ -346,9 +355,9 @@ test("legacy prose retains complete observations beside tool records and general
   );
   assert.match(report, /## 漏洞描述\n\n普通用户可以看到其他部门的预览内容/);
   assert.match(report, /## 测试过程\n\n更深层目录未验证/);
-  assert.match(report, /### 攻击链路\n\n- 测试发现返回了其他部门的预览内容/);
-  assert.match(report, /为相关接口增加部门范围校验/);
-  assert.doesNotMatch(report, /GET|\/fixture|待补充|待整理/);
+  assert.match(report, /## 攻击链路\n\n```text\n测试发现返回了其他部门的预览内容/);
+  assert.match(report, /为 \\`GET \/fixture\\` 增加部门范围校验/);
+  assert.doesNotMatch(report, /待补充|待整理/);
 });
 
 test("retains permission conditions and unverified outcomes from older report subsections", () => {
@@ -373,51 +382,77 @@ test("retains permission conditions and unverified outcomes from older report su
   );
   assert.match(report, /测试只覆盖普通用户。管理员权限未验证/);
   assert.match(report, /没有取得文件内容。仅证明目录名称可见。测试记录不足以确认数据已经读取/);
-  assert.match(report, /### 攻击链路\n\n- 目录名称可见/);
+  assert.match(report, /## 攻击链路\n\n```text\n查看目录\n└─ 结果：目录名称可见/);
   assert.doesNotMatch(report, /定级依据|PR:L|失败尝试与未验证项/);
 });
 
-test("distinguishes a legacy HTTP example from captured test records", () => {
+test("does not use a traffic appendix as a Burp package source", () => {
   const content = "# 合成案例\n## Burp 复现\n~~~http\nGET /fixture HTTP/1.1\n~~~";
   const appendix = `${content}\n<!-- artex:bound-traffic-evidence -->\n`;
-  assert.match(formatDeveloperDeliveryReport(content), /核对实际执行情况/);
-  assert.match(formatDeveloperDeliveryReport(appendix), /核对实际执行情况/);
+  assert.match(formatDeveloperDeliveryReport(content), /Burp 复现章节中有 1 个请求不完整，未生成可重放请求/);
+  assert.match(formatDeveloperDeliveryReport(appendix), /Burp 复现章节中有 1 个请求不完整，未生成可重放请求/);
   assert.match(
     formatDeveloperDeliveryReport(`${appendix}### 平台 HTTP 流量证据\n\n该漏洞未绑定 ARTEX HTTP 流量。`),
-    /核对实际执行情况/,
+    /Burp 复现章节中有 1 个请求不完整，未生成可重放请求/,
   );
   assert.match(
     formatDeveloperDeliveryReport(
       `${appendix}### 平台留存的 HTTP 请求与响应\n\n以下内容取自绑定记录。\n\n#### 证据绑定 1`,
-      { findingId: "42", burpPackageAvailable: true },
     ),
-    /未附完整原始 HTTP 请求报文/,
+    /Burp 复现章节中有 1 个请求不完整，未生成可重放请求/,
   );
-  assert.doesNotMatch(formatDeveloperDeliveryReport(content), /GET|\/fixture/);
+  const withBoundPacket = `${appendix}\`\`\`http\nGET /from-bound-traffic HTTP/1.1\nHost: traffic.example.test\n\`\`\``;
+  assert.doesNotMatch(formatDeveloperDeliveryReport(withBoundPacket), /from-bound-traffic|traffic\.example\.test/);
+  assert.doesNotMatch(formatDeveloperDeliveryReport(content), /```http|\/fixture/);
 });
 
-test("shows verification and evidence versions when a bound request cannot be rendered", () => {
+test("does not expose verification and evidence bookkeeping when a bound request cannot be rendered", () => {
   const options = {
     findingId: "42",
-    burpPackageAvailable: true,
     reportEvidenceVersion: 0,
     currentEvidenceVersion: 3,
   };
   const report = formatDeveloperDeliveryReport("# 记录展示异常\n## Burp 复现\n未在 Burp 中验证。", options);
-  assert.match(report, /Burp 验证状态：未在 Burp 中验证。/);
-  assert.match(report, /报告证据版本：0。页面加载时的附件证据版本：3。版本不一致/);
-  assert.match(report, /未附完整原始 HTTP 请求报文/);
+  assert.match(report, /Burp 复现章节未提供完整请求/);
+  assert.doesNotMatch(report, /Burp 验证状态|报告证据版本|附件证据版本|版本不一致/);
   assert.doesNotMatch(report, /下载 Burp 复测包/);
 
   const matching = formatDeveloperDeliveryReport(
     "# 记录展示异常\n## Burp 复现\n本次已在 Burp Suite Repeater 中验证。",
     { ...options, reportEvidenceVersion: 3 },
   );
-  assert.match(matching, /Burp 验证状态：已在 Burp 中验证。/);
-  assert.doesNotMatch(matching, /版本不一致/);
+  assert.match(matching, /Burp 复现章节未提供完整请求/);
+  assert.doesNotMatch(matching, /Burp 验证状态|版本不一致/);
+  assert.ok(
+    !prepareDeveloperDeliveryReport("# 记录展示异常\n## Burp 复现\n未在 Burp 中验证。", options).issues.some((issue) =>
+      issue.includes("Burp 验证状态"),
+    ),
+  );
 });
 
-test("retains repository source locations in fixes without retaining HTTP requests or runtime paths", () => {
+test("only report-owned complete requests make a Burp package downloadable", () => {
+  const report = prepareDeveloperDeliveryReport(
+    [
+      "# 记录访问异常",
+      "## Burp 复现",
+      "- 目标地址：https://audit.example.test/api/records?id=other",
+      "- 步骤 1：读取其他账号的记录",
+      "```http",
+      "GET /api/records?id=other HTTP/1.1",
+      "Host: audit.example.test",
+      "Cookie: session=operator-session",
+      "",
+      "```",
+    ].join("\n"),
+  );
+  assert.equal(report.hasBurpReproductionRequests, true);
+  assert.equal(
+    prepareDeveloperDeliveryReport("# 记录访问异常\n## Burp 复现\n未提供请求。", {}).hasBurpReproductionRequests,
+    false,
+  );
+});
+
+test("retains source locations, request paths and runtime paths in repairs", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 记录权限校验缺失",
@@ -432,12 +467,13 @@ test("retains repository source locations in fixes without retaining HTTP reques
   );
   assert.match(report, /src\/server\/records\.test\.ts:42/);
   assert.match(report, /internal\/records\/access\.go:73:9/);
-  assert.match(report, /相关接口增加对象权限校验/);
-  assert.match(report, /相关路径的访问范围/);
-  assert.doesNotMatch(report, /GET|\/fixture|\/var\/tmp|\.env|\.\.\/external/);
+  assert.match(report, /为 \\`GET \/fixture\\` 增加对象权限校验/);
+  assert.match(report, /\\`\/var\/tmp\/sample\.txt\\`/);
+  assert.match(report, /\\`\.env:14\\`/);
+  assert.match(report, /\\`\.\.\/external\/fixture\.go:8\\`/);
 });
 
-test("presents confirmed business stages from an existing chain as separate items", () => {
+test("preserves the authored exploit chain without flattening it", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 文档展示范围异常",
@@ -454,12 +490,14 @@ test("presents confirmed business stages from an existing chain as separate item
     ].join("\n"),
   );
 
-  assert.match(report, /- 入口：文档中心的预览功能。\n- 校验缺口：预览服务未校验目录可见范围。/);
-  assert.match(report, /- 实际影响：普通账号看到其他部门的目录。\n- 返回了归档包。/);
-  assert.doesNotMatch(report, /GET|\/fixture|HTTP\/1|200|530B/);
+  assert.match(
+    report,
+    /入口：文档中心的预览功能。\n├── GET \/fixture HTTP\/1\.1\n│ {3}└── 校验缺口：预览服务未校验目录可见范围。/,
+  );
+  assert.match(report, /└── 实际影响：普通账号看到其他部门的目录。\n {4}└── 200 返回了 530B 的归档包。/);
 });
 
-test("marks missing remediation and keeps the expected repair outcome without the replay wording", () => {
+test("keeps authored repair verification even when remediation is incomplete", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 文档展示范围异常",
@@ -470,8 +508,8 @@ test("marks missing remediation and keeps the expected repair outcome without th
     ].join("\n"),
   );
   assert.match(report, /## 修复建议\n\n修复建议待补充/);
-  assert.match(report, /- 修复后应拒绝未授权访问。/);
-  assert.doesNotMatch(report, /源码位置|重放/);
+  assert.match(report, /- 修复后用同一会话重放上述两个请求，应拒绝未授权访问。/);
+  assert.doesNotMatch(report, /源码位置/);
 });
 
 test("keeps previously written repair expectations under remediation without raw reproduction material", () => {
@@ -492,21 +530,21 @@ test("keeps previously written repair expectations under remediation without raw
     "响应不应出现附件里的这句话。",
   ].join("\n");
   const report = formatDeveloperDeliveryReport(content);
-  assert.match(report, /### 复现脚本（Python）\n\n本报告未附 Python 脚本。复测预期见「修复后验证」。/);
+  assert.match(report, /### Python 自动复现\n\n本报告未附 Python 脚本。复测预期见「修复后验证」。/);
   assert.match(
     report,
     /## 修复建议\n\n服务端按用户权限返回可访问的记录。\n\n\*\*修复后验证\*\*\n\n- 有访问权限的用户应继续正常读取记录。\n- 没有访问权限的用户应被拒绝，响应不得包含记录内容。/,
   );
   assert.doesNotMatch(report, /示例请求|附件里的/);
-  assert.match(report, /匿名请求不应返回先前记录中的业务文件内容，响应不得显示文件所有者信息/);
-  assert.match(report, /无权限时应返回空内容/);
-  assert.match(report, /修复后系统应拒绝访问，不再返回先前记录中的内容/);
-  assert.doesNotMatch(report, /80|字节|属主|synthetic_user|recorded-fixture/);
+  assert.match(report, /匿名请求不应返回 80 字节的业务文件内容，响应不得显示文件的具体属主/);
+  assert.match(report, /synthetic\\_user/);
+  assert.match(report, /无权限时应返回 \\`0\\` 字节/);
+  assert.match(report, /修复后系统应拒绝访问，不再返回原响应中的 \\`recorded-fixture\\` 对应字节/);
   assert.doesNotMatch(formatDeveloperDeliveryReport("## 修复建议\n服务端按用户权限返回记录。"), /修复后验证/);
 });
 
 test("keeps the repair verification section when the source uses the delivery label", () => {
-  const verification = /\*\*修复后验证\*\*\n\n- 有权限的用户应继续看到记录。\n- 无权限访问应返回空内容。/;
+  const verification = /\*\*修复后验证\*\*\n\n- 有权限的用户应继续看到记录。\n- 无权限访问应返回 0 字节。/;
   for (const heading of ["### 修复后验证", "**修复后验证**"]) {
     const source = [
       "# 记录展示异常",
@@ -537,7 +575,7 @@ test("prints the Python attachment status without copying executable blocks from
       "读取时按部门校验。",
     ].join("\n"),
   );
-  assert.match(report, /### 复现脚本（Python）\n\n本报告未附 Python 脚本。/);
+  assert.match(report, /### Python 自动复现\n\n本报告未附 Python 脚本。/);
   assert.doesNotMatch(report, /fixture-script-marker/);
 });
 
@@ -562,7 +600,7 @@ test("keeps the recorded Python regression test reference and expected result", 
   }
 });
 
-test("renders the bound supporting request and builds its Python replay script", () => {
+test("renders report-owned reproduction requests and builds their Python replay script", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 记录访问异常",
@@ -574,11 +612,9 @@ test("renders the bound supporting request and builds its Python replay script",
       "已观察到记录越权。",
       "## 修复建议",
       "服务端查询前校验记录归属。",
-      "<!-- artex:bound-traffic-evidence -->",
-      "### 平台留存的 HTTP 请求与响应",
-      "#### 证据绑定 23（辅助证据）",
-      "- 请求地址：https://audit.example.test/api/records?id=other",
-      "##### 请求包",
+      "## Burp 复现",
+      "- 目标地址：https://audit.example.test/api/records?id=other",
+      "- 步骤 1：读取其他账号的记录",
       "```http",
       "POST /api/records?id=other HTTP/1.1",
       "Host: audit.example.test",
@@ -588,28 +624,27 @@ test("renders the bound supporting request and builds its Python replay script",
       "",
       '{"id":"other"}',
       "```",
-      "##### 响应包",
-      "~~~http",
-      "HTTP/1.1 200 OK",
-      "~~~",
     ].join("\n"),
   );
 
-  assert.match(report, /### 复现脚本（Python）/);
+  assert.match(report, /### Python 自动复现/);
   assert.match(
     report,
-    /### Burp 复现包[\s\S]*```http\nPOST \/api\/records\?id=other HTTP\/1\.1\nHost: audit\.example\.test\nAuthorization: Bearer captured-fixture-token/,
+    /## Burp 复现[\s\S]*### 步骤 1：读取其他账号的记录[\s\S]*```http\nPOST \/api\/records\?id=other HTTP\/1\.1\nHost: audit\.example\.test\nAuthorization: Bearer captured-fixture-token/,
   );
   assert.match(report, /默认先尝试通过本机 Burp，代理不可用时提示后改为直连继续运行。/);
+  assert.match(report, /# 复现步骤 1：读取其他账号的记录/);
   assert.match(report, /TARGET_URL = "https:\/\/audit\.example\.test\/api\/records\?id=other"/);
   assert.match(report, /METHOD = "POST"/);
   assert.match(report, /"Authorization"[\s\S]*"Bearer captured-fixture-token"/);
   assert.match(report, /BURP_PROXY=http:\/\/127\.0\.0\.1:8080 python3 replay\.py/);
   assert.match(report, /connection\.set_tunnel\(target_host, target_port\)/);
+  assert.match(report, /EXPECTED_STATUS = None/);
+  assert.doesNotMatch(report, /证据绑定|平台留存的 HTTP/);
   assert.doesNotMatch(report, /captured-fixture-token.*\*/);
 });
 
-test("does not generate an executable replay script from baseline-only or incomplete traffic", () => {
+test("does not generate an executable replay script from a traffic appendix", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 记录访问异常",
@@ -631,28 +666,18 @@ test("does not generate an executable replay script from baseline-only or incomp
   assert.doesNotMatch(report, /BURP_PROXY|TARGET_URL =/);
 });
 
-test("renders a replay request and script for a header-only supporting request", () => {
+test("renders a replay request and script for a header-only report-owned request", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 记录访问异常",
       "## 测试过程",
       "普通账号读取到其他账号的记录。",
-      "<!-- artex:bound-traffic-evidence -->",
-      "### 平台留存的 HTTP 请求与响应",
-      "#### 证据绑定 24（辅助证据）",
-      "- 请求地址：https://audit.example.test/api/records/42",
-      "##### 请求包",
+      "## Burp 复现",
+      "- 目标地址：https://audit.example.test/api/records/42",
+      "- 步骤 1：读取其他账号的记录详情",
       "```http",
       "GET /api/records/42 HTTP/1.1",
       "Host: audit.example.test",
-      "",
-      "",
-      "```",
-      "##### 响应包",
-      "```http",
-      "HTTP/1.1 200 OK",
-      "",
-      "",
       "```",
     ].join("\n"),
   );

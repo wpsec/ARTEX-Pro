@@ -141,7 +141,6 @@ async function loadTaskDeliveryReport(
           cvssVector: saved.cvss_vector,
           reportEvidenceVersion: saved.evidence_version,
           currentEvidenceVersion: saved.current_evidence_version,
-          burpPackageAvailable: (finding.traffic_count ?? 0) > 0,
           hasDetailedReport: detailed,
         });
         if (!report) return { ...recorded, delivery: "missing", detailed };

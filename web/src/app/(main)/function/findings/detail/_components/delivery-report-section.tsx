@@ -1,4 +1,5 @@
 import { CopyButton } from "@/components/copy-button";
+import { BurpPackageDownloadButton } from "@/components/burp-package-download-button";
 import { Markdown } from "@/components/markdown";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -9,8 +10,8 @@ export function DeliveryReportSection({
   name,
   category,
   summary,
+  taskId,
   findingId,
-  trafficCount,
   cvssVector,
   reportEvidenceVersion,
   currentEvidenceVersion,
@@ -21,16 +22,19 @@ export function DeliveryReportSection({
   name?: string;
   category?: string;
   summary?: string;
+  taskId?: string;
   findingId?: string;
-  trafficCount?: number;
   cvssVector?: string;
   reportEvidenceVersion?: number;
   currentEvidenceVersion?: number;
   stale?: boolean;
   hasDetailedReport: boolean;
 }) {
-  const burpPackageAvailable = (trafficCount ?? 0) > 0;
-  const { markdown: report, issues } = prepareDeveloperDeliveryReport(content ?? "", {
+  const {
+    markdown: report,
+    issues,
+    hasBurpReproductionRequests,
+  } = prepareDeveloperDeliveryReport(content ?? "", {
     name,
     category,
     summary,
@@ -38,7 +42,6 @@ export function DeliveryReportSection({
     cvssVector,
     reportEvidenceVersion,
     currentEvidenceVersion,
-    burpPackageAvailable,
     hasDetailedReport,
     stale,
   });
@@ -54,6 +57,9 @@ export function DeliveryReportSection({
             label={reviewNotice ? "复制报告草稿" : "复制交付报告"}
             successMessage={reviewNotice ? "已复制报告草稿" : "已复制交付报告"}
           />
+          {taskId && findingId && hasBurpReproductionRequests ? (
+            <BurpPackageDownloadButton taskId={taskId} findingId={findingId} />
+          ) : null}
         </CardHeader>
       ) : null}
       <CardContent className="space-y-3">

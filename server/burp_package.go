@@ -3,52 +3,39 @@ package server
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/evidence"
 )
 
 type burpPackageExchange struct {
-	Binding      db.FindingTrafficBinding
-	RequestBody  []byte
-	ResponseBody []byte
+	Description string
+	Request     []byte
+	Method      string
+	Target      string
+	Host        string
 }
 
 type burpPackageManifest struct {
-	Version            int                       `json:"version"`
-	EvidenceVersion    int64                     `json:"evidence_version"`
-	GeneratedAt        time.Time                 `json:"generated_at"`
-	ReproductionReady  bool                      `json:"reproduction_ready"`
-	PrimaryBindingID   int64                     `json:"primary_binding_id,omitempty"`
-	PrimaryRequestFile string                    `json:"primary_request_file,omitempty"`
-	Entries            []burpPackageManifestItem `json:"entries"`
+	Version     int                       `json:"version"`
+	GeneratedAt time.Time                 `json:"generated_at"`
+	Steps       []burpPackageManifestStep `json:"steps"`
 }
 
-type burpPackageManifestItem struct {
-	BindingID          int64  `json:"binding_id"`
-	Role               string `json:"role"`
-	SourceTrafficID    string `json:"source_traffic_id"`
-	CapturedAt         string `json:"captured_at,omitempty"`
-	URL                string `json:"url"`
-	Method             string `json:"method"`
-	Status             int    `json:"status"`
-	RequestFile        string `json:"request_file"`
-	ResponseFile       string `json:"response_file"`
-	RequestHostAdded   bool   `json:"request_host_added_from_captured_url"`
-	RequestBodySHA256  string `json:"request_body_sha256"`
-	ResponseBodySHA256 string `json:"response_body_sha256"`
+type burpPackageManifestStep struct {
+	Position      int    `json:"position"`
+	Description   string `json:"description"`
+	Method        string `json:"method"`
+	Target        string `json:"target"`
+	Host          string `json:"host"`
+	RequestFile   string `json:"request_file"`
+	RequestSHA256 string `json:"request_sha256"`
 }
 
 func (s *Server) downloadFindingBurpPackage(w http.ResponseWriter, r *http.Request) {
@@ -56,31 +43,27 @@ func (s *Server) downloadFindingBurpPackage(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	traffic, err := s.m.pg.GetFindingTraffic(r.Context(), access.findingID)
+	report, err := s.m.pg.GetFindingDeliveryReport(access.taskID, access.findingID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "读取漏洞流量证据失败")
+		writeErr(w, http.StatusInternalServerError, "读取交付报告失败")
 		return
 	}
-	if traffic == nil || len(traffic.Bindings) == 0 {
-		writeErr(w, http.StatusNotFound, "该漏洞没有绑定可下载的 HTTP 请求证据")
+	if report == nil || !report.Exists || strings.TrimSpace(report.Content) == "" {
+		writeErr(w, http.StatusNotFound, "该漏洞尚未保存交付报告")
 		return
 	}
-	if err := validateDeliveryTrafficEvidenceSize(traffic.Bindings); err != nil {
-		writeErr(w, http.StatusRequestEntityTooLarge, "绑定流量超过 Burp 复测包的大小上限")
-		return
-	}
-	exchanges, err := loadBurpPackageExchanges(r.Context(), s.evidenceStore(), traffic.Bindings)
+	exchanges, err := burpReproductionExchangesFromReport(report.Content)
 	if err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, "读取已绑定的原始流量失败")
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	archive, err := buildBurpReproductionArchive(traffic.Version, exchanges)
+	archive, err := buildBurpReproductionArchive(exchanges)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "生成 Burp 复测包失败")
+		writeErr(w, http.StatusInternalServerError, "生成 Burp 复现包失败")
 		return
 	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="artex-finding-%d-burp.zip"`, access.findingID))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="artex-finding-%d-burp-reproduction.zip"`, access.findingID))
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.Itoa(len(archive)))
@@ -88,93 +71,128 @@ func (s *Server) downloadFindingBurpPackage(w http.ResponseWriter, r *http.Reque
 	_, _ = w.Write(archive)
 }
 
-func loadBurpPackageExchanges(ctx context.Context, store *evidence.Store, bindings []db.FindingTrafficBinding) ([]burpPackageExchange, error) {
-	out := make([]burpPackageExchange, 0, len(bindings))
-	for _, binding := range bindings {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+func burpReproductionExchangesFromReport(report string) ([]burpPackageExchange, error) {
+	lines := strings.Split(strings.ReplaceAll(report, "\r\n", "\n"), "\n")
+	inBurpSection := false
+	var fence byte
+	fenceLength := 0
+	httpFence := false
+	packet := make([]string, 0)
+	exchanges := make([]burpPackageExchange, 0)
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if fence != 0 {
+			run := 0
+			for run < len(trimmed) && trimmed[run] == fence {
+				run++
+			}
+			if run >= fenceLength && strings.TrimSpace(trimmed[run:]) == "" {
+				if httpFence {
+					exchange, err := parseBurpReportRequest(strings.Join(packet, "\n"), len(exchanges)+1)
+					if err != nil {
+						return nil, err
+					}
+					exchanges = append(exchanges, exchange)
+				}
+				fence, fenceLength, httpFence = 0, 0, false
+				packet = packet[:0]
+				continue
+			}
+			if httpFence {
+				packet = append(packet, line)
+			}
+			continue
 		}
-		requestBody, err := readBurpEvidenceBody(store, binding.Snapshot, "request")
-		if err != nil {
-			return nil, err
+		if strings.HasPrefix(trimmed, "## ") {
+			inBurpSection = strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")) == "Burp 复现"
+			continue
 		}
-		responseBody, err := readBurpEvidenceBody(store, binding.Snapshot, "response")
-		if err != nil {
-			return nil, err
+		if !inBurpSection {
+			continue
 		}
-		out = append(out, burpPackageExchange{Binding: binding, RequestBody: requestBody, ResponseBody: responseBody})
+		marker, length := deliveryOpeningFence(line)
+		if marker == 0 {
+			continue
+		}
+		fence, fenceLength = marker, length
+		httpFence = strings.EqualFold(strings.TrimSpace(trimmed[length:]), "http")
+		packet = packet[:0]
 	}
-	return out, nil
-}
-
-func readBurpEvidenceBody(store *evidence.Store, snapshot db.TrafficEvidenceSnapshot, side string) ([]byte, error) {
-	file, expected, err := store.OpenBody(snapshot, side)
-	if err != nil {
-		return nil, err
+	if fence != 0 {
+		return nil, errors.New("交付报告的 Burp 复现包代码块未闭合")
 	}
-	defer file.Close()
-	body, err := io.ReadAll(file)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) != expected {
-		return nil, fmt.Errorf("HTTP %s 正文不完整：证据记录 %d 字节，实际读取 %d 字节", side, expected, len(body))
-	}
-	return body, nil
-}
-
-func buildBurpReproductionArchive(evidenceVersion int64, exchanges []burpPackageExchange) ([]byte, error) {
 	if len(exchanges) == 0 {
-		return nil, errors.New("没有绑定的 HTTP 请求证据")
+		return nil, errors.New("交付报告的“Burp 复现”必须包含至少一个完整 HTTP 请求包")
 	}
-	exchanges, reproductionReady := prioritizeBurpProofExchanges(exchanges)
+	return exchanges, nil
+}
+
+func parseBurpReportRequest(packet string, position int) (burpPackageExchange, error) {
+	packet = strings.TrimSuffix(strings.ReplaceAll(packet, "\r\n", "\n"), "\n")
+	head, body, _ := strings.Cut(packet, "\n\n")
+	lines := strings.Split(head, "\n")
+	if len(lines) < 2 {
+		return burpPackageExchange{}, fmt.Errorf("Burp 复现步骤 %d 缺少完整请求行或 Host 请求头", position)
+	}
+	requestLine := strings.Fields(strings.TrimSpace(lines[0]))
+	if len(requestLine) != 3 || !strings.HasPrefix(strings.ToUpper(requestLine[2]), "HTTP/") || strings.ContainsAny(requestLine[1], "<>") {
+		return burpPackageExchange{}, fmt.Errorf("Burp 复现步骤 %d 的请求行无效或仍含占位符", position)
+	}
+	host := ""
+	for _, line := range lines[1:] {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(name) == "" {
+			return burpPackageExchange{}, fmt.Errorf("Burp 复现步骤 %d 的请求头格式无效", position)
+		}
+		if strings.EqualFold(strings.TrimSpace(name), "Host") {
+			host = strings.TrimSpace(value)
+		}
+	}
+	if host == "" || strings.ContainsAny(host, "<>") {
+		return burpPackageExchange{}, fmt.Errorf("Burp 复现步骤 %d 缺少可用的 Host 请求头", position)
+	}
+	request := head
+	if body != "" {
+		request += "\n\n" + body
+	}
+	request = strings.ReplaceAll(request, "\n", "\r\n")
+	return burpPackageExchange{
+		Description: fmt.Sprintf("复现步骤 %d", position),
+		Request:     []byte(request),
+		Method:      strings.ToUpper(requestLine[0]),
+		Target:      requestLine[1],
+		Host:        host,
+	}, nil
+}
+
+func buildBurpReproductionArchive(exchanges []burpPackageExchange) ([]byte, error) {
+	if len(exchanges) == 0 {
+		return nil, errors.New("没有可导出的 Burp 复现请求")
+	}
 	var buffer bytes.Buffer
 	archive := zip.NewWriter(&buffer)
 	manifest := burpPackageManifest{
-		Version:           2,
-		EvidenceVersion:   evidenceVersion,
-		GeneratedAt:       time.Now().UTC(),
-		ReproductionReady: reproductionReady,
-		Entries:           make([]burpPackageManifestItem, 0, len(exchanges)),
+		Version:     4,
+		GeneratedAt: time.Now().UTC(),
+		Steps:       make([]burpPackageManifestStep, 0, len(exchanges)),
 	}
 	for index, exchange := range exchanges {
-		request, hostAdded, err := burpReplayRequest(exchange.Binding.Snapshot, exchange.RequestBody)
-		if err != nil {
+		if len(exchange.Request) == 0 || exchange.Method == "" || exchange.Target == "" || exchange.Host == "" {
+			return nil, errors.Join(errors.New("交付报告中存在不完整的 Burp 复现请求"), archive.Close())
+		}
+		requestFile := fmt.Sprintf("replay/%03d-request.http", index+1)
+		if err := writeBurpArchiveFile(archive, requestFile, exchange.Request); err != nil {
 			return nil, errors.Join(err, archive.Close())
 		}
-		response, err := burpResponseEvidence(exchange.Binding.Snapshot, exchange.ResponseBody)
-		if err != nil {
-			return nil, errors.Join(err, archive.Close())
-		}
-		requestFile := fmt.Sprintf("requests/%03d-binding-%d-request.http", index+1, exchange.Binding.ID)
-		responseFile := fmt.Sprintf("responses/%03d-binding-%d-response.http", index+1, exchange.Binding.ID)
-		if err := writeBurpArchiveFile(archive, requestFile, request); err != nil {
-			return nil, errors.Join(err, archive.Close())
-		}
-		if err := writeBurpArchiveFile(archive, responseFile, response); err != nil {
-			return nil, errors.Join(err, archive.Close())
-		}
-		item := burpPackageManifestItem{
-			BindingID:          exchange.Binding.ID,
-			Role:               deliveryBindingRoleLabel(exchange.Binding.Role),
-			SourceTrafficID:    exchange.Binding.Snapshot.SourceTrafficID,
-			URL:                exchange.Binding.Snapshot.URL,
-			Method:             exchange.Binding.Snapshot.Method,
-			Status:             exchange.Binding.Snapshot.Status,
-			RequestFile:        requestFile,
-			ResponseFile:       responseFile,
-			RequestHostAdded:   hostAdded,
-			RequestBodySHA256:  burpBodySHA256(exchange.RequestBody),
-			ResponseBodySHA256: burpBodySHA256(exchange.ResponseBody),
-		}
-		if exchange.Binding.Snapshot.CapturedAt > 0 {
-			item.CapturedAt = time.Unix(exchange.Binding.Snapshot.CapturedAt, 0).UTC().Format(time.RFC3339)
-		}
-		manifest.Entries = append(manifest.Entries, item)
-		if index == 0 && reproductionReady {
-			manifest.PrimaryBindingID = exchange.Binding.ID
-			manifest.PrimaryRequestFile = requestFile
-		}
+		manifest.Steps = append(manifest.Steps, burpPackageManifestStep{
+			Position:      index + 1,
+			Description:   burpReproductionStepDescription(exchange.Description, index+1),
+			Method:        exchange.Method,
+			Target:        exchange.Target,
+			Host:          exchange.Host,
+			RequestFile:   requestFile,
+			RequestSHA256: burpBodySHA256(exchange.Request),
+		})
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -183,8 +201,7 @@ func buildBurpReproductionArchive(evidenceVersion int64, exchanges []burpPackage
 	if err := writeBurpArchiveFile(archive, "manifest.json", manifestBytes); err != nil {
 		return nil, errors.Join(err, archive.Close())
 	}
-	readme := []byte(burpPackageReadme(manifest))
-	if err := writeBurpArchiveFile(archive, "README.txt", readme); err != nil {
+	if err := writeBurpArchiveFile(archive, "README.txt", []byte(burpPackageReadme())); err != nil {
 		return nil, errors.Join(err, archive.Close())
 	}
 	if err := archive.Close(); err != nil {
@@ -193,40 +210,18 @@ func buildBurpReproductionArchive(evidenceVersion int64, exchanges []burpPackage
 	return buffer.Bytes(), nil
 }
 
-func prioritizeBurpProofExchanges(exchanges []burpPackageExchange) ([]burpPackageExchange, bool) {
-	ordered := make([]burpPackageExchange, 0, len(exchanges))
-	for _, exchange := range exchanges {
-		if exchange.Binding.Role == "proof" {
-			ordered = append(ordered, exchange)
-		}
+func burpReproductionStepDescription(description string, position int) string {
+	if description = strings.TrimSpace(description); description != "" {
+		return description
 	}
-	if len(ordered) == 0 {
-		return append([]burpPackageExchange(nil), exchanges...), false
-	}
-	for _, exchange := range exchanges {
-		if exchange.Binding.Role != "proof" {
-			ordered = append(ordered, exchange)
-		}
-	}
-	return ordered, true
+	return fmt.Sprintf("复现步骤 %d", position)
 }
 
-func burpPackageReadme(manifest burpPackageManifest) string {
-	var readme strings.Builder
-	readme.WriteString("ARTEX Burp 复测包\n\n")
-	if manifest.ReproductionReady {
-		fmt.Fprintf(&readme, "优先导入 %s（证据绑定 %d，角色：漏洞验证）。该请求已被标记为支撑漏洞结论的验证请求；其余 requests/ 文件保留为基线、复核或辅助证据。\n", manifest.PrimaryRequestFile, manifest.PrimaryBindingID)
-	} else {
-		readme.WriteString("未绑定标记为“漏洞验证”的请求。本包仅用于核对已留存证据，不能宣称其中任一请求可直接命中漏洞。请先在漏洞流量面板绑定实际触发问题的请求并标为“漏洞验证”，再重新下载。\n")
-	}
-	readme.WriteString("requests/ 下的文件包含完整 HTTP 请求，可逐个复制到 Burp Suite Repeater 后复测。\n")
-	readme.WriteString(
-		"请求头与请求正文来自漏洞绑定的 ARTEX 流量证据；请求正文按采集字节保留，Authorization、Cookie、业务参数等值不做脱敏。\n" +
-			"为便于 Burp 重放，包内请求统一使用 CRLF，并按采集正文长度整理 Content-Length；缺失 Host 时从同一条采集 URL 补入。\n" +
-			"responses/ 下是同次采集的响应证据，响应状态行与消息长度按保存的状态码和正文长度整理，供核对使用。\n" +
-			"这些文件不是 Burp 项目文件，也不是 TLS/TCP 层逐字节抓包；包内没有发送或执行任何请求。\n" +
-			"导入前应确认当前 Burp 会话和目标环境与授权测试范围一致。\n")
-	return readme.String()
+func burpPackageReadme() string {
+	return "ARTEX Burp 漏洞复现包\n\n" +
+		"replay/ 下的请求直接来自已保存交付报告的“Burp 复现”章节，按编号从小到大导入 Burp Suite Repeater 并发送。该包不读取、不关联平台 HTTP 流量或证据绑定。\n" +
+		"请求头、Cookie、Authorization、业务参数和请求正文按交付报告原值保留，不做脱敏。manifest.json 记录每一步的请求方法、目标、Host、文件名和校验值。\n" +
+		"这些文件不是 Burp 项目文件，包内没有发送或执行任何请求。导入前须确认当前 Burp 会话和目标环境仍在授权范围内。\n"
 }
 
 func writeBurpArchiveFile(archive *zip.Writer, name string, contents []byte) error {
@@ -236,115 +231,6 @@ func writeBurpArchiveFile(archive *zip.Writer, name string, contents []byte) err
 	}
 	_, err = writer.Write(contents)
 	return err
-}
-
-func burpReplayRequest(snapshot db.TrafficEvidenceSnapshot, body []byte) ([]byte, bool, error) {
-	head := strings.TrimRight(strings.ReplaceAll(snapshot.ReqHead, "\r\n", "\n"), "\n")
-	lines := strings.Split(head, "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
-		return nil, false, errors.New("采集请求缺少请求行")
-	}
-	requestLine := strings.Fields(lines[0])
-	if len(requestLine) != 3 || !strings.HasPrefix(strings.ToUpper(requestLine[2]), "HTTP/") {
-		return nil, false, errors.New("采集请求行不完整")
-	}
-	if !strings.HasPrefix(strings.ToUpper(requestLine[2]), "HTTP/1.") {
-		requestLine[2] = "HTTP/1.1"
-	}
-	cleanedHeaders := make([]string, 0, len(lines)+2)
-	hostPresent := false
-	framingPresent := false
-	for _, line := range lines[1:] {
-		line = strings.TrimSuffix(line, "\r")
-		if line == "" {
-			continue
-		}
-		name, value, ok := strings.Cut(line, ":")
-		if !ok {
-			return nil, false, errors.New("采集请求头格式无效")
-		}
-		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "host":
-			hostPresent = strings.TrimSpace(value) != ""
-			if hostPresent {
-				cleanedHeaders = append(cleanedHeaders, line)
-			}
-		case "content-length":
-			framingPresent = true
-		case "transfer-encoding":
-			framingPresent = true
-		default:
-			cleanedHeaders = append(cleanedHeaders, line)
-		}
-	}
-	hostAdded := false
-	if !hostPresent {
-		u, err := url.Parse(snapshot.URL)
-		if err != nil || strings.TrimSpace(u.Host) == "" {
-			return nil, false, errors.New("采集请求缺少 Host 且无法从 URL 补全")
-		}
-		cleanedHeaders = append(cleanedHeaders, "Host: "+u.Host)
-		hostAdded = true
-	}
-	if len(body) > 0 || framingPresent {
-		cleanedHeaders = append(cleanedHeaders, "Content-Length: "+strconv.Itoa(len(body)))
-	}
-	var packet bytes.Buffer
-	packet.WriteString(strings.Join(requestLine, " "))
-	packet.WriteString("\r\n")
-	for _, line := range cleanedHeaders {
-		packet.WriteString(line)
-		packet.WriteString("\r\n")
-	}
-	packet.WriteString("\r\n")
-	packet.Write(body)
-	return packet.Bytes(), hostAdded, nil
-}
-
-func burpResponseEvidence(snapshot db.TrafficEvidenceSnapshot, body []byte) ([]byte, error) {
-	if snapshot.Status < 100 || snapshot.Status > 599 {
-		return nil, errors.New("采集响应状态码无效")
-	}
-	head := strings.TrimRight(strings.ReplaceAll(snapshot.RespHead, "\r\n", "\n"), "\n")
-	lines := strings.Split(head, "\n")
-	if len(lines) > 0 && strings.TrimSpace(lines[0]) != "" {
-		lines = lines[1:]
-	}
-	statusLine := "HTTP/1.1 " + strconv.Itoa(snapshot.Status)
-	if statusText := http.StatusText(snapshot.Status); statusText != "" {
-		statusLine += " " + statusText
-	}
-	cleanedHeaders := make([]string, 0, len(lines)+1)
-	framingPresent := false
-	for _, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
-		if line == "" {
-			continue
-		}
-		name, _, ok := strings.Cut(line, ":")
-		if !ok {
-			return nil, errors.New("采集响应头格式无效")
-		}
-		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "content-length", "transfer-encoding":
-			framingPresent = true
-		default:
-			cleanedHeaders = append(cleanedHeaders, line)
-		}
-	}
-	if len(body) > 0 || framingPresent {
-		cleanedHeaders = append(cleanedHeaders, "Content-Length: "+strconv.Itoa(len(body)))
-	}
-	var packet bytes.Buffer
-	packet.WriteString(statusLine)
-	packet.WriteString("\r\n")
-	for _, line := range cleanedHeaders {
-		packet.WriteString(line)
-		packet.WriteString("\r\n")
-	}
-	packet.WriteString("\r\n")
-	packet.Write(body)
-	return packet.Bytes(), nil
 }
 
 func burpBodySHA256(body []byte) string {

@@ -142,16 +142,8 @@ func (s *Server) saveFindingDeliveryReport(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	content, err := s.appendDeliveryTrafficEvidence(r.Context(), access.findingID, *input.EvidenceVersion, input.Content)
-	if errors.Is(err, db.ErrEvidenceConflict) {
-		writeErr(w, http.StatusConflict, "漏洞证据已变化，请刷新后重新保存")
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, "附加完整 HTTP 流量证据失败："+err.Error())
-		return
-	}
-	err = s.m.pg.SaveFindingDeliveryReport(r.Context(), access.taskID, access.findingID, *input.EvidenceVersion, content, vector)
+	content := normalizeDeliveryNarrative(stripDeliveryTrafficEvidence(input.Content), false)
+	err := s.m.pg.SaveFindingDeliveryReport(r.Context(), access.taskID, access.findingID, *input.EvidenceVersion, content, vector)
 	if errors.Is(err, db.ErrEvidenceConflict) || errors.Is(err, db.ErrTaskArchiveState) {
 		writeErr(w, http.StatusConflict, "证据已变化或任务正在归档，请刷新后重新保存")
 		return
@@ -173,44 +165,29 @@ func (s *Server) generateFindingDeliveryReport(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	traffic, err := s.m.pg.GetFindingTraffic(r.Context(), access.findingID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "读取已绑定流量失败："+err.Error())
-		return
-	}
-	if traffic.Version != access.finding.EvidenceVersion {
-		writeErr(w, http.StatusConflict, "漏洞证据刚刚发生变化，请重新生成")
-		return
-	}
-	requestPacket, responsePacket, err := s.deliveryTrafficPackets(traffic.Bindings)
-	if err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, "读取已绑定的真实流量失败："+err.Error())
-		return
-	}
+	evidenceVersion := access.finding.EvidenceVersion
 	draft, err := s.completeDeliveryReport(r.Context(), access,
-		requestPacket,
-		responsePacket,
-		traffic.Version,
-		len(traffic.Bindings) > 0,
-		deliveryEvidenceTimeIndex(traffic.Bindings),
-		deliveryEvidenceTestTimeHint(traffic.Bindings),
+		"",
+		"",
+		evidenceVersion,
+		false,
+		"没有关联流量采集时间。",
+		"测试时间未记录",
 	)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "生成交付报告草稿失败："+err.Error())
 		return
 	}
-	latestTraffic, err := s.m.pg.GetFindingTraffic(r.Context(), access.findingID)
+	latestFinding, err := s.m.pg.GetFinding(access.findingID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "复核漏洞证据版本失败")
 		return
 	}
-	if latestTraffic.Version != traffic.Version {
+	if latestFinding == nil || latestFinding.EvidenceVersion != evidenceVersion {
 		writeErr(w, http.StatusConflict, "生成期间漏洞证据发生变化，请重新生成")
 		return
 	}
-	draft.RequestPacket = requestPacket
-	draft.ResponsePacket = responsePacket
-	draft.EvidenceVersion = traffic.Version
+	draft.EvidenceVersion = evidenceVersion
 	draft.CVSSVector, ok = normalizeCVSS4BaseVector(draft.CVSSVector)
 	if !ok {
 		writeErr(w, http.StatusBadGateway, "模型返回的 CVSS 4.0 Base 向量无效，请重试")
@@ -427,10 +404,9 @@ func stripRedundantDeliveryDraftSubheading(content, section string) string {
 	return strings.TrimSpace(strings.Join(result, "\n"))
 }
 
-func ensureDeliveryBurpSection(content, evidencePacket, evidenceTransport string, synthetic bool) string {
-	packet := deliveryBurpEvidenceRequest(evidencePacket)
+func ensureDeliveryBurpSection(content, evidenceTransport string, synthetic bool) string {
 	isNonHTTP := evidenceTransport == "non-http" || evidenceTransport == "non_http"
-	if isNonHTTP || (evidenceTransport != "http" && packet == "" && strings.Contains(content, "Burp 不适用")) {
+	if isNonHTTP || strings.Contains(content, "Burp 不适用") {
 		return ensureDeliveryNonHTTPBurpSection()
 	}
 
@@ -438,20 +414,12 @@ func ensureDeliveryBurpSection(content, evidencePacket, evidenceTransport string
 	if synthetic {
 		section.WriteString("离线合成请求样例，不能直接发送到真实目标。\n")
 	}
-	section.WriteString("以下请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测，不代表已通过 Burp 发送或验证。认证信息按采集值保留；正文含二进制数据时以 Base64 留存，重放前须还原原始字节。\n")
-	if packet == "" {
-		packet = "<METHOD> <PATH> HTTP/1.1\r\nHost: <需从授权账号重新捕获>"
-		section.WriteString("原始请求未完整留存；此模板不能直接发送，缺失字段需从授权账号重新捕获。\n")
+	section.WriteString("以下请求包是交付报告的 Burp 复现包来源，供渗透测试工程师在授权目标中按利用顺序导入 Burp Repeater 复现或复测，不代表已通过 Burp 发送或验证。请求包不关联平台 HTTP 流量或内部证据编号；认证信息、业务参数和正文按报告原值保留。\n")
+	if content = strings.TrimSpace(content); content == "" {
+		section.WriteString("完整请求包尚未提供。保存前必须补齐至少一个包含请求行和 Host 的 http 代码块。")
 	} else {
-		var missingHost bool
-		packet, missingHost = deliveryBurpEnsureHostHeader(packet)
-		if missingHost {
-			section.WriteString("原始请求未记录 Host；当前请求含占位符，需从授权账号重新捕获后再发送。\n")
-		}
+		section.WriteString(content)
 	}
-	section.WriteString("```http\n")
-	section.WriteString(packet)
-	section.WriteString("\n```")
 	return strings.TrimSpace(section.String())
 }
 
@@ -1684,14 +1652,8 @@ func parseDeliveryReportDraft(
 	draft.TestProcess = ensureDeliveryDraftTestTime(draft.TestProcess, input["test_time_hint"])
 	draft.BurpReproduction = stripDeliveryDraftSectionHeading(draft.BurpReproduction, "Burp 复现")
 	draft.BurpReproduction = stripRedundantDeliveryDraftSubheading(draft.BurpReproduction, "Burp 复现")
-	burpEvidence := strings.Join([]string{
-		input["request_packet"],
-		input["evidence"],
-		input["existing_detailed_report"],
-	}, "\n")
 	draft.BurpReproduction = ensureDeliveryBurpSection(
 		draft.BurpReproduction,
-		burpEvidence,
 		input["evidence_transport"],
 		strings.EqualFold(strings.TrimSpace(input["synthetic"]), "true"),
 	)
@@ -1822,7 +1784,7 @@ func (s *Server) deliveryTrafficPackets(bindings []db.FindingTrafficBinding) (st
 	store := s.evidenceStore()
 	requests := make([]string, 0, len(bindings))
 	responses := make([]string, 0, len(bindings))
-	for _, binding := range bindings {
+	for index, binding := range bindings {
 		requestPacket, err := deliveryHTTPPacket(store, binding.Snapshot, "request")
 		if err != nil {
 			return "", "", err
@@ -1831,7 +1793,11 @@ func (s *Server) deliveryTrafficPackets(bindings []db.FindingTrafficBinding) (st
 		if err != nil {
 			return "", "", err
 		}
-		label := fmt.Sprintf("证据绑定 %d（%s）", binding.ID, deliveryBindingRoleLabel(binding.Role))
+		description := strings.TrimSpace(binding.Note)
+		if description == "" {
+			description = "实际触发漏洞的请求"
+		}
+		label := fmt.Sprintf("复现步骤 %d：%s", index+1, description)
 		requests = append(requests, label+"\n"+requestPacket)
 		responses = append(responses, label+"\n"+responsePacket)
 	}
@@ -1854,7 +1820,7 @@ func deliveryBindingRoleLabel(role string) string {
 	case "baseline":
 		return "测试基线"
 	case "proof":
-		return "漏洞验证"
+		return "复现链路"
 	case "verification":
 		return "复核证据"
 	case "supporting":
@@ -1862,6 +1828,16 @@ func deliveryBindingRoleLabel(role string) string {
 	default:
 		return "流量证据"
 	}
+}
+
+func deliveryReproductionBindings(bindings []db.FindingTrafficBinding) []db.FindingTrafficBinding {
+	chain := make([]db.FindingTrafficBinding, 0, len(bindings))
+	for _, binding := range bindings {
+		if binding.Role == "proof" {
+			chain = append(chain, binding)
+		}
+	}
+	return chain
 }
 
 func (s *Server) appendDeliveryTrafficEvidence(ctx context.Context, findingID, evidenceVersion int64, report string) (string, error) {
@@ -1873,11 +1849,22 @@ func (s *Server) appendDeliveryTrafficEvidence(ctx context.Context, findingID, e
 	if traffic == nil || traffic.Version != evidenceVersion {
 		return "", db.ErrEvidenceConflict
 	}
-	appendix, err := renderDeliveryTrafficEvidence(s.evidenceStore(), traffic.Bindings)
+	appendix, err := renderDeliveryReproductionEvidence(s.evidenceStore(), traffic.Bindings)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimRight(report, "\n") + "\n\n" + deliveryEvidenceAppendixMarker + "\n" + appendix, nil
+}
+
+func renderDeliveryReproductionEvidence(store *evidence.Store, bindings []db.FindingTrafficBinding) (string, error) {
+	if len(bindings) == 0 {
+		return renderDeliveryTrafficEvidence(store, nil)
+	}
+	chain := deliveryReproductionBindings(bindings)
+	if len(chain) == 0 {
+		return "### 复现链路的 HTTP 请求与响应\n\n该漏洞已绑定 HTTP 流量，但尚未标记实际触发漏洞的复现链路；请在关联流量中按利用顺序标记后重新生成报告。", nil
+	}
+	return renderDeliveryTrafficEvidence(store, chain)
 }
 
 func renderDeliveryTrafficEvidence(store *evidence.Store, bindings []db.FindingTrafficBinding) (string, error) {
@@ -1888,8 +1875,8 @@ func renderDeliveryTrafficEvidence(store *evidence.Store, bindings []db.FindingT
 		return "", err
 	}
 	var out strings.Builder
-	out.WriteString("### 平台留存的 HTTP 请求与响应\n\n以下内容取自本漏洞绑定的 ARTEX 流量证据。头部由平台采集时整理，协议首行、头部顺序和换行格式可能与网络原始字节不同；正文读取完整留存内容。这里不补造协议版本、缺失请求头或响应头。每个代码块仅含一条留存报文，复现时应核对目标协议、TLS 和认证状态。\n")
-	for _, binding := range bindings {
+	out.WriteString("### 复现链路的 HTTP 请求与响应\n\n以下内容是按利用顺序标记的复现链路。头部由平台采集时整理，协议首行、头部顺序和换行格式可能与网络原始字节不同；正文读取完整留存内容。每个步骤保留请求和当时响应：请求可导入 Burp Repeater 或用于 Python 自动复现，响应用于核对预期结果。\n")
+	for index, binding := range bindings {
 		request, requestBinary, err := readDeliveryHTTPPacket(store, binding.Snapshot, "request")
 		if err != nil {
 			return "", err
@@ -1902,9 +1889,13 @@ func renderDeliveryTrafficEvidence(store *evidence.Store, bindings []db.FindingT
 		if binding.Snapshot.CapturedAt > 0 {
 			capturedAt = time.Unix(binding.Snapshot.CapturedAt, 0).In(time.FixedZone("UTC+08:00", 8*60*60)).Format(time.RFC3339)
 		}
-		fmt.Fprintf(&out, "\n#### 证据绑定 %d\n\n- 角色：%s\n- 来源：ARTEX 平台流量\n- 源流量编号：%s\n- 采集时间：%s\n- 请求地址：%s\n- 用途：%s\n",
-			binding.ID, deliveryBindingRoleLabel(binding.Role), deliveryEvidenceMetadata(binding.Snapshot.SourceTrafficID),
-			capturedAt, deliveryEvidenceMetadata(binding.Snapshot.URL), deliveryEvidenceMetadata(binding.Note))
+		description := strings.TrimSpace(binding.Note)
+		if description == "" {
+			description = "实际触发漏洞的请求"
+		}
+		fmt.Fprintf(&out, "\n#### 复现步骤 %d：%s\n\n- 采集时间：%s\n- 请求地址：%s\n- 用途：%s\n",
+			index+1, deliveryEvidenceMetadata(description), capturedAt,
+			deliveryEvidenceMetadata(binding.Snapshot.URL), deliveryEvidenceMetadata(description))
 		out.WriteString("\n##### 请求包\n\n")
 		writeDeliveryPacketNotice(&out, binding.Snapshot.ReqHead, requestBinary)
 		out.WriteString(markdownPacketBlock(request))

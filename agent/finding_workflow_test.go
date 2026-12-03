@@ -204,7 +204,7 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 		"涉及多个环节的同一授权规则应覆盖所有已确认的环节",
 		"<!-- artex:developer-test-facts-v1 -->",
 		"<!-- artex:developer-report-fields-v1 -->",
-		"描述按行写“漏洞现象：”“已确认影响：”“触发位置：”",
+		"描述按行写“漏洞现象：”“受影响功能：”“已确认影响：”“触发位置：”",
 		"修复建议按行写“修复措施：”和“修复后验收：”",
 		"材料无法确认某种影响时，在未验证范围直接说清无法确认什么",
 		"用功能的业务名称开头",

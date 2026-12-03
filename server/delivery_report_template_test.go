@@ -115,7 +115,7 @@ func TestValidateDeliveryReportTemplate(t *testing.T) {
 		{"no forced time or tool ledger", valid, true},
 		{"timestamp wording is not a format gate", strings.Replace(valid, "测试时间：未记录", "测试时间：2026-11-01 10:00:00。协议和工具未记录。", 1), true},
 		{"Burp wording is reviewed as content", strings.Replace(valid, "请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已发送或验证。", "HTTP 工具请求包供授权测试人员使用。", 1), true},
-		{"non-HTTP Burp note", strings.Replace(valid, "```http\nGET /test HTTP/1.1\nHost: <需从授权账号重新捕获>\n```", "Burp 不适用：本地命令验证。", 1), true},
+		{"non-HTTP Burp note", strings.Replace(valid, "```http\nGET /test HTTP/1.1\nHost: report-fixture.example.test\n```", "Burp 不适用：本地命令验证。", 1), true},
 		{"repeated CVSS in body", strings.Replace(valid, "重复请求的实际影响未验证。", "CVSS 4.0："+vector, 1), false},
 		{"risk rationale in body", strings.Replace(valid, "重复请求的实际影响未验证。", "当前材料支持低危判断，重复请求的其他影响未验证。", 1), true},
 		{"SQL remediation quality is reviewed as content", strings.Replace(strings.Replace(valid, "重复请求的实际影响未验证。", "SQL 注入结论待核实。", 1), "现有材料不足以定位具体实现，需结合源码确认修复位置。", "对 name 字段进行输入校验与过滤。", 1), true},
@@ -137,6 +137,16 @@ func TestValidateDeliveryReportTemplate(t *testing.T) {
 				t.Fatalf("valid=%v, error=%v", tc.valid, err)
 			}
 		})
+	}
+}
+
+func TestValidateDeliveryReportTemplateDoesNotUseTrafficAppendixAsBurpPackage(t *testing.T) {
+	vector := "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
+	report := deliveryReportFixture("重复请求的实际影响未验证。", vector)
+	report = strings.Replace(report, "~~~http\nGET /test HTTP/1.1\nHost: report-fixture.example.test\n~~~", "完整请求包待补齐。", 1)
+	report += "\n\n" + deliveryEvidenceAppendixMarker + "\n```http\nGET /from-bound-traffic HTTP/1.1\nHost: traffic.example.test\n```"
+	if err := validateDeliveryReportTemplate(report, vector); err == nil || !strings.Contains(err.Error(), "Burp 复现") {
+		t.Fatalf("traffic appendix unexpectedly satisfied the Burp package requirement: %v", err)
 	}
 }
 
@@ -261,6 +271,12 @@ func TestReporterTemplateUpgradeRecognizesDefaultsAndPreservesEdits(t *testing.T
 	}
 	if !reporterPromptHashNeedsTemplateUpgrade("3a3e4724ab9a6f2f551cd03bbf32cb68558fc7893a98b7e817f5b3a90ab7438d") {
 		t.Fatal("previous v42 stock prompt would retain formulaic delivery-report wording")
+	}
+	if !reporterPromptHashNeedsTemplateUpgrade("67ba7c71ef6c55c77ebebc7591d50e6db8fe9f8f3f4ce6cc9bfa96347d171808") {
+		t.Fatal("previous v43 stock prompt would redact authorized reproduction material")
+	}
+	if !reporterPromptHashNeedsTemplateUpgrade("28105c00d9ae1b620ebee5c8533c96902b342b223cd9ef27b0f492bfb652fd1c") {
+		t.Fatal("previous v44 stock prompt would retain traffic-bound Burp package instructions")
 	}
 	if reporterPromptNeedsTemplateUpgrade(agent.ReporterDefaultPrompt) {
 		t.Fatal("current stock prompt should not be migrated")

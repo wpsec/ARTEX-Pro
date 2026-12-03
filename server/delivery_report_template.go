@@ -23,7 +23,7 @@ type deliveryField struct {
 }
 
 var (
-	deliveryDescriptionFields = []deliveryField{{"漏洞现象", "待核实。"}, {"已确认影响", "待核实。"}, {"触发位置", "待核实。"}, {label: "测试范围"}}
+	deliveryDescriptionFields = []deliveryField{{"漏洞现象", "待核实。"}, {"受影响功能", "待核实。"}, {"已确认影响", "待核实。"}, {"触发位置", "待核实。"}, {label: "测试范围"}}
 	deliveryRemediationFields = []deliveryField{{"修复措施", "待补充。"}, {"修复后验收", "待核实。"}}
 	deliveryTestProcessFields = []deliveryField{{"测试角色", "待核实。"}, {"预期行为", "待核实。"}, {"实际结果", "待核实。"}, {label: "未验证范围"}}
 )
@@ -551,11 +551,12 @@ func validateDeliveryReportTemplate(report, expectedVector string) error {
 	if problem == "" && burpBodyStart >= 0 {
 		burpBody := report[burpBodyStart:burpBodyEnd]
 		burpNotApplicable := strings.Contains(burpBody, "Burp 不适用")
-		burpPacketPresent := deliveryBurpHTTPRequestBlockPresent(burpBody)
-		if !burpNotApplicable && !burpPacketPresent {
-			problem = "“Burp 复现”必须提供 http 请求包；仅非 HTTP 场景可注明 Burp 不适用"
-		} else if !burpNotApplicable && deliveryBurpClaimsActualSend(burpBody) {
-			problem = "Burp 请求包仅供工程师复现或复测，不得描述为已通过 Burp 发送或验证"
+		if !burpNotApplicable {
+			if _, err := burpReproductionExchangesFromReport(report); err != nil {
+				problem = "“Burp 复现”必须提供可直接导入的完整 HTTP 请求包：" + err.Error()
+			} else if deliveryBurpClaimsActualSend(burpBody) {
+				problem = "Burp 请求包仅供工程师复现或复测，不得描述为已通过 Burp 发送或验证"
+			}
 		}
 	}
 	if problem == "" && !deliveryAttackChainHasTree(report) {

@@ -455,7 +455,7 @@ const previousDeliveryReportSaveGuidanceV10 = `以下结构和写作要求只适
 复现步骤和攻击链只使用记录中的身份条件、工具、命令、请求行、次数与结果；未记录时明确写未记录，不添加命令、工具、认证动作或测试结果。`
 const previousFindingReportToolDescriptionTemplateV10 = "为已登记的漏洞一次写入/更新【详细报告】和【交付报告】(Markdown 全文，整段覆盖)。finding_id 传 finding_node_id（report_finding 第一行的数字）。" + previousDeliveryReportSaveGuidanceV10 + "保存时 ARTEX 会在证据说明内成对附加全部已绑定 HTTP 请求和响应。正文按材料用途称呼，不抄写内部证据 ID 或重复报文。cvss_vector 提供完整 CVSS 4.0 Base 向量。"
 
-const findingReportToolDescription = "为已登记的漏洞一次写入/更新【详细报告】和【交付报告】(Markdown 全文，整段覆盖)。finding_id 传 finding_node_id（report_finding 第一行的数字）。" + agent.DeliveryReportSaveGuidance + "保存时 ARTEX 会在证据说明内成对附加全部已绑定 HTTP 请求和响应。正文按材料用途称呼，不抄写内部证据 ID 或重复报文。cvss_vector 提供完整 CVSS 4.0 Base 向量。"
+const findingReportToolDescription = "为已登记的漏洞一次写入/更新【详细报告】和【交付报告】(Markdown 全文，整段覆盖)。finding_id 传 finding_node_id（report_finding 第一行的数字）。" + agent.DeliveryReportSaveGuidance + "交付报告的“Burp 复现”必须按漏洞利用顺序包含完整 HTTP 请求；下载包只从该章节生成，不读取、不关联已绑定 HTTP 流量或内部证据编号。cvss_vector 提供完整 CVSS 4.0 Base 向量。"
 
 func previousFindingReportToolDescriptions() []string {
 	return []string{
@@ -479,7 +479,7 @@ func reporterToolDescriptionNeedsTemplateUpgrade(description string) bool {
 			return true
 		}
 	}
-	return false
+	return strings.Contains(description, "ARTEX 仅附加按利用顺序标记为“复现链路”的完整原始请求与响应")
 }
 
 // finding_id remains the finding node ID used by native report callers. The
@@ -531,15 +531,7 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				if err := validateDeliveryReportTemplate(a.DeliveryReport, vector); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				findingID, lookupErr := s.m.pg.FindingIDByNodeID(nodeID)
-				if lookupErr != nil {
-					return actool.Errorf(lookupErr.Error()), nil
-				}
-				narrative := normalizeDeliveryNarrative(a.DeliveryReport, false)
-				deliveryReport, appendErr := s.appendDeliveryTrafficEvidence(ctx, findingID, *a.EvidenceVersion, narrative)
-				if appendErr != nil {
-					return actool.Errorf("附加完整 HTTP 流量证据失败：" + appendErr.Error()), nil
-				}
+				deliveryReport := normalizeDeliveryNarrative(stripDeliveryTrafficEvidence(a.DeliveryReport), false)
 				n, err = s.m.pg.SetFindingReportsByNodeID(ctx, nodeID, a.Report, deliveryReport, vector, *a.EvidenceVersion)
 			} else {
 				n, err = s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
@@ -560,7 +552,7 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				}
 			}
 			if a.DeliveryReport != "" {
-				return actool.Text(fmt.Sprintf("finding %d reports updated (detailed %d chars, delivery %d chars including original traffic)", nodeID, len(a.Report), len(a.DeliveryReport))), nil
+				return actool.Text(fmt.Sprintf("finding %d reports updated (detailed %d chars, delivery %d chars including Burp reproduction package)", nodeID, len(a.Report), len(a.DeliveryReport))), nil
 			}
 			return actool.Text(fmt.Sprintf("finding %d report updated (%d chars)", nodeID, len(a.Report))), nil
 		})
@@ -617,6 +609,7 @@ func (s *Server) seedOrchestrationTools() {
 		}
 	}
 	s.refreshBuiltinToolSchemas()
+	s.upgradeFindingReportToolDescriptionV3() // Burp 包改为报告自有内容，避免沿用流量绑定说明
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
 	s.seedPlannerListAssetsBinding()
@@ -659,6 +652,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v41")
 	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v42")
 	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v43")
+	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v44")
+	s.upgradeReporterDeliveryTemplateVersion("reporter_prompt_delivery_template_v45")
 	s.upgradeReporterTriggerMessage()    // 老库触发消息同步报告版式与链路图规范
 	s.upgradeReporterTriggerMessageV11() // 移除触发消息中重复的报告写作规则
 	s.seedFindingTrafficTools()          // 增加可选证据参数及只读证据工具，保留用户配置
@@ -740,6 +735,36 @@ func (s *Server) upgradeFindingReportToolSchema() {
 		return
 	}
 	log.Printf("[reporter] 已更新报告工具参数 schema")
+}
+
+func (s *Server) upgradeFindingReportToolDescriptionV3() {
+	const flag = "reporter_report_tool_description_v3_report_owned_burp"
+	if value, _, err := s.m.pg.GetSetting(flag); err != nil {
+		log.Printf("[reporter] 读取 Burp 复现包工具说明迁移标记失败: %v", err)
+		return
+	} else if value == "true" {
+		return
+	}
+	tool := s.toolUpdateFindingReport()
+	current, err := s.m.pg.GetTool(tool.Name())
+	if err != nil {
+		log.Printf("[reporter] 读取报告工具配置失败: %v", err)
+		return
+	}
+	if current != nil && current.System && reporterToolDescriptionNeedsTemplateUpgrade(current.Description) {
+		schema, err := json.Marshal(tool.InputSchema())
+		if err != nil {
+			log.Printf("[reporter] 编码 Burp 复现包工具 schema 失败: %v", err)
+			return
+		}
+		if err := s.m.pg.RefreshToolDefaults(tool.Name(), tool.Description(), schema); err != nil {
+			log.Printf("[reporter] 更新 Burp 复现包工具说明失败: %v", err)
+			return
+		}
+	}
+	if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+		log.Printf("[reporter] 保存 Burp 复现包工具说明迁移标记失败: %v", err)
+	}
 }
 
 func (s *Server) upgradeReporterDefaultPrompt() {
@@ -868,7 +893,9 @@ func reporterPromptHashNeedsTemplateUpgrade(hash string) bool {
 		"cd554551fda6c64b19cc7b90394bd7cf1bfcb9baa185b5ffbb3ab2a8a2495ac6", // v39 默认提示词
 		"aafa25ea714783911df067197419e08a32e09ddb0d501d23c52d3e1a94722056", // v40 默认提示词
 		"fdbf9634694918660cd5bedb01707ebd1496b896c71843cbd4a5d2619023a05f", // v41 默认提示词
-		"3a3e4724ab9a6f2f551cd03bbf32cb68558fc7893a98b7e817f5b3a90ab7438d": // v42 默认提示词
+		"3a3e4724ab9a6f2f551cd03bbf32cb68558fc7893a98b7e817f5b3a90ab7438d", // v42 默认提示词
+		"67ba7c71ef6c55c77ebebc7591d50e6db8fe9f8f3f4ce6cc9bfa96347d171808", // v43 交付内容脱敏前的默认提示词
+		"28105c00d9ae1b620ebee5c8533c96902b342b223cd9ef27b0f492bfb652fd1c": // v44 流量绑定式 Burp 包默认提示词
 		return true
 	default:
 		return false

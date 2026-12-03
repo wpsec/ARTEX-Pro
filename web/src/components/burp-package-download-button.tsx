@@ -17,7 +17,7 @@ export function BurpPackageDownloadButton({ taskId, findingId }: { taskId: strin
     try {
       await api.downloadFindingBurpPackage(taskId, findingId);
     } catch (cause) {
-      setError((cause as Error).message || "Burp 复测包下载失败");
+      setError((cause as Error).message || "Burp 复现包下载失败");
     } finally {
       setLoading(false);
     }
@@ -27,8 +27,9 @@ export function BurpPackageDownloadButton({ taskId, findingId }: { taskId: strin
     <span className="inline-flex flex-col items-end gap-1">
       <Button type="button" size="sm" variant="outline" disabled={loading} onClick={download}>
         <DownloadIcon />
-        {loading ? "正在打包…" : "下载 Burp 复测包"}
+        {loading ? "正在打包…" : "下载 Burp 复现包"}
       </Button>
+      {!error ? <span className="text-right text-muted-foreground text-xs">仅导出交付报告“Burp 复现”中的请求</span> : null}
       {error ? (
         <span role="alert" className="max-w-xs text-right text-destructive text-xs">
           {error}
