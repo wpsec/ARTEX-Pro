@@ -150,9 +150,10 @@ func (d *DB) claimFindingReportRecoveries(ctx context.Context, taskID int64, sch
 UPDATE finding_report_recoveries recovery
 SET state='complete',next_attempt_at=now(),last_error=''
 FROM findings f
-JOIN tasks t ON t.id=recovery.task_id AND t.deleted_at IS NULL
+	JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
 LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
 WHERE recovery.finding_id=f.id
+	  AND recovery.task_id=f.task_id
 	  AND ($1::bigint = 0 OR recovery.task_id=$1)
 	  AND t.paused=true
 	  AND ($2::boolean = false OR t.run_window IS NOT NULL)
