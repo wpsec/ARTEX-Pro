@@ -37,7 +37,7 @@ func newSandboxEgressPolicyServer(addr string, next http.Handler, tlsConfig *tls
 func sandboxEgressPolicyHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		allowed := (r.Method == http.MethodGet && r.URL.Path == "/api/internal/sandbox-egress/health") ||
-			(r.Method == http.MethodPost && (r.URL.Path == "/api/internal/sandbox-egress/authorize" || r.URL.Path == "/api/internal/sandbox-egress/denied"))
+			(r.Method == http.MethodPost && (r.URL.Path == "/api/internal/sandbox-egress/authorize" || r.URL.Path == "/api/internal/sandbox-egress/denied" || r.URL.Path == "/api/internal/sandbox-egress/network-pool"))
 		if !allowed {
 			http.NotFound(w, r)
 			return

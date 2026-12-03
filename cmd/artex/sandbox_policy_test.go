@@ -20,6 +20,7 @@ func TestSandboxEgressPolicyHandlerExposesOnlyPolicyRoutes(t *testing.T) {
 	}{
 		{name: "health", method: http.MethodGet, path: "/api/internal/sandbox-egress/health", want: http.StatusNoContent},
 		{name: "authorize", method: http.MethodPost, path: "/api/internal/sandbox-egress/authorize", want: http.StatusNoContent},
+		{name: "network pool", method: http.MethodPost, path: "/api/internal/sandbox-egress/network-pool", want: http.StatusNoContent},
 		{name: "deny", method: http.MethodPost, path: "/api/internal/sandbox-egress/denied", want: http.StatusNoContent},
 		{name: "wrong method", method: http.MethodGet, path: "/api/internal/sandbox-egress/authorize", want: http.StatusNotFound},
 		{name: "unrelated route", method: http.MethodGet, path: "/api/tasks", want: http.StatusNotFound},

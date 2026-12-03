@@ -84,6 +84,8 @@ func run() int {
 		sandboxPublicKey               = flag.String("sandbox-public-key", "", "capability public-key file shared read-only with Sandbox Supervisor")
 		sandboxImage                   = flag.String("sandbox-image", "", "digest-pinned Worker Runner image for Sandbox Supervisor")
 		sandboxNetwork                 = flag.String("sandbox-network", "", "egress-enforced Docker network for task sandboxes")
+		sandboxTaskNetworkPool         = flag.String("sandbox-task-network-pool", "", "private IPv4 address pool for per-task sandbox networks")
+		sandboxEgressContainer         = flag.String("sandbox-egress-container", "", "Docker container name of this deployment's sandbox egress gateway")
 		sandboxProxy                   = flag.String("sandbox-egress-proxy-url", "", "egress proxy URL reachable from task sandboxes")
 		sandboxSocksProxy              = flag.String("sandbox-egress-socks-proxy-url", "", "task-authorized SOCKS5 TCP proxy URL")
 		sandboxProxyCA                 = flag.String("sandbox-egress-proxy-ca", "", "traffic recording MITM CA file on the Supervisor host")
@@ -138,6 +140,15 @@ func run() int {
 		return runWorkerRunner(*runnerAddr, *runnerPublicKey, *runnerWorkspace, *runnerProxy, *runnerProxyCA, *runnerSkillsDir, *runnerSocksProxy)
 	}
 	if *sandboxMode {
+		if strings.TrimSpace(*sandboxTaskNetworkPool) == "" || strings.TrimSpace(*sandboxEgressContainer) == "" {
+			log.Printf("[sandbox] 启动失败: 必须配置任务网络地址池和出口容器")
+			return 1
+		}
+		supervisorContainer, err := os.Hostname()
+		if err != nil || strings.TrimSpace(supervisorContainer) == "" {
+			log.Printf("[sandbox] 启动失败: 无法确定 Supervisor 容器身份")
+			return 1
+		}
 		adminToken, err := readRequiredSandboxSecret(*sandboxEgressAdminTokenFile, "Sandbox egress 管理令牌")
 		if err != nil {
 			log.Printf("[sandbox] 启动失败: %v", err)
@@ -155,6 +166,7 @@ func run() int {
 		}
 		return runSandboxSupervisor(*sandboxAddr, sandbox.Config{
 			Instance: *sandboxInstance, Image: *sandboxImage, Network: *sandboxNetwork, PublicKeyPath: *sandboxPublicKey,
+			TaskNetworkPool: *sandboxTaskNetworkPool, SupervisorContainer: supervisorContainer, EgressContainer: *sandboxEgressContainer,
 			EgressProxyURL: *sandboxProxy, EgressSocksProxyURL: *sandboxSocksProxy, EgressProxyCAPath: *sandboxProxyCA,
 			EgressAdminURL: *sandboxEgressAdminURL, EgressAdminToken: adminToken, EgressAdminTLS: egressAdminTLS,
 			SkillsSourcePath: *sandboxSkills, SkillsSnapshotRoot: *sandboxSkillRoot,

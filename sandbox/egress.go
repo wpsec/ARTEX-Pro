@@ -63,6 +63,11 @@ type EgressPolicyResponse struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
+type EgressNetworkPoolRequest struct {
+	TaskID int64  `json:"task_id"`
+	Subnet string `json:"subnet"`
+}
+
 // EgressDenyReport preserves task-visible auditing for hard gateway denials
 // without carrying the denied target value back into the control plane.
 type EgressDenyReport struct {
@@ -80,6 +85,10 @@ type EgressPolicyAuthorizer interface {
 
 type egressPolicyDenyReporter interface {
 	ReportDenied(context.Context, EgressDenyReport) error
+}
+
+type egressNetworkPolicyAuthorizer interface {
+	AuthorizeNetworkPool(context.Context, EgressNetworkPoolRequest) (EgressPolicyResponse, error)
 }
 
 // HTTPPolicyAuthorizer invokes the control-plane-only policy endpoint. It uses a
@@ -188,6 +197,35 @@ func (a *HTTPPolicyAuthorizer) Authorize(ctx context.Context, input EgressPolicy
 	var result EgressPolicyResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result); err != nil {
 		return EgressPolicyResponse{}, fmt.Errorf("decode sandbox egress policy response: %w", err)
+	}
+	return result, nil
+}
+
+func (a *HTTPPolicyAuthorizer) AuthorizeNetworkPool(ctx context.Context, input EgressNetworkPoolRequest) (EgressPolicyResponse, error) {
+	if a == nil || a.http == nil {
+		return EgressPolicyResponse{}, errors.New("sandbox egress policy authorizer is unavailable")
+	}
+	body, err := json.Marshal(input)
+	if err != nil {
+		return EgressPolicyResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint+"/network-pool", strings.NewReader(string(body)))
+	if err != nil {
+		return EgressPolicyResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return EgressPolicyResponse{}, fmt.Errorf("sandbox network pool policy request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return EgressPolicyResponse{}, fmt.Errorf("sandbox network pool policy request: status %d", resp.StatusCode)
+	}
+	var result EgressPolicyResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result); err != nil {
+		return EgressPolicyResponse{}, fmt.Errorf("decode sandbox network pool policy response: %w", err)
 	}
 	return result, nil
 }
@@ -482,6 +520,58 @@ func (p *EgressProxy) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		writeEgressJSON(w, http.StatusOK, map[string]bool{"ready": true})
 		return
 	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/networks/verify" {
+		r.Body = http.MaxBytesReader(w, r.Body, maxEgressAdminRequestBytes)
+		var request struct {
+			Subnet string `json:"subnet"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, "network verification is invalid", http.StatusBadRequest)
+			return
+		}
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(request.Subnet))
+		if err != nil || prefix.Addr().Is4In6() {
+			http.Error(w, "network subnet is invalid", http.StatusBadRequest)
+			return
+		}
+		if p.protectedNetwork(prefix) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Error(w, "network subnet is not covered by a protected CIDR", http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/networks/authorize" {
+		r.Body = http.MaxBytesReader(w, r.Body, maxEgressAdminRequestBytes)
+		var request EgressNetworkPoolRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.TaskID <= 0 {
+			http.Error(w, "task network pool request is invalid", http.StatusBadRequest)
+			return
+		}
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(request.Subnet))
+		if err != nil || !prefix.Addr().Is4() || prefix != prefix.Masked() || !p.protectedNetwork(prefix) {
+			http.Error(w, "task network pool is invalid or unprotected", http.StatusBadRequest)
+			return
+		}
+		policy, ok := p.policy.(egressNetworkPolicyAuthorizer)
+		if !ok {
+			http.Error(w, "task network pool policy is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), egressPolicyTimeout)
+		defer cancel()
+		decision, err := policy.AuthorizeNetworkPool(ctx, request)
+		if err != nil {
+			http.Error(w, "task network pool policy is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !decision.Allowed {
+			http.Error(w, "task network pool overlaps task target scope", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method == http.MethodDelete && r.URL.Path == "/v1/registrations" {
 		supervisor := strings.TrimSpace(r.URL.Query().Get("supervisor"))
 		if supervisor == "" {
@@ -559,6 +649,16 @@ func (p *EgressProxy) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (p *EgressProxy) protectedNetwork(prefix netip.Prefix) bool {
+	prefix = prefix.Masked()
+	for _, protected := range p.protected {
+		if protected.Addr().BitLen() == prefix.Addr().BitLen() && protected.Bits() <= prefix.Bits() && protected.Contains(prefix.Addr()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *EgressProxy) authorizedAdmin(r *http.Request) bool {

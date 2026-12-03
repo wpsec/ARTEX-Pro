@@ -50,13 +50,17 @@ services:
 
   sandbox-egress:
     image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+    container_name: ${ARTEX_SANDBOX_EGRESS_CONTAINER:-artex-sandbox-egress}
+    labels:
+      io.artex.component: sandbox-egress
+      io.artex.supervisor: artex-supervisor
     entrypoint: ["/app/artex"]
     command:
       - -sandbox-egress-proxy
       - -sandbox-egress-addr
-      - ${ARTEX_SANDBOX_EGRESS_SANDBOX_IP:?请设置 ARTEX_SANDBOX_EGRESS_SANDBOX_IP}:8792
+      - 0.0.0.0:8792
       - -sandbox-egress-socks-addr
-      - ${ARTEX_SANDBOX_EGRESS_SANDBOX_IP}:8796
+      - 0.0.0.0:8796
       - -sandbox-egress-admin-addr
       - ${ARTEX_SANDBOX_EGRESS_CONTROL_IP:?请设置 ARTEX_SANDBOX_EGRESS_CONTROL_IP}:8793
       - -sandbox-egress-upstream-addr
@@ -68,7 +72,7 @@ services:
       - -sandbox-egress-policy-token-file
       - /run/artex/sandbox/policy.token
       - -sandbox-egress-protected-cidrs
-      - ${ARTEX_SANDBOX_PROTECTED_CIDRS:?请设置 ARTEX_SANDBOX_PROTECTED_CIDRS}
+      - ${ARTEX_SANDBOX_PROTECTED_CIDRS:?请设置 ARTEX_SANDBOX_PROTECTED_CIDRS},${ARTEX_SANDBOX_CONTROL_SUBNET:?请设置 ARTEX_SANDBOX_CONTROL_SUBNET},${ARTEX_SANDBOX_TASK_NETWORK_POOL:?请设置 ARTEX_SANDBOX_TASK_NETWORK_POOL}
       - -sandbox-egress-admin-token-file
       - /run/artex/sandbox/egress-admin.token
       - -sandbox-egress-admin-server-tls-cert
@@ -110,11 +114,12 @@ services:
     networks:
       default:
         ipv4_address: ${ARTEX_SANDBOX_EGRESS_CONTROL_IP:?请设置 ARTEX_SANDBOX_EGRESS_CONTROL_IP}
-      sandbox:
-        ipv4_address: ${ARTEX_SANDBOX_EGRESS_SANDBOX_IP:?请设置 ARTEX_SANDBOX_EGRESS_SANDBOX_IP}
 
   sandbox-supervisor:
     image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+    labels:
+      io.artex.component: sandbox-supervisor
+      io.artex.supervisor: artex-supervisor
     entrypoint: ["/app/artex"]
     command:
       - -sandbox-supervisor
@@ -126,12 +131,14 @@ services:
       - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/shared/runner.pub
       - -sandbox-image
       - ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
-      - -sandbox-network
-      - artex_sandbox
+      - -sandbox-task-network-pool
+      - ${ARTEX_SANDBOX_TASK_NETWORK_POOL:?请设置 ARTEX_SANDBOX_TASK_NETWORK_POOL}
+      - -sandbox-egress-container
+      - ${ARTEX_SANDBOX_EGRESS_CONTAINER:-artex-sandbox-egress}
       - -sandbox-egress-proxy-url
       - http://sandbox-egress:8792
       - -sandbox-egress-socks-proxy-url
-      - socks5h://${ARTEX_SANDBOX_EGRESS_SANDBOX_IP}:8796
+      - socks5h://sandbox-egress:8796
       - -sandbox-egress-proxy-ca
       - ${ARTEX_SANDBOX_DATA_HOST_DIR:?请设置 ARTEX_SANDBOX_DATA_HOST_DIR}/traffic/_ca/mitmproxy-ca-cert.pem
       - -sandbox-egress-admin-url
@@ -191,7 +198,6 @@ services:
     networks:
       default:
         ipv4_address: ${ARTEX_SANDBOX_SUPERVISOR_IP:?请设置 ARTEX_SANDBOX_SUPERVISOR_IP}
-      sandbox: {}
 
 networks:
   default:
@@ -200,12 +206,3 @@ networks:
     ipam:
       config:
         - subnet: ${ARTEX_SANDBOX_CONTROL_SUBNET:?请设置 ARTEX_SANDBOX_CONTROL_SUBNET}
-  sandbox:
-    name: artex_sandbox
-    driver: bridge
-    internal: true
-    driver_opts:
-      com.docker.network.bridge.gateway_mode_ipv4: isolated
-    ipam:
-      config:
-        - subnet: ${ARTEX_SANDBOX_SANDBOX_SUBNET:?请设置 ARTEX_SANDBOX_SANDBOX_SUBNET}

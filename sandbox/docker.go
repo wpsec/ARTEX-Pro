@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -50,6 +51,9 @@ type Config struct {
 	Instance            string
 	Image               string
 	Network             string
+	TaskNetworkPool     string
+	SupervisorContainer string
+	EgressContainer     string
 	PublicKeyPath       string
 	EgressProxyURL      string
 	EgressSocksProxyURL string
@@ -93,6 +97,8 @@ type DockerSupervisor struct {
 	pendingCleanup  map[int64]string
 	expectedOrphans map[int64]string
 	metrics         map[int64]*sandboxTaskMetric
+	taskNetworks    *taskNetworkManager
+	ownedNetworks   map[int64]taskNetwork
 	http            *http.Client
 	egress          egressAdmin
 }
@@ -104,6 +110,8 @@ type sandboxTaskMetric struct {
 
 type egressAdmin interface {
 	Ready(context.Context) error
+	VerifyNetwork(context.Context, string) error
+	AuthorizeNetworkPool(context.Context, int64, string) error
 	Register(context.Context, int64, string) error
 	Unregister(context.Context, int64) error
 	ClearSupervisor(context.Context) error
@@ -154,6 +162,7 @@ func newDockerSupervisorWithEgress(cfg Config, command commandRunner, egress egr
 		pendingCleanup:  make(map[int64]string),
 		expectedOrphans: make(map[int64]string),
 		metrics:         make(map[int64]*sandboxTaskMetric),
+		ownedNetworks:   make(map[int64]taskNetwork),
 		http:            &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}},
 		egress:          egress,
 	}, nil
@@ -166,8 +175,11 @@ func (c Config) validate() error {
 	if !strings.Contains(strings.TrimSpace(c.Image), "@sha256:") {
 		return fmt.Errorf("sandbox image must be pinned by digest")
 	}
-	if !dockerName.MatchString(c.Network) {
+	if strings.TrimSpace(c.TaskNetworkPool) == "" && !dockerName.MatchString(c.Network) {
 		return fmt.Errorf("sandbox network name is invalid")
+	}
+	if strings.TrimSpace(c.TaskNetworkPool) != "" && (!dockerName.MatchString(c.SupervisorContainer) || !dockerName.MatchString(c.EgressContainer) || c.SupervisorContainer == c.EgressContainer) {
+		return fmt.Errorf("task network Supervisor and egress container identities are required")
 	}
 	if !filepath.IsAbs(c.PublicKeyPath) {
 		return fmt.Errorf("sandbox public-key path must be absolute")
@@ -246,6 +258,14 @@ func (s *DockerSupervisor) Reconcile(ctx context.Context) error {
 	if s.egress == nil {
 		return fmt.Errorf("sandbox egress admin client is unavailable")
 	}
+	if s.taskNetworks == nil && strings.TrimSpace(s.cfg.TaskNetworkPool) != "" {
+		if err := s.initializeTaskNetworks(ctx); err != nil {
+			return err
+		}
+	}
+	if s.taskNetworks != nil {
+		return s.reconcileTaskNetworks(ctx)
+	}
 	output, err := s.command.Run(ctx, "docker", "ps", "--all", "--no-trunc", "--format", "{{.ID}}|{{.State}}", "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor="+s.cfg.Instance)
 	if err != nil {
 		return fmt.Errorf("list orphaned task sandboxes: %w", err)
@@ -294,6 +314,9 @@ func (s *DockerSupervisor) Start(ctx context.Context, taskID int64) (Sandbox, er
 	if s.closing {
 		return Sandbox{}, fmt.Errorf("sandbox supervisor is closing")
 	}
+	if strings.TrimSpace(s.cfg.TaskNetworkPool) != "" && s.taskNetworks == nil {
+		return Sandbox{}, errors.New("task network manager is not initialized")
+	}
 	if _, pending := s.pendingCleanup[taskID]; pending {
 		return Sandbox{}, fmt.Errorf("task sandbox cleanup is pending")
 	}
@@ -330,8 +353,8 @@ func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64, cause string)
 	if err != nil {
 		return err
 	}
-	if expected := s.expectedOrphans[taskID]; expected != "" && id != "" && id != expected {
-		return fmt.Errorf("task sandbox container ID changed")
+	if err := s.verifyTrackedContainerID(taskID, id); err != nil {
+		return err
 	}
 	if err := s.destroyTaskContainerLocked(cleanupCtx, taskID, id); err != nil {
 		return err
@@ -370,8 +393,8 @@ func (s *DockerSupervisor) RetryPendingCleanup(ctx context.Context) error {
 			if err == nil {
 				var id string
 				id, err = s.findTaskContainer(attemptCtx, name, taskID)
-				if expected := s.expectedOrphans[taskID]; err == nil && expected != "" && id != "" && id != expected {
-					err = fmt.Errorf("task sandbox container ID changed")
+				if err == nil {
+					err = s.verifyTrackedContainerID(taskID, id)
 				}
 				if err == nil {
 					err = s.destroyTaskContainerLocked(attemptCtx, taskID, id)
@@ -431,6 +454,11 @@ func (s *DockerSupervisor) DiscoverOrphanedRunners(ctx context.Context) error {
 		}
 		s.mu.Unlock()
 	}
+	if s.taskNetworks != nil {
+		if err := s.discoverOrphanedTaskNetworks(ctx); err != nil {
+			failures = append(failures, err)
+		}
+	}
 	return errors.Join(failures...)
 }
 
@@ -467,8 +495,8 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 		if err == nil {
 			var id string
 			id, err = s.findTaskContainer(ctx, name, taskID)
-			if expected := s.expectedOrphans[taskID]; err == nil && expected != "" && id != "" && id != expected {
-				err = fmt.Errorf("task sandbox container ID changed")
+			if err == nil {
+				err = s.verifyTrackedContainerID(taskID, id)
 			}
 			if err == nil {
 				err = s.destroyTaskContainerLocked(ctx, taskID, id)
@@ -497,7 +525,7 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 // task Runner are already present. The supervisor never pulls images, so a
 // health response must not advertise readiness when the pinned image or the
 // constrained network is absent.
-const sandboxNetworkIsolationFormat = `{{.Internal}}|{{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}|{{.EnableIPv6}}|{{index .Options "com.docker.network.bridge.gateway_mode_ipv6"}}`
+const sandboxNetworkIsolationFormat = `{{.Internal}}|{{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}|{{.EnableIPv6}}|{{index .Options "com.docker.network.bridge.gateway_mode_ipv6"}}|{{range .IPAM.Config}}{{.Subnet}},{{end}}`
 
 func (s *DockerSupervisor) Ready(ctx context.Context) error {
 	if s == nil || s.command == nil {
@@ -515,20 +543,68 @@ func (s *DockerSupervisor) Ready(ctx context.Context) error {
 		if err != nil || strings.TrimSpace(string(output)) == "" {
 			return fmt.Errorf("%s", check.failure)
 		}
-	}
-	network, err := s.command.Run(ctx, "docker", "network", "inspect", "--format", sandboxNetworkIsolationFormat, s.cfg.Network)
-	fields := strings.Split(strings.TrimSpace(string(network)), "|")
-	if err != nil || len(fields) != 4 || fields[0] != "true" {
-		return fmt.Errorf("sandbox network must be internal")
-	}
-	if fields[1] != "isolated" || (fields[2] == "true" && fields[3] != "isolated") {
-		return fmt.Errorf("sandbox network must use isolated gateway mode (Docker Engine 28+) to prevent access to host services")
+		if check.args[0] == "version" && s.taskNetworks != nil {
+			major, _, ok := strings.Cut(strings.TrimSpace(string(output)), ".")
+			version, err := strconv.Atoi(major)
+			if !ok || err != nil || version < 28 {
+				return errors.New("task networks require Docker Engine 28 or newer")
+			}
+		}
 	}
 	if s.egress == nil {
 		return fmt.Errorf("sandbox egress admin client is unavailable")
 	}
+	if strings.TrimSpace(s.cfg.TaskNetworkPool) != "" && s.taskNetworks == nil {
+		return errors.New("task network manager is not initialized")
+	}
 	if err := s.egress.Ready(ctx); err != nil {
 		return fmt.Errorf("sandbox egress gateway is unavailable: %w", err)
+	}
+	if s.taskNetworks != nil {
+		if err := s.egress.VerifyNetwork(ctx, s.taskNetworks.pool.String()); err != nil {
+			return fmt.Errorf("task network pool is not protected by the egress gateway: %w", err)
+		}
+		return nil
+	}
+	return s.verifySandboxNetwork(ctx)
+}
+
+func (s *DockerSupervisor) verifySandboxNetwork(ctx context.Context) error {
+	return s.verifyNetwork(ctx, s.cfg.Network)
+}
+
+func (s *DockerSupervisor) verifyNetwork(ctx context.Context, name string) error {
+	network, err := s.command.Run(ctx, "docker", "network", "inspect", "--format", sandboxNetworkIsolationFormat, name)
+	fields := strings.Split(strings.TrimSpace(string(network)), "|")
+	if err != nil || len(fields) != 5 || fields[0] != "true" {
+		return fmt.Errorf("sandbox network must be internal")
+	}
+	if fields[2] != "true" && fields[2] != "false" {
+		return fmt.Errorf("sandbox network IPv6 configuration is invalid")
+	}
+	if fields[1] != "isolated" || (fields[2] == "true" && fields[3] != "isolated") {
+		return fmt.Errorf("sandbox network must use isolated gateway mode (Docker Engine 28+) to prevent access to host services")
+	}
+	var ipv4, ipv6 bool
+	for _, raw := range strings.Split(fields[4], ",") {
+		if raw == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil || prefix.Addr().Is4In6() {
+			return fmt.Errorf("sandbox network contains an invalid subnet")
+		}
+		if prefix.Addr().Is4() {
+			ipv4 = true
+		} else {
+			ipv6 = true
+		}
+		if err := s.egress.VerifyNetwork(ctx, prefix.Masked().String()); err != nil {
+			return fmt.Errorf("sandbox network subnet is not protected by the egress gateway: %w", err)
+		}
+	}
+	if !ipv4 || (fields[2] == "true" && !ipv6) {
+		return fmt.Errorf("sandbox network is missing an enabled IP subnet")
 	}
 	return nil
 }
@@ -544,6 +620,9 @@ func (s *DockerSupervisor) Ensure(ctx context.Context, taskID int64) (string, er
 	defer s.mu.Unlock()
 	if s.closing {
 		return "", fmt.Errorf("sandbox supervisor is closing")
+	}
+	if strings.TrimSpace(s.cfg.TaskNetworkPool) != "" && s.taskNetworks == nil {
+		return "", errors.New("task network manager is not initialized")
 	}
 	if _, pending := s.pendingCleanup[taskID]; pending {
 		return "", fmt.Errorf("task sandbox cleanup is pending")
@@ -575,9 +654,24 @@ func (s *DockerSupervisor) Ensure(ctx context.Context, taskID int64) (string, er
 		}
 		id = sandbox.ContainerID
 	}
-	endpoint, inspectErr := s.inspectEndpoint(ctx, id)
+	networkName := s.cfg.Network
+	if s.taskNetworks != nil {
+		network, ok := s.ownedNetworks[taskID]
+		if !ok || !validDockerID(network.ID) {
+			return "", errors.New("task network is not tracked")
+		}
+		networkName = network.Name
+	}
+	endpoint, inspectErr := s.inspectEndpointOnNetwork(ctx, id, networkName)
 	if inspectErr == nil {
-		if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
+		if s.taskNetworks != nil {
+			inspectErr = s.verifyTaskNetworkRunner(ctx, taskID, id, endpoint)
+		}
+	}
+	if inspectErr == nil {
+		if err := s.verifyNetwork(ctx, networkName); err != nil {
+			inspectErr = err
+		} else if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
 			inspectErr = err
 		}
 	}
@@ -755,7 +849,36 @@ func (s *DockerSupervisor) start(ctx context.Context, name string, taskID int64)
 	if err != nil {
 		return Sandbox{}, err
 	}
-	output, err := s.command.Run(ctx, "docker", s.startArgs(name, taskID, skillSnapshot)...)
+	networkName, proxyURL, socksURL := s.cfg.Network, s.cfg.EgressProxyURL, s.cfg.EgressSocksProxyURL
+	if s.taskNetworks != nil {
+		network, createErr := s.taskNetworks.create(ctx, taskID)
+		if network.Name != "" {
+			s.ownedNetworks[taskID] = network
+		}
+		if createErr != nil {
+			if network.Name != "" {
+				s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+			} else if cleanupErr := s.removeSkillSnapshot(taskID); cleanupErr != nil {
+				return Sandbox{}, errors.Join(createErr, cleanupErr)
+			}
+			return Sandbox{}, createErr
+		}
+		ip, connectErr := s.taskNetworks.connect(ctx, network)
+		if connectErr != nil {
+			s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+			return Sandbox{}, connectErr
+		}
+		networkName = network.Name
+		proxyURL, err = proxyURLWithHost(proxyURL, ip)
+		if err == nil && socksURL != "" {
+			socksURL, err = proxyURLWithHost(socksURL, ip)
+		}
+		if err != nil {
+			s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
+			return Sandbox{}, err
+		}
+	}
+	output, err := s.command.Run(ctx, "docker", s.startArgsForNetwork(name, taskID, skillSnapshot, networkName, proxyURL, socksURL)...)
 	if err != nil {
 		s.pendingCleanup[taskID] = runner.TaskDestructionCauseClosed
 		return Sandbox{}, fmt.Errorf("start task sandbox: %w", err)
@@ -785,8 +908,24 @@ func (s *DockerSupervisor) findTaskContainer(ctx context.Context, name string, t
 	return fields[0], nil
 }
 
+func (s *DockerSupervisor) verifyTrackedContainerID(taskID int64, id string) error {
+	if id == "" {
+		return nil
+	}
+	for _, expected := range []string{s.expectedOrphans[taskID], s.knownContainers[taskID]} {
+		if expected != "" && expected != id {
+			return errors.New("task sandbox container ID changed")
+		}
+	}
+	return nil
+}
+
 func (s *DockerSupervisor) inspectEndpoint(ctx context.Context, id string) (string, error) {
-	format := fmt.Sprintf(`{{with index .NetworkSettings.Networks %q}}{{.IPAddress}}{{end}}`, s.cfg.Network)
+	return s.inspectEndpointOnNetwork(ctx, id, s.cfg.Network)
+}
+
+func (s *DockerSupervisor) inspectEndpointOnNetwork(ctx context.Context, id, network string) (string, error) {
+	format := fmt.Sprintf(`{{with index .NetworkSettings.Networks %q}}{{.IPAddress}}{{end}}`, network)
 	output, err := s.command.Run(ctx, "docker", "container", "inspect", "--format", format, id)
 	if err != nil {
 		return "", fmt.Errorf("inspect task sandbox: %w", err)
@@ -853,6 +992,20 @@ func (s *DockerSupervisor) destroyTaskContainerLocked(ctx context.Context, taskI
 			return err
 		}
 	}
+	if s.taskNetworks != nil {
+		network, ok := s.ownedNetworks[taskID]
+		if !ok {
+			var err error
+			network, err = s.taskNetworks.network(taskID)
+			if err != nil {
+				return err
+			}
+		}
+		if err := s.taskNetworks.remove(ctx, network); err != nil {
+			return fmt.Errorf("remove task network: %w", err)
+		}
+		delete(s.ownedNetworks, taskID)
+	}
 	return s.removeSkillSnapshot(taskID)
 }
 
@@ -876,12 +1029,31 @@ func (s *DockerSupervisor) unregisterEgressLocked(ctx context.Context, taskID in
 		if id != "" {
 			disconnectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if disconnectErr := s.disconnectSandboxNetwork(disconnectCtx, id); disconnectErr != nil {
+			if disconnectErr := s.disconnectTaskNetwork(disconnectCtx, taskID, id); disconnectErr != nil {
 				return fmt.Errorf("revoke sandbox egress registration: %w; disconnect sandbox network: %v", err, disconnectErr)
 			}
 		}
 		return fmt.Errorf("revoke sandbox egress registration: %w", err)
 	}
+}
+
+func (s *DockerSupervisor) disconnectTaskNetwork(ctx context.Context, taskID int64, id string) error {
+	if s.taskNetworks == nil {
+		return s.disconnectSandboxNetwork(ctx, id)
+	}
+	network, ok := s.ownedNetworks[taskID]
+	if !ok {
+		return errors.New("task network is not tracked")
+	}
+	info, exists, err := s.taskNetworks.inspect(ctx, network)
+	if err != nil || !exists {
+		return err
+	}
+	if _, present := info.Containers[id]; !present {
+		return nil
+	}
+	_, err = s.command.Run(ctx, "docker", "network", "disconnect", "--force", info.ID, id)
+	return err
 }
 
 func (s *DockerSupervisor) disconnectSandboxNetwork(ctx context.Context, name string) error {
@@ -907,12 +1079,16 @@ func (s *DockerSupervisor) registerEgressLocked(ctx context.Context, taskID int6
 }
 
 func (s *DockerSupervisor) startArgs(name string, taskID int64, skillSnapshot string) []string {
+	return s.startArgsForNetwork(name, taskID, skillSnapshot, s.cfg.Network, s.cfg.EgressProxyURL, s.cfg.EgressSocksProxyURL)
+}
+
+func (s *DockerSupervisor) startArgsForNetwork(name string, taskID int64, skillSnapshot, networkName, proxyURL, socksURL string) []string {
 	args := []string{
 		"run", "--detach", "--rm", "--pull=never", "--name", name,
 		"--label", "io.artex.sandbox=worker-runner",
 		"--label", "io.artex.supervisor=" + s.cfg.Instance,
 		"--label", fmt.Sprintf("io.artex.task-id=%d", taskID),
-		"--network", s.cfg.Network,
+		"--network", networkName,
 		"--user", runnerUID,
 		"--read-only",
 		"--cap-drop", "ALL",
@@ -938,10 +1114,10 @@ func (s *DockerSupervisor) startArgs(name string, taskID int64, skillSnapshot st
 		"-runner", "-runner-addr", "0.0.0.0:"+runnerPort,
 		"-runner-public-key", publicKeyMount,
 		"-runner-workspace", "/workspace",
-		"-runner-proxy", s.cfg.EgressProxyURL,
+		"-runner-proxy", proxyURL,
 	)
-	if s.cfg.EgressSocksProxyURL != "" {
-		args = append(args, "-runner-socks-proxy", s.cfg.EgressSocksProxyURL)
+	if socksURL != "" {
+		args = append(args, "-runner-socks-proxy", socksURL)
 	}
 	if s.cfg.EgressProxyCAPath != "" {
 		args = append(args, "-runner-proxy-ca", proxyCAMount)

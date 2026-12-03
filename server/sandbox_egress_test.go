@@ -1,7 +1,9 @@
 package server
 
 import (
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/db"
@@ -62,7 +64,30 @@ func TestSandboxEgressPolicyRouteIsExact(t *testing.T) {
 	if !sandboxEgressPolicyRoute("/api/internal/sandbox-egress/authorize") {
 		t.Fatal("registered policy route is not exempt from console JWT")
 	}
+	if !sandboxEgressPolicyRoute("/api/internal/sandbox-egress/network-pool") {
+		t.Fatal("network pool policy route is not registered")
+	}
 	if sandboxEgressPolicyRoute("/api/internal/sandbox-egress/future") {
 		t.Fatal("unknown internal route bypasses console JWT")
+	}
+}
+
+func TestSandboxNetworkPoolPolicyRequiresTokenAndAvailableStore(t *testing.T) {
+	s := &Server{sandboxEgressPolicyToken: "fixture-policy"}
+	for _, tc := range []struct {
+		token string
+		want  int
+	}{
+		{"", http.StatusUnauthorized},
+		{"Bearer fixture-other", http.StatusUnauthorized},
+		{"Bearer fixture-policy", http.StatusServiceUnavailable},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/network-pool", strings.NewReader(`{"task_id":42,"subnet":"10.128.0.0/16"}`))
+		req.Header.Set("Authorization", tc.token)
+		response := httptest.NewRecorder()
+		s.authorizeSandboxNetworkPool(response, req)
+		if response.Code != tc.want {
+			t.Fatalf("token fixture status = %d, want %d", response.Code, tc.want)
+		}
 	}
 }

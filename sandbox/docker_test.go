@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -42,10 +43,12 @@ func (f *contextCheckingCommandRunner) Run(ctx context.Context, name string, arg
 
 type fakeEgressAdmin struct{}
 
-func (fakeEgressAdmin) Ready(context.Context) error                   { return nil }
-func (fakeEgressAdmin) Register(context.Context, int64, string) error { return nil }
-func (fakeEgressAdmin) Unregister(context.Context, int64) error       { return nil }
-func (fakeEgressAdmin) ClearSupervisor(context.Context) error         { return nil }
+func (fakeEgressAdmin) Ready(context.Context) error                               { return nil }
+func (fakeEgressAdmin) VerifyNetwork(context.Context, string) error               { return nil }
+func (fakeEgressAdmin) AuthorizeNetworkPool(context.Context, int64, string) error { return nil }
+func (fakeEgressAdmin) Register(context.Context, int64, string) error             { return nil }
+func (fakeEgressAdmin) Unregister(context.Context, int64) error                   { return nil }
+func (fakeEgressAdmin) ClearSupervisor(context.Context) error                     { return nil }
 
 type recordingEgressAdmin struct {
 	registered []struct {
@@ -55,6 +58,11 @@ type recordingEgressAdmin struct {
 	unregistered []int64
 	clearCount   int
 	err          error
+}
+
+func (f *recordingEgressAdmin) VerifyNetwork(context.Context, string) error { return f.err }
+func (f *recordingEgressAdmin) AuthorizeNetworkPool(context.Context, int64, string) error {
+	return f.err
 }
 
 type selectiveEgressAdmin struct {
@@ -474,6 +482,11 @@ func TestDockerSupervisorFailedStartupDoesNotRemoveRunnerBeforeRevocation(t *tes
 			return []byte("192.0.2.12\n"), nil
 		case "run":
 			return []byte("runner-42-id\n"), nil
+		case "network":
+			if args[1] == "inspect" {
+				return []byte("true|isolated|false|<no value>|192.0.2.0/24,"), nil
+			}
+			return nil, nil
 		default:
 			return nil, nil
 		}
@@ -486,7 +499,7 @@ func TestDockerSupervisorFailedStartupDoesNotRemoveRunnerBeforeRevocation(t *tes
 	if _, err := supervisor.Ensure(context.Background(), 42); err == nil || !strings.Contains(err.Error(), "revoke sandbox egress") {
 		t.Fatalf("Ensure error = %v", err)
 	}
-	if len(fake.calls) != 4 || !reflect.DeepEqual(fake.calls[3].args, []string{"network", "disconnect", "--force", testConfig().Network, "runner-42-id"}) {
+	if len(fake.calls) != 5 || !reflect.DeepEqual(fake.calls[4].args, []string{"network", "disconnect", "--force", testConfig().Network, "runner-42-id"}) {
 		t.Fatalf("Docker calls = %#v", fake.calls)
 	}
 	if _, err := supervisor.Ensure(context.Background(), 42); err == nil || !strings.Contains(err.Error(), "cleanup is pending") {
@@ -800,7 +813,7 @@ func TestDockerSupervisorReadyVerifiesPinnedImageAndNetwork(t *testing.T) {
 		case "image":
 			return []byte("sha256:local-image\n"), nil
 		case "network":
-			return []byte("true|isolated|false|<no value>\n"), nil
+			return []byte("true|isolated|false|<no value>|192.0.2.0/24,\n"), nil
 		default:
 			return nil, errors.New("unexpected docker operation")
 		}
@@ -855,7 +868,7 @@ func TestDockerSupervisorReadyRejectsNonInternalNetwork(t *testing.T) {
 }
 
 func TestDockerSupervisorReadyRejectsHostReachableNetwork(t *testing.T) {
-	for _, network := range []string{"true|nat|false|<no value>", "true|isolated|true|nat"} {
+	for _, network := range []string{"true|nat|false|<no value>|192.0.2.0/24,", "true|isolated|true|nat|192.0.2.0/24,2001:db8::/64,"} {
 		fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
 			if args[0] == "network" {
 				return []byte(network), nil
@@ -868,6 +881,65 @@ func TestDockerSupervisorReadyRejectsHostReachableNetwork(t *testing.T) {
 		}
 		if err := supervisor.Ready(context.Background()); err == nil || !strings.Contains(err.Error(), "isolated") {
 			t.Fatalf("host-reachable network %q error=%v", network, err)
+		}
+	}
+}
+
+func TestDockerSupervisorRejectsUnprotectedNetworkBeforeRegistration(t *testing.T) {
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
+	server := httptest.NewServer(proxy.AdminHandler())
+	defer server.Close()
+	egress, err := NewEgressAdminClient(server.URL, proxy.adminToken, testConfig().Instance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeCommandRunner{run: func(_ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "container":
+			if args[3] == taskContainerOwnershipFormat {
+				return []byte("No such container"), errors.New("exit status 1")
+			}
+			return []byte("192.0.2.12"), nil
+		case "run":
+			return []byte("runner-42-id"), nil
+		case "network":
+			return []byte("true|isolated|false|<no value>|192.0.2.0/24,"), nil
+		case "rm":
+			return nil, nil
+		default:
+			return nil, errors.New("unexpected Docker operation")
+		}
+	}}
+	supervisor, err := newDockerSupervisorWithEgress(testConfig(), fake, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := supervisor.Ensure(context.Background(), 42); err == nil || !strings.Contains(err.Error(), "not protected") {
+		t.Fatalf("unprotected network accepted: %v", err)
+	}
+	if len(proxy.registrations) != 0 {
+		t.Fatal("unprotected Runner was registered")
+	}
+	last := fake.calls[len(fake.calls)-1]
+	if !reflect.DeepEqual(last.args, []string{"rm", "--force", "runner-42-id"}) {
+		t.Fatalf("Runner was not cleaned up: %#v", last)
+	}
+}
+
+func TestDockerSupervisorRequiresEveryEnabledNetworkSubnet(t *testing.T) {
+	for _, network := range []string{
+		"true|isolated|false|<no value>|",
+		"true|isolated|true|isolated|192.0.2.0/24,",
+		"true|isolated|true|isolated|2001:db8::/64,",
+		"true|isolated|false|<no value>|bad-subnet,",
+	} {
+		fake := &fakeCommandRunner{output: []byte(network)}
+		supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := supervisor.verifySandboxNetwork(context.Background()); err == nil {
+			t.Fatalf("invalid network accepted: %q", network)
 		}
 	}
 }

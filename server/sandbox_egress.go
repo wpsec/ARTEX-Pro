@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -18,11 +19,39 @@ const maxSandboxEgressPolicyRequestBytes = 4 << 10
 
 func sandboxEgressPolicyRoute(path string) bool {
 	switch path {
-	case "/api/internal/sandbox-egress/health", "/api/internal/sandbox-egress/authorize", "/api/internal/sandbox-egress/denied":
+	case "/api/internal/sandbox-egress/health", "/api/internal/sandbox-egress/authorize", "/api/internal/sandbox-egress/denied", "/api/internal/sandbox-egress/network-pool":
 		return true
 	default:
 		return false
 	}
+}
+
+func (s *Server) authorizeSandboxNetworkPool(w http.ResponseWriter, r *http.Request) {
+	if !s.sandboxEgressAuthorized(r) {
+		writeErr(w, http.StatusUnauthorized, "未授权")
+		return
+	}
+	if s == nil || s.m == nil || s.m.Assets() == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据源不可用")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxSandboxEgressPolicyRequestBytes)
+	var request sandbox.EgressNetworkPoolRequest
+	if err := decode(r, &request); err != nil || request.TaskID <= 0 {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	pool, err := netip.ParsePrefix(strings.TrimSpace(request.Subnet))
+	if err != nil || !pool.Addr().Is4() || pool != pool.Masked() {
+		writeErr(w, http.StatusBadRequest, "任务网桥地址池无效")
+		return
+	}
+	overlaps, err := s.m.Assets().TaskSandboxNetworkOverlaps(r.Context(), request.TaskID, pool.String())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "任务地址池冲突检查失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: !overlaps})
 }
 
 // sandboxEgressPolicyHealth is intentionally separate from the unauthenticated

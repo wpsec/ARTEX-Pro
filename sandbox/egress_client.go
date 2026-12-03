@@ -64,6 +64,17 @@ func (c *EgressAdminClient) Ready(ctx context.Context) error {
 	return c.request(ctx, http.MethodGet, "/v1/health", nil, http.StatusOK)
 }
 
+func (c *EgressAdminClient) VerifyNetwork(ctx context.Context, subnet string) error {
+	return c.request(ctx, http.MethodPost, "/v1/networks/verify", map[string]string{"subnet": subnet}, http.StatusNoContent)
+}
+
+func (c *EgressAdminClient) AuthorizeNetworkPool(ctx context.Context, taskID int64, subnet string) error {
+	if taskID <= 0 {
+		return errors.New("task network pool task ID is invalid")
+	}
+	return c.request(ctx, http.MethodPost, "/v1/networks/authorize", EgressNetworkPoolRequest{TaskID: taskID, Subnet: subnet}, http.StatusNoContent)
+}
+
 func (c *EgressAdminClient) Register(ctx context.Context, taskID int64, runnerIP string) error {
 	if taskID <= 0 || strings.TrimSpace(runnerIP) == "" {
 		return errors.New("sandbox egress registration is invalid")
@@ -112,6 +123,9 @@ func (c *EgressAdminClient) request(ctx context.Context, method, path string, bo
 	defer response.Body.Close()
 	if response.StatusCode != want {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		if path == "/v1/networks/authorize" && response.StatusCode == http.StatusConflict {
+			return errors.New("task network pool overlaps task target scope")
+		}
 		return fmt.Errorf("sandbox egress admin request: status %d", response.StatusCode)
 	}
 	return nil

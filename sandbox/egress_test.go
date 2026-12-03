@@ -131,6 +131,90 @@ func TestEgressAdminRegistrationRequiresTokenAndScopesSourceIP(t *testing.T) {
 	}
 }
 
+func TestEgressAdminVerifiesWholeNetworkCoverage(t *testing.T) {
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
+	proxy.protected = append(proxy.protected, netip.MustParsePrefix("2001:db8:1::/48"))
+	server := httptest.NewServer(proxy.AdminHandler())
+	defer server.Close()
+	client, err := NewEgressAdminClient(server.URL, proxy.adminToken, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		subnet string
+		allow  bool
+	}{
+		{"10.1.2.0/24", true},
+		{"10.0.0.0/8", true},
+		{"10.0.0.0/7", false},
+		{"192.0.2.0/24", false},
+		{"2001:db8::/64", false},
+		{"2001:db8:1:2::/64", true},
+		{"2001:db8::/32", false},
+		{"::ffff:10.1.2.0/120", false},
+		{"invalid", false},
+	} {
+		t.Run(tc.subnet, func(t *testing.T) {
+			err := client.VerifyNetwork(context.Background(), tc.subnet)
+			if (err == nil) != tc.allow {
+				t.Fatalf("VerifyNetwork(%q) error = %v", tc.subnet, err)
+			}
+		})
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/networks/verify", strings.NewReader(`{"subnet":"10.1.2.0/24"}`))
+	response := httptest.NewRecorder()
+	proxy.AdminHandler().ServeHTTP(response, req)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated network check: status=%d", response.Code)
+	}
+}
+
+func TestEgressNetworkPoolAuthorizationUsesControlPlane(t *testing.T) {
+	policyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/network-pool" || r.Header.Get("Authorization") != "Bearer fixture-policy" {
+			http.Error(w, "unexpected policy request", http.StatusBadRequest)
+			return
+		}
+		var request EgressNetworkPoolRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Subnet != "10.128.0.0/16" {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if request.TaskID == 44 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		writeEgressJSON(w, http.StatusOK, EgressPolicyResponse{Allowed: request.TaskID == 42})
+	}))
+	defer policyServer.Close()
+	policy, err := NewHTTPPolicyAuthorizer(policyServer.URL, "fixture-policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := newEgressProxy(EgressProxyConfig{ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "fixture-admin", TrafficProxyURL: "http://127.0.0.1:1", ProtectedCIDRs: []string{"10.0.0.0/8"}}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminServer := httptest.NewServer(proxy.AdminHandler())
+	defer adminServer.Close()
+	client, err := NewEgressAdminClient(adminServer.URL, "fixture-admin", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.AuthorizeNetworkPool(context.Background(), 42, "10.128.0.0/16"); err != nil {
+		t.Fatalf("allowed task: %v", err)
+	}
+	if err := client.AuthorizeNetworkPool(context.Background(), 43, "10.128.0.0/16"); err == nil || !strings.Contains(err.Error(), "overlaps") {
+		t.Fatalf("overlap not reported: %v", err)
+	}
+	if err := client.AuthorizeNetworkPool(context.Background(), 44, "10.128.0.0/16"); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("policy failure not propagated: %v", err)
+	}
+	if err := client.AuthorizeNetworkPool(context.Background(), 42, "192.0.2.0/24"); err == nil {
+		t.Fatal("unprotected address pool was accepted")
+	}
+}
+
 func TestEgressAdminRejectsConflictingRunnerRegistrations(t *testing.T) {
 	t.Parallel()
 	proxy := newTestEgressProxy(t, &fakeEgressPolicy{})
