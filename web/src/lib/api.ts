@@ -101,6 +101,9 @@ import type {
   TaskNode,
   TaskRunWindow,
   TaskScopeRow,
+  TaskTargetHoneypot,
+  TaskTargetHoneypotAvoidanceResult,
+  TaskTargetHoneypotList,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
@@ -160,38 +163,6 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (r.status === 204) return undefined as T;
   return r.json();
-}
-
-async function downloadBinary(path: string, filename: string): Promise<void> {
-  if (MOCK) throw new Error("演示数据没有可下载的 Burp 流量包");
-  const token = getToken();
-  const response = await fetch(`/api${path}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
-  if (response.status === 401) {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem(AUTH_TOKEN_KEY);
-      clearAuthCookie(window.location.port);
-      window.location.href = "/login";
-    }
-    throw new Error("未授权");
-  }
-  if (!response.ok) {
-    let message = `下载失败：${response.status}`;
-    try {
-      const payload = (await response.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
-    } catch {
-      // Non-JSON errors keep the status-based message.
-    }
-    throw new Error(message);
-  }
-  const objectURL = URL.createObjectURL(await response.blob());
-  const anchor = document.createElement("a");
-  anchor.href = objectURL;
-  anchor.download = filename;
-  anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(objectURL), 30_000);
 }
 
 // sseUrl builds a URL for Server-Sent Events streams.
@@ -310,6 +281,24 @@ export const api = {
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   taskSecurityEvents: (id: string) =>
     get<{ events: TaskSecurityEvent[] }>(`/tasks/${encodeURIComponent(id)}/security-events`).then((r) => arr(r.events)),
+  taskTargetHoneypots: (id: string) =>
+    get<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots`).then((r) => ({
+      enabled: Boolean(r.honeypot_avoidance_enabled ?? r.enabled),
+      items: arr(r.items),
+    })),
+  reportTaskTargetHoneypot: (
+    id: string,
+    input: {
+      asset_id: number;
+      intent_id?: number;
+      signal: TaskTargetHoneypot["signal"];
+      confidence: TaskTargetHoneypot["confidence"];
+    },
+  ) => post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots`, input),
+  isolateTaskTargetHoneypot: (id: string, riskID: number) =>
+    post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/isolate`),
+  resolveTaskTargetHoneypot: (id: string, riskID: number) =>
+    post<TaskTargetHoneypot>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/resolve`),
   writeTaskReports: (id: string) =>
     post<{ queued: number; started: number }>(`/tasks/${encodeURIComponent(id)}/report-recovery`),
   createTask: (input: {
@@ -755,11 +744,6 @@ export const api = {
       evidence_version: number;
       current_evidence_version: number;
     }>(`/tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/delivery-report`, { signal }),
-  downloadFindingBurpPackage: (taskId: string, findingId: string) =>
-    downloadBinary(
-      `/tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/burp-package`,
-      `artex-finding-${findingId}-burp.zip`,
-    ),
   findingTraffic: (id: string, contextTask?: string) =>
     get<FindingTraffic>(
       `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,

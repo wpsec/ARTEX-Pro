@@ -60,8 +60,9 @@ type TaskDTO struct {
 	SourceTaskIDs       []string           `json:"source_task_ids"`
 	ArchiveBlockedBy    string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs          []int64            `json:"company_ids"`
-	CoverageEnabled     bool               `json:"coverage_enabled"`      // 资产覆盖度功能开关(创建时定)
-	AntiHoneypotEnabled bool               `json:"anti_honeypot_enabled"` // 反蜜罐策略快照(创建时定)
+	CoverageEnabled     bool               `json:"coverage_enabled"`           // 资产覆盖度功能开关(创建时定)
+	HoneypotAvoidance   bool               `json:"honeypot_avoidance_enabled"` // 蜜罐识别与规避策略快照(创建时定)
+	AntiHoneypotEnabled bool               `json:"anti_honeypot_enabled"`      // 兼容旧客户端；与 honeypot_avoidance_enabled 保持一致
 	RunWindow           *db.TaskRunWindow  `json:"run_window,omitempty"`
 	RunWindowRevision   int64              `json:"run_window_revision"`
 	RunWindowStatus     string             `json:"run_window_status,omitempty"`
@@ -156,6 +157,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:       sourceIDs,
 		CompanyIDs:          lifecycle.CompanyIDs,
 		CoverageEnabled:     t.CoverageEnabled,
+		HoneypotAvoidance:   t.AntiHoneypotEnabled,
 		AntiHoneypotEnabled: t.AntiHoneypotEnabled,
 		RunWindow:           window.policy,
 		RunWindowRevision:   window.revision,

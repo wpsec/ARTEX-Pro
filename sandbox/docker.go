@@ -49,6 +49,11 @@ type Config struct {
 	PublicKeyPath     string
 	EgressProxyURL    string
 	EgressProxyCAPath string
+	// EgressAdminURL is on the Supervisor control path, never on the task
+	// network. It binds the Docker-assigned Runner IP to exactly one task before
+	// that Runner can use the shared egress gateway.
+	EgressAdminURL   string
+	EgressAdminToken string
 	// SkillsSourcePath and SkillsSnapshotRoot are deployment-owned. When both
 	// are present, each task receives a private immutable copy rather than a
 	// writable bind of the control-plane skills tree.
@@ -76,6 +81,14 @@ type DockerSupervisor struct {
 	mu        sync.Mutex
 	endpoints map[int64]string
 	http      *http.Client
+	egress    egressAdmin
+}
+
+type egressAdmin interface {
+	Ready(context.Context) error
+	Register(context.Context, int64, string) error
+	Unregister(context.Context, int64) error
+	ClearSupervisor(context.Context) error
 }
 
 type commandRunner interface {
@@ -95,11 +108,22 @@ func NewDockerSupervisor(cfg Config) (*DockerSupervisor, error) {
 }
 
 func newDockerSupervisor(cfg Config, command commandRunner) (*DockerSupervisor, error) {
+	egress, err := NewEgressAdminClient(cfg.EgressAdminURL, cfg.EgressAdminToken, cfg.Instance)
+	if err != nil {
+		return nil, err
+	}
+	return newDockerSupervisorWithEgress(cfg, command, egress)
+}
+
+func newDockerSupervisorWithEgress(cfg Config, command commandRunner, egress egressAdmin) (*DockerSupervisor, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	if command == nil {
 		return nil, fmt.Errorf("sandbox command runner is required")
+	}
+	if egress == nil {
+		return nil, fmt.Errorf("sandbox egress admin client is required")
 	}
 	if err := cfg.prepareSkillsSnapshotRoot(); err != nil {
 		return nil, err
@@ -109,6 +133,7 @@ func newDockerSupervisor(cfg Config, command commandRunner) (*DockerSupervisor, 
 		command:   command,
 		endpoints: make(map[int64]string),
 		http:      &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}},
+		egress:    egress,
 	}, nil
 }
 
@@ -129,11 +154,14 @@ func (c Config) validate() error {
 		return fmt.Errorf("sandbox egress proxy is required")
 	}
 	proxy, err := url.Parse(c.EgressProxyURL)
-	if err != nil || proxy.Host == "" || (proxy.Scheme != "http" && proxy.Scheme != "https" && proxy.Scheme != "socks5") {
-		return fmt.Errorf("sandbox egress proxy must be an http, https, or socks5 URL with a host")
+	if err != nil || proxy.Host == "" || (proxy.Scheme != "http" && proxy.Scheme != "https") {
+		return fmt.Errorf("sandbox egress proxy must be an HTTP URL with a host")
 	}
 	if strings.TrimSpace(c.EgressProxyCAPath) != "" && !filepath.IsAbs(c.EgressProxyCAPath) {
 		return fmt.Errorf("sandbox egress proxy CA path must be absolute")
+	}
+	if _, err := NewEgressAdminClient(c.EgressAdminURL, c.EgressAdminToken, c.Instance); err != nil {
+		return err
 	}
 	skillsSource := strings.TrimSpace(c.SkillsSourcePath)
 	skillsRoot := strings.TrimSpace(c.SkillsSnapshotRoot)
@@ -187,11 +215,23 @@ func (s *DockerSupervisor) Reconcile(ctx context.Context) error {
 	if s == nil || s.command == nil {
 		return fmt.Errorf("sandbox supervisor is unavailable")
 	}
+	if s.egress == nil {
+		return fmt.Errorf("sandbox egress admin client is unavailable")
+	}
 	output, err := s.command.Run(ctx, "docker", "ps", "--quiet", "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor="+s.cfg.Instance)
 	if err != nil {
 		return fmt.Errorf("list orphaned task sandboxes: %w", err)
 	}
-	for _, containerID := range strings.Fields(string(output)) {
+	orphans := strings.Fields(string(output))
+	for _, containerID := range orphans {
+		if err := s.disconnectSandboxNetwork(ctx, containerID); err != nil {
+			return fmt.Errorf("disconnect orphaned task sandbox network: %w", err)
+		}
+	}
+	if err := s.egress.ClearSupervisor(ctx); err != nil {
+		return fmt.Errorf("clear stale sandbox egress registrations: %w", err)
+	}
+	for _, containerID := range orphans {
 		if _, err := s.command.Run(ctx, "docker", "rm", "--force", containerID); err != nil {
 			return fmt.Errorf("remove orphaned task sandbox: %w", err)
 		}
@@ -217,7 +257,7 @@ func (s *DockerSupervisor) Start(ctx context.Context, taskID int64) (Sandbox, er
 
 // Stop destroys only taskID's deterministic Runner container. It is intentionally
 // a Docker rm --force rather than a broad prune so unrelated images and containers
-// cannot be removed by anti-honeypot cleanup.
+// cannot be removed by 蜜罐识别与规避 cleanup.
 func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64) error {
 	if s == nil || s.command == nil {
 		return fmt.Errorf("sandbox supervisor is unavailable")
@@ -228,6 +268,9 @@ func (s *DockerSupervisor) Stop(ctx context.Context, taskID int64) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.unregisterEgressLocked(ctx, taskID, name); err != nil {
+		return err
+	}
 	if err := s.removeLocked(ctx, name); err != nil {
 		return err
 	}
@@ -255,6 +298,9 @@ func (s *DockerSupervisor) Close(ctx context.Context) error {
 	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
 	for _, taskID := range taskIDs {
 		name, err := sandboxName(taskID)
+		if err == nil {
+			err = s.unregisterEgressLocked(ctx, taskID, name)
+		}
 		if err == nil {
 			err = s.removeLocked(ctx, name)
 		}
@@ -296,6 +342,12 @@ func (s *DockerSupervisor) Ready(ctx context.Context) error {
 	if err != nil || strings.TrimSpace(string(network)) != "true" {
 		return fmt.Errorf("sandbox network must be internal")
 	}
+	if s.egress == nil {
+		return fmt.Errorf("sandbox egress admin client is unavailable")
+	}
+	if err := s.egress.Ready(ctx); err != nil {
+		return fmt.Errorf("sandbox egress gateway is unavailable: %w", err)
+	}
 	return nil
 }
 
@@ -323,9 +375,15 @@ func (s *DockerSupervisor) Ensure(ctx context.Context, taskID int64) (string, er
 		endpoint, inspectErr = s.inspectEndpoint(ctx, name)
 	}
 	if inspectErr == nil {
+		if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
+			inspectErr = err
+		}
+	}
+	if inspectErr == nil {
 		inspectErr = s.waitReady(ctx, endpoint)
 	}
 	if inspectErr != nil {
+		_ = s.unregisterEgressLocked(context.Background(), taskID, name)
 		if cleanupErr := s.removeLocked(context.Background(), name); cleanupErr == nil {
 			_ = s.removeSkillSnapshot(taskID)
 		}
@@ -427,6 +485,46 @@ func (s *DockerSupervisor) removeLocked(ctx context.Context, name string) error 
 	output, err := s.command.Run(ctx, "docker", "rm", "--force", name)
 	if err != nil && !dockerContainerNotFound(output, err) {
 		return fmt.Errorf("destroy task sandbox: %w", err)
+	}
+	return nil
+}
+
+// unregisterEgressLocked revokes the source-IP policy before removing a
+// container. If the gateway cannot confirm revocation, disconnect the task from
+// the only Sandbox network and leave it allocated for a later retry; deleting it
+// first could let Docker reuse a still-authorized IP for another task.
+func (s *DockerSupervisor) unregisterEgressLocked(ctx context.Context, taskID int64, name string) error {
+	if s.egress == nil {
+		return fmt.Errorf("sandbox egress admin client is unavailable")
+	}
+	if err := s.egress.Unregister(ctx, taskID); err == nil {
+		return nil
+	} else {
+		if disconnectErr := s.disconnectSandboxNetwork(ctx, name); disconnectErr != nil {
+			return fmt.Errorf("revoke sandbox egress registration: %w; disconnect sandbox network: %v", err, disconnectErr)
+		}
+		return fmt.Errorf("revoke sandbox egress registration: %w", err)
+	}
+}
+
+func (s *DockerSupervisor) disconnectSandboxNetwork(ctx context.Context, name string) error {
+	output, err := s.command.Run(ctx, "docker", "network", "disconnect", "--force", s.cfg.Network, name)
+	if err != nil && !dockerContainerNotFound(output, err) {
+		return err
+	}
+	return nil
+}
+
+func (s *DockerSupervisor) registerEgressLocked(ctx context.Context, taskID int64, endpoint string) error {
+	if s.egress == nil {
+		return fmt.Errorf("sandbox egress admin client is unavailable")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" || net.ParseIP(u.Hostname()) == nil {
+		return fmt.Errorf("inspect task sandbox: Runner has no private IP")
+	}
+	if err := s.egress.Register(ctx, taskID, u.Hostname()); err != nil {
+		return fmt.Errorf("register task sandbox egress: %w", err)
 	}
 	return nil
 }

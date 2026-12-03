@@ -53,17 +53,18 @@ type WebSearchOpts struct {
 }
 
 type Worker struct {
-	findingRecorder FindingRecorder
-	prov            llm.Provider
-	model           string
-	workDir         string
-	proxyAddr       string
-	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
-	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
-	window          int               // context window in tokens (for compaction)
-	windowFn        func() int        // optional dynamic task-chain minimum
-	maxTurns        int               // max agent turns per run (0 = unlimited)
+	findingRecorder        FindingRecorder
+	targetHoneypotReporter TargetHoneypotReporter
+	prov                   llm.Provider
+	model                  string
+	workDir                string
+	proxyAddr              string
+	proxyCACert            string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
+	webSearch              WebSearchOpts     // web_search tool backend selection (off by default)
+	tx                     *transcript.Store // raw LLM conversation persistence (nil = off)
+	window                 int               // context window in tokens (for compaction)
+	windowFn               func() int        // optional dynamic task-chain minimum
+	maxTurns               int               // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
@@ -87,7 +88,7 @@ type Worker struct {
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
 	// commandRunner controls only the Bash capability. The direct runner remains
-	// the compatibility default; anti-honeypot tasks select the hardened host
+	// the compatibility default; 蜜罐识别与规避任务选择专用的执行边界
 	// boundary until a disposable container runner is configured.
 	commandRunner WorkerCommandRunner
 }
@@ -160,6 +161,13 @@ func (w *Worker) SetCommandRunner(r WorkerCommandRunner) {
 		r = DirectWorkerCommandRunner{}
 	}
 	w.commandRunner = r
+}
+
+// SetTargetHoneypotReporter permits this worker to report structured suspicious
+// target signals. The control plane stops only high-confidence signals; this
+// Worker cannot confirm isolation or control unrelated task work.
+func (w *Worker) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
+	w.targetHoneypotReporter = fn
 }
 
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
@@ -437,6 +445,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
+	tsx.SetTargetHoneypotReporter(w.targetHoneypotReporter)
 	tsx.SetTaskID(taskID)
 	runner := w.commandRunner
 	if runner == nil {
@@ -497,6 +506,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
 	sysBody := workerSystem(runProxyAddr, w.proxyCACert, w.workDir, runDir, isolationEnabled)
+	if w.targetHoneypotReporter != nil {
+		sysBody += "\n\n【蜜罐识别与规避】仅当目标出现诱饵指纹、交互陷阱或服务行为矛盾时，才用 report_target_honeypot_signal 上报。只有证据明确且可复核时才能标记为 high：系统会自动在当前任务内规避该资产、阻断关联 Intent 并停止关联 Worker，无需人工裁决；同任务其他资产继续执行。medium 或 low 仅表示无法确定的怀疑，只上报给操作员复核，不会自动中断任务。WAF、挑战页、限流和普通错误响应不构成蜜罐结论；不得绕过或重复尝试。"
+	}
 	if networkRestricted {
 		sysBody += "\n\n【红队专项执行约束】使用完整测试工具链完成当前意图。只测试已确认资产；CDN、WAF 与共享入口 IP 仅作关联地址，禁止把它们作为独立 IP 扫描目标。不得绕过任务出口、拦截规则或 WAF 暂停状态。"
 		if len(approvedServices) == 0 {
@@ -560,7 +572,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
-		// Bash 的环境由 command runner 提供。反蜜罐路径不从控制面进程继承环境变量。
+		// Bash 的环境由 command runner 提供。蜜罐识别与规避路径不从控制面进程继承环境变量。
 		BashEnv:    runner.BashEnv(commandRun),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)

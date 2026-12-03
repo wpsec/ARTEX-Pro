@@ -22,6 +22,54 @@ type fakeCommandRunner struct {
 	run    func(name string, args ...string) ([]byte, error)
 }
 
+type fakeEgressAdmin struct{}
+
+func (fakeEgressAdmin) Ready(context.Context) error                   { return nil }
+func (fakeEgressAdmin) Register(context.Context, int64, string) error { return nil }
+func (fakeEgressAdmin) Unregister(context.Context, int64) error       { return nil }
+func (fakeEgressAdmin) ClearSupervisor(context.Context) error         { return nil }
+
+type recordingEgressAdmin struct {
+	registered []struct {
+		taskID int64
+		ip     string
+	}
+	unregistered []int64
+	clearCount   int
+	err          error
+}
+
+func (f *recordingEgressAdmin) Ready(context.Context) error { return f.err }
+func (f *recordingEgressAdmin) Register(_ context.Context, taskID int64, ip string) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.registered = append(f.registered, struct {
+		taskID int64
+		ip     string
+	}{taskID, ip})
+	return nil
+}
+func (f *recordingEgressAdmin) Unregister(_ context.Context, taskID int64) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.unregistered = append(f.unregistered, taskID)
+	return nil
+}
+func (f *recordingEgressAdmin) ClearSupervisor(context.Context) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.clearCount++
+	return nil
+}
+
+func newTestDockerSupervisor(t *testing.T, cfg Config, command commandRunner) (*DockerSupervisor, error) {
+	t.Helper()
+	return newDockerSupervisorWithEgress(cfg, command, fakeEgressAdmin{})
+}
+
 var _ TaskRunnerResolver = (*DockerSupervisor)(nil)
 
 func (f *fakeCommandRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -40,6 +88,8 @@ func testConfig() Config {
 		PublicKeyPath:     "/srv/artex/runner-public/runner.pub",
 		EgressProxyURL:    "http://egress-proxy:8080",
 		EgressProxyCAPath: "/srv/artex/runner-public/egress-ca.pem",
+		EgressAdminURL:    "http://127.0.0.1:8081",
+		EgressAdminToken:  "test-egress-admin-token",
 		CPU:               "1.0",
 		Memory:            "1g",
 		PIDs:              256,
@@ -48,7 +98,7 @@ func testConfig() Config {
 
 func TestDockerSupervisorStartUsesOnlyFixedHardenedArgs(t *testing.T) {
 	fake := &fakeCommandRunner{output: []byte("container-id\n")}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +149,7 @@ func TestDockerSupervisorSnapshotsSkillsReadOnlyPerTask(t *testing.T) {
 	cfg.SkillsSourcePath = source
 	cfg.SkillsSnapshotRoot = filepath.Join(base, "snapshots")
 	fake := &fakeCommandRunner{output: []byte("container-id\n")}
-	supervisor, err := newDockerSupervisor(cfg, fake)
+	supervisor, err := newTestDockerSupervisor(t, cfg, fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +191,7 @@ func TestDockerSupervisorRejectsLinkedSkillsSource(t *testing.T) {
 	cfg.SkillsSourcePath = source
 	cfg.SkillsSnapshotRoot = filepath.Join(base, "snapshots")
 	fake := &fakeCommandRunner{output: []byte("container-id\n")}
-	supervisor, err := newDockerSupervisor(cfg, fake)
+	supervisor, err := newTestDockerSupervisor(t, cfg, fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +216,7 @@ func TestDockerSupervisorReconcileRemovesOnlyTaskSkillSnapshots(t *testing.T) {
 	cfg.SkillsSourcePath = source
 	cfg.SkillsSnapshotRoot = filepath.Join(base, "snapshots")
 	fake := &fakeCommandRunner{}
-	supervisor, err := newDockerSupervisor(cfg, fake)
+	supervisor, err := newTestDockerSupervisor(t, cfg, fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +239,7 @@ func TestDockerSupervisorReconcileRemovesOnlyTaskSkillSnapshots(t *testing.T) {
 
 func TestDockerSupervisorReconcilesOnlyOwnOrphans(t *testing.T) {
 	fake := &fakeCommandRunner{output: []byte("abc123\ndef456\n")}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +248,8 @@ func TestDockerSupervisorReconcilesOnlyOwnOrphans(t *testing.T) {
 	}
 	want := []commandCall{
 		{name: "docker", args: []string{"ps", "--quiet", "--filter", "label=io.artex.sandbox=worker-runner", "--filter", "label=io.artex.supervisor=artex-supervisor"}},
+		{name: "docker", args: []string{"network", "disconnect", "--force", "artex-egress-task-net", "abc123"}},
+		{name: "docker", args: []string{"network", "disconnect", "--force", "artex-egress-task-net", "def456"}},
 		{name: "docker", args: []string{"rm", "--force", "abc123"}},
 		{name: "docker", args: []string{"rm", "--force", "def456"}},
 	}
@@ -208,7 +260,7 @@ func TestDockerSupervisorReconcilesOnlyOwnOrphans(t *testing.T) {
 
 func TestDockerSupervisorStopOnlyRemovesTaskContainer(t *testing.T) {
 	fake := &fakeCommandRunner{}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +275,7 @@ func TestDockerSupervisorStopOnlyRemovesTaskContainer(t *testing.T) {
 
 func TestDockerSupervisorStopTreatsMissingTaskContainerAsAlreadyCleaned(t *testing.T) {
 	fake := &fakeCommandRunner{output: []byte("Error response from daemon: No such container: artex-sandbox-42"), err: errors.New("exit status 1")}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,9 +284,44 @@ func TestDockerSupervisorStopTreatsMissingTaskContainerAsAlreadyCleaned(t *testi
 	}
 }
 
+func TestDockerSupervisorRegistersPrivateRunnerIPWithEgressGateway(t *testing.T) {
+	t.Parallel()
+	egress := &recordingEgressAdmin{}
+	supervisor, err := newDockerSupervisorWithEgress(testConfig(), &fakeCommandRunner{}, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.registerEgressLocked(context.Background(), 42, "http://192.0.2.12:8790"); err != nil {
+		t.Fatal(err)
+	}
+	if got := egress.registered; !reflect.DeepEqual(got, []struct {
+		taskID int64
+		ip     string
+	}{{42, "192.0.2.12"}}) {
+		t.Fatalf("egress registration = %#v", got)
+	}
+}
+
+func TestDockerSupervisorDisconnectsSandboxNetworkWhenEgressRevocationFails(t *testing.T) {
+	t.Parallel()
+	fake := &fakeCommandRunner{}
+	egress := &recordingEgressAdmin{err: errors.New("gateway unavailable")}
+	supervisor, err := newDockerSupervisorWithEgress(testConfig(), fake, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Stop(context.Background(), 42); err == nil || !strings.Contains(err.Error(), "revoke sandbox egress") {
+		t.Fatalf("Stop error = %v", err)
+	}
+	want := []commandCall{{name: "docker", args: []string{"network", "disconnect", "--force", "artex-egress-task-net", "artex-sandbox-42"}}}
+	if !reflect.DeepEqual(fake.calls, want) {
+		t.Fatalf("Docker calls = %#v, want %#v", fake.calls, want)
+	}
+}
+
 func TestDockerSupervisorCloseRemovesOnlyTrackedTaskSandboxes(t *testing.T) {
 	fake := &fakeCommandRunner{}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,12 +360,12 @@ func TestDockerSupervisorRejectsUnsafeConfigAndTaskID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig()
 			tc.mutate(&cfg)
-			if _, err := newDockerSupervisor(cfg, &fakeCommandRunner{}); err == nil {
+			if _, err := newTestDockerSupervisor(t, cfg, &fakeCommandRunner{}); err == nil {
 				t.Fatal("unsafe config was accepted")
 			}
 		})
 	}
-	supervisor, err := newDockerSupervisor(testConfig(), &fakeCommandRunner{})
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), &fakeCommandRunner{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +376,7 @@ func TestDockerSupervisorRejectsUnsafeConfigAndTaskID(t *testing.T) {
 
 func TestDockerSupervisorPropagatesDockerFailures(t *testing.T) {
 	fake := &fakeCommandRunner{err: errors.New("docker unavailable")}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +390,7 @@ func TestDockerSupervisorPropagatesDockerFailures(t *testing.T) {
 
 func TestDockerSupervisorInspectsOnlyContainerPrivateEndpoint(t *testing.T) {
 	fake := &fakeCommandRunner{output: []byte("172.20.0.15\n")}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +423,7 @@ func TestDockerSupervisorReadyVerifiesPinnedImageAndNetwork(t *testing.T) {
 			return nil, errors.New("unexpected docker operation")
 		}
 	}}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +447,7 @@ func TestDockerSupervisorReadyRejectsMissingPrerequisite(t *testing.T) {
 		}
 		return []byte("ready\n"), nil
 	}}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +463,7 @@ func TestDockerSupervisorReadyRejectsNonInternalNetwork(t *testing.T) {
 		}
 		return []byte("ready\n"), nil
 	}}
-	supervisor, err := newDockerSupervisor(testConfig(), fake)
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
 	if err != nil {
 		t.Fatal(err)
 	}

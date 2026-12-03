@@ -29,7 +29,7 @@ import type { FindingTraffic, FindingTrafficBinding, TrafficEvidenceRole } from 
 
 const ROLES: Record<TrafficEvidenceRole, string> = {
   baseline: "正常对照",
-  proof: "漏洞证明",
+  proof: "复现链路",
   verification: "补充验证",
   supporting: "辅助证据",
 };
@@ -109,7 +109,9 @@ export function FindingTrafficPanel({
               <Badge variant="outline">继承证据 · 只读</Badge>
             )}
           </div>
-          <CardDescription>按复现顺序组织请求与响应。清理原始流量后，已绑定证据仍然保留。</CardDescription>
+          <CardDescription>
+            标记为“复现链路”的请求会按当前顺序导出到 Burp 包；其他关联流量只用于报告与核对。
+          </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {error ? (
@@ -128,85 +130,91 @@ export function FindingTrafficPanel({
             <Empty>
               <EmptyHeader>
                 <EmptyTitle>暂无关联流量</EmptyTitle>
-                <EmptyDescription>可绑定正常对照、漏洞证明和补充验证请求。</EmptyDescription>
+                <EmptyDescription>可关联正常对照、复现链路和补充验证请求。</EmptyDescription>
               </EmptyHeader>
             </Empty>
           ) : (
-            data.bindings.map((b, index) => (
-              <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="outline">
-                    {index + 1}. {ROLES[b.role]}
-                  </Badge>
-                  <Badge variant="secondary">
-                    {b.snapshot.method} · {b.snapshot.status}
-                  </Badge>
-                  <span className="text-xs text-muted-foreground">证据 #{b.id}</span>
-                </div>
-                <Button
-                  variant="link"
-                  className="h-auto justify-start p-0 text-left whitespace-normal"
-                  onClick={() => setPreview(b.id)}
-                >
-                  <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
-                </Button>
-                {b.note ? <p className="text-sm whitespace-pre-wrap">{b.note}</p> : null}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-muted-foreground">
-                    {new Date(b.snapshot.captured_at * 1000).toLocaleString("zh-CN")}
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
-                      查看报文
-                    </Button>
-                    {!readOnly ? (
-                      <>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => {
-                            setEditing(b);
-                            setRole(b.role);
-                            setNote(b.note);
-                          }}
-                        >
-                          编辑说明
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={`上移证据 ${b.id}`}
-                          disabled={busy || index === 0}
-                          onClick={() => move(index, -1)}
-                        >
-                          <ArrowUpIcon />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={`下移证据 ${b.id}`}
-                          disabled={busy || index === data.bindings.length - 1}
-                          onClick={() => move(index, 1)}
-                        >
-                          <ArrowDownIcon />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() =>
-                            void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
-                          }
-                        >
-                          解除绑定
-                        </Button>
-                      </>
-                    ) : null}
+            data.bindings.map((b, index) => {
+              const reproductionStep =
+                b.role === "proof"
+                  ? data.bindings.slice(0, index + 1).filter((item) => item.role === "proof").length
+                  : 0;
+              return (
+                <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="outline">
+                      {b.role === "proof" ? `链路步骤 ${reproductionStep}` : `${index + 1}. ${ROLES[b.role]}`}
+                    </Badge>
+                    <Badge variant="secondary">
+                      {b.snapshot.method} · {b.snapshot.status}
+                    </Badge>
+                    <span className="text-xs text-muted-foreground">关联 #{b.id}</span>
+                  </div>
+                  <Button
+                    variant="link"
+                    className="h-auto justify-start p-0 text-left whitespace-normal"
+                    onClick={() => setPreview(b.id)}
+                  >
+                    <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
+                  </Button>
+                  {b.note ? <p className="text-sm whitespace-pre-wrap">{b.note}</p> : null}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">
+                      {new Date(b.snapshot.captured_at * 1000).toLocaleString("zh-CN")}
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
+                        查看报文
+                      </Button>
+                      {!readOnly ? (
+                        <>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditing(b);
+                              setRole(b.role);
+                              setNote(b.note);
+                            }}
+                          >
+                            编辑说明
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`上移关联请求 ${b.id}`}
+                            disabled={busy || index === 0}
+                            onClick={() => move(index, -1)}
+                          >
+                            <ArrowUpIcon />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`下移关联请求 ${b.id}`}
+                            disabled={busy || index === data.bindings.length - 1}
+                            onClick={() => move(index, 1)}
+                          >
+                            <ArrowDownIcon />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() =>
+                              void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
+                            }
+                          >
+                            解除绑定
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </CardContent>
       </Card>
@@ -236,8 +244,8 @@ export function FindingTrafficPanel({
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>编辑流量证据</DialogTitle>
-            <DialogDescription>说明这组请求/响应如何支持漏洞结论。</DialogDescription>
+            <DialogTitle>编辑关联流量</DialogTitle>
+            <DialogDescription>标记为“复现链路”的请求会按当前顺序导出到 Burp 复现包。</DialogDescription>
           </DialogHeader>
           <FieldGroup>
             <Field>
@@ -258,7 +266,7 @@ export function FindingTrafficPanel({
               </Select>
             </Field>
             <Field>
-              <FieldLabel htmlFor="evidence-note">证据说明</FieldLabel>
+              <FieldLabel htmlFor="evidence-note">步骤说明</FieldLabel>
               <Textarea id="evidence-note" value={note} onChange={(e) => setNote(e.target.value)} />
             </Field>
           </FieldGroup>

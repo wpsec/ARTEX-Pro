@@ -9,7 +9,7 @@ import (
 	pgdb "github.com/wpsec/ARTEX-local/db"
 )
 
-var ErrHoneypotAuditUnavailable = errors.New("反蜜罐事件存储不可用")
+var ErrHoneypotAuditUnavailable = errors.New("蜜罐识别与规避事件存储不可用")
 
 // TripHoneypot is the only task-wide stop path exposed to an isolated Worker
 // Runner. It stops execution before attempting audit persistence: a delayed or
@@ -45,10 +45,10 @@ func (e *Engine) TripHoneypot(t *Task, intentID int64, source, eventType, detail
 	// be visible to the caller instead of being compensated by resuming execution.
 	pauseErr := e.m.ApplyTaskPause(t.ID)
 	if eventErr != nil && pauseErr != nil {
-		return fmt.Errorf("记录反蜜罐事件失败: %w; 暂停任务失败: %v", eventErr, pauseErr)
+		return fmt.Errorf("记录蜜罐识别与规避事件失败: %w; 暂停任务失败: %v", eventErr, pauseErr)
 	}
 	if eventErr != nil {
-		return fmt.Errorf("记录反蜜罐事件: %w", eventErr)
+		return fmt.Errorf("记录蜜罐识别与规避事件: %w", eventErr)
 	}
 	if pauseErr != nil {
 		return fmt.Errorf("持久化任务暂停: %w", pauseErr)

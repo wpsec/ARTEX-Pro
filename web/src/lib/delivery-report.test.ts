@@ -80,7 +80,6 @@ test("legacy reports present the selected title, scored CVSS and the agreed deve
     "## 攻击链路",
     "## 测试过程",
     "## Burp 复现",
-    "### Python 自动复现",
     "## 修复建议",
   ]);
   assert.match(report, /仍可读取不属于自己的示例记录/);
@@ -202,7 +201,7 @@ test("keeps expectations, actual results and limits together when no attack chai
   assert.doesNotMatch(report, /请求其他部门的记录/);
 });
 
-test("renders the authored test facts and keeps an unverified impact distinct from observed results", () => {
+test("migrates legacy test facts into reproducible results and limits", () => {
   const source = [
     "# 目录展示异常",
     "## 测试过程",
@@ -219,11 +218,11 @@ test("renders the authored test facts and keeps an unverified impact distinct fr
   const report = formatDeveloperDeliveryReport(source);
   assert.match(
     report,
-    /## 测试过程\n\n- 测试角色：部门成员。\n- 预期行为：仅显示本部门的目录名称。\n- 实际结果：列表中出现其他部门的目录名称。\n- 未验证范围：现有记录无法确认响应包含用户列表。/,
+    /## 测试过程\n\n- 验证结果：列表中出现其他部门的目录名称。\n- 影响范围与限制：现有记录无法确认响应包含用户列表。/,
   );
   assert.doesNotMatch(report, /蓝组|金色标签|归并批次|developer-test-facts/);
   const missingResult = formatDeveloperDeliveryReport(source.replace(/^实际结果：[^\n]+\n/m, ""));
-  assert.match(missingResult, /- 实际结果：待核实。/);
+  assert.doesNotMatch(missingResult, /验证结果：/);
   assert.doesNotMatch(missingResult, /归并批次/);
   assert.match(
     formatDeveloperDeliveryReport(source.replace(/^<!-- artex:developer-test-facts-v1 -->\n/m, "")),
@@ -231,7 +230,7 @@ test("renders the authored test facts and keeps an unverified impact distinct fr
   );
 });
 
-test("keeps structured test expectations and repair acceptance phrases", () => {
+test("keeps structured test results, limits and repair acceptance phrases", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 订单列表展示异常",
@@ -250,9 +249,9 @@ test("keeps structured test expectations and repair acceptance phrases", () => {
     ].join("\n"),
   );
 
-  assert.match(report, /预期行为：请求应被拒绝。/);
-  assert.match(report, /实际结果：请求返回了其他账号的订单。/);
-  assert.match(report, /未验证范围：仅确认了列表。单条订单详情尚未核实。/);
+  assert.doesNotMatch(report, /验证步骤：待核实。/);
+  assert.match(report, /验证结果：请求返回了其他账号的订单。/);
+  assert.match(report, /影响范围与限制：仅确认了列表。单条订单详情尚未核实。/);
   assert.match(report, /\*\*修复后验证\*\*\s+- 拒绝无权限的读取。\n- 有权限的读取应继续成功。/);
 });
 
@@ -430,7 +429,7 @@ test("does not expose verification and evidence bookkeeping when a bound request
   );
 });
 
-test("only report-owned complete requests make a Burp package downloadable", () => {
+test("only report-owned complete requests are retained for reproduction", () => {
   const report = prepareDeveloperDeliveryReport(
     [
       "# 记录访问异常",
@@ -445,11 +444,8 @@ test("only report-owned complete requests make a Burp package downloadable", () 
       "```",
     ].join("\n"),
   );
-  assert.equal(report.hasBurpReproductionRequests, true);
-  assert.equal(
-    prepareDeveloperDeliveryReport("# 记录访问异常\n## Burp 复现\n未提供请求。", {}).hasBurpReproductionRequests,
-    false,
-  );
+  assert.match(report.markdown, /GET \/api\/records\?id=other HTTP\/1\.1/);
+  assert.doesNotMatch(report.markdown, /\.zip/);
 });
 
 test("retains source locations, request paths and runtime paths in repairs", () => {
@@ -530,7 +526,7 @@ test("keeps previously written repair expectations under remediation without raw
     "响应不应出现附件里的这句话。",
   ].join("\n");
   const report = formatDeveloperDeliveryReport(content);
-  assert.match(report, /### Python 自动复现\n\n本报告未附 Python 脚本。复测预期见「修复后验证」。/);
+  assert.doesNotMatch(report, /PoC 脚本（Python）|本报告未附 Python 脚本/);
   assert.match(
     report,
     /## 修复建议\n\n服务端按用户权限返回可访问的记录。\n\n\*\*修复后验证\*\*\n\n- 有访问权限的用户应继续正常读取记录。\n- 没有访问权限的用户应被拒绝，响应不得包含记录内容。/,
@@ -561,7 +557,7 @@ test("keeps the repair verification section when the source uses the delivery la
   }
 });
 
-test("prints the Python attachment status without copying executable blocks from older reports", () => {
+test("does not add a Python attachment placeholder for older reports", () => {
   const report = formatDeveloperDeliveryReport(
     [
       "# 记录访问异常",
@@ -575,7 +571,7 @@ test("prints the Python attachment status without copying executable blocks from
       "读取时按部门校验。",
     ].join("\n"),
   );
-  assert.match(report, /### Python 自动复现\n\n本报告未附 Python 脚本。/);
+  assert.doesNotMatch(report, /PoC 脚本（Python）|本报告未附 Python 脚本/);
   assert.doesNotMatch(report, /fixture-script-marker/);
 });
 
@@ -627,21 +623,144 @@ test("renders report-owned reproduction requests and builds their Python replay 
     ].join("\n"),
   );
 
-  assert.match(report, /### Python 自动复现/);
+  assert.match(report, /### PoC 脚本（Python）/);
   assert.match(
     report,
-    /## Burp 复现[\s\S]*### 步骤 1：读取其他账号的记录[\s\S]*```http\nPOST \/api\/records\?id=other HTTP\/1\.1\nHost: audit\.example\.test\nAuthorization: Bearer captured-fixture-token/,
+    /## Burp 复现[\s\S]*目标地址：https:\/\/audit\.example\.test\/api\/records\?id=other[\s\S]*```http\nPOST \/api\/records\?id=other HTTP\/1\.1\nHost: audit\.example\.test\nAuthorization: Bearer captured-fixture-token/,
   );
-  assert.match(report, /默认先尝试通过本机 Burp，代理不可用时提示后改为直连继续运行。/);
-  assert.match(report, /# 复现步骤 1：读取其他账号的记录/);
+  assert.match(report, /步骤 1：读取其他账号的记录/);
+  assert.match(report, /Burp 未启动、端口不可达或代理配置无效时仅输出提示并改为直连，不会因此退出。/);
+  assert.match(report, /# 请求 1：读取其他账号的记录/);
   assert.match(report, /TARGET_URL = "https:\/\/audit\.example\.test\/api\/records\?id=other"/);
   assert.match(report, /METHOD = "POST"/);
   assert.match(report, /"Authorization"[\s\S]*"Bearer captured-fixture-token"/);
   assert.match(report, /BURP_PROXY=http:\/\/127\.0\.0\.1:8080 python3 replay\.py/);
+  assert.match(report, /Burp 代理不可用，改为直连目标。/);
+  assert.match(report, /BURP_PROXY 无效，改为直连目标。/);
+  assert.doesNotMatch(report, /raise SystemExit\("BURP_PROXY/);
   assert.match(report, /connection\.set_tunnel\(target_host, target_port\)/);
   assert.match(report, /EXPECTED_STATUS = None/);
   assert.doesNotMatch(report, /证据绑定|平台留存的 HTTP/);
   assert.doesNotMatch(report, /captured-fixture-token.*\*/);
+});
+
+test("does not build a PoC from Burp requests that still contain replacement placeholders", () => {
+  const result = prepareDeveloperDeliveryReport(
+    [
+      "# 记录访问异常",
+      "## Burp 复现",
+      "步骤 1：读取记录",
+      "目标地址：https://audit.example.test/api/records/42",
+      "```http",
+      "GET /api/records/42 HTTP/1.1",
+      "Host: audit.example.test",
+      "Authorization: REPLACE_WITH_SESSION_JWT_FROM_AUTHORIZED_ACCOUNT",
+      "```",
+    ].join("\n"),
+  );
+
+  assert.match(result.markdown, /Authorization: REPLACE_WITH_SESSION_JWT_FROM_AUTHORIZED_ACCOUNT/);
+  assert.doesNotMatch(result.markdown, /TARGET_URL =/);
+  assert.ok(result.issues.some((issue) => issue.includes("待替换占位符")));
+});
+
+test("splits legacy concatenated Burp packets into independent requests", () => {
+  const report = formatDeveloperDeliveryReport(
+    [
+      "# 审批链路异常",
+      "## Burp 复现",
+      "步骤 1：创建、启用并执行审批链路",
+      "目标地址：https://audit.example.test/api/chains/create",
+      "```http",
+      "POST /api/chains/create HTTP/1.1",
+      "Host: audit.example.test",
+      "Authorization: Bearer captured-fixture-token",
+      "Content-Type: application/json",
+      "",
+      '{"code":"fixture-chain"}',
+      "",
+      "POST /api/chains/enable HTTP/1.1",
+      "Host: audit.example.test",
+      "Authorization: Bearer captured-fixture-token",
+      "Content-Type: application/json",
+      "",
+      '{"id":"fixture-chain"}',
+      "",
+      "POST /api/chains/execute HTTP/1.1",
+      "Host: audit.example.test",
+      "Authorization: Bearer captured-fixture-token",
+      "Content-Type: application/json",
+      "",
+      '{"code":"fixture-chain"}',
+      "```",
+    ].join("\n"),
+  );
+
+  assert.equal((report.match(/```http/g) ?? []).length, 3);
+  assert.match(report, /步骤 1：创建、启用并执行审批链路/);
+  assert.match(report, /步骤 2：链路请求 2/);
+  assert.match(report, /步骤 3：链路请求 3/);
+  assert.match(report, /目标地址：https:\/\/audit\.example\.test\/api\/chains\/enable/);
+  assert.match(report, /"url": "https:\/\/audit\.example\.test\/api\/chains\/execute"/);
+  assert.doesNotMatch(report, /\{"code":"fixture-chain"\}\n\nPOST \/api\/chains\/enable/);
+});
+
+test("uses the documented encryption PoC instead of static ciphertext replay", () => {
+  const report = formatDeveloperDeliveryReport(
+    [
+      "# 加密参数校验异常",
+      "## 攻击链路",
+      "```text",
+      "加密接口",
+      "└─ POST /api/records",
+      "```",
+      "## 测试过程",
+      "测试时间：未记录",
+      "## Burp 复现",
+      "步骤 1：提交加密参数",
+      "目标地址：https://audit.example.test/api/records",
+      "```http",
+      "POST /api/records HTTP/1.1",
+      "Host: audit.example.test",
+      "Content-Type: application/json",
+      "",
+      '{"payload":"captured-ciphertext"}',
+      "```",
+      "### 加密过程",
+      "- 算法与模式：AES-CBC。",
+      "- 密钥材料来源或派生：运行时配置中的派生值。",
+      "- 填充：PKCS#7。",
+      "- 编码顺序：UTF-8 明文 → AES-CBC → Base64。",
+      "### PoC 脚本（Python）",
+      "```python",
+      "import os",
+      "import socket",
+      "",
+      "def encrypt(value):",
+      "    return value.encode('utf-8')",
+      "",
+      "def select_proxy():",
+      "    proxy_text = os.environ.get('BURP_PROXY', 'http://127.0.0.1:8080')",
+      "    try:",
+      "        with socket.create_connection(('127.0.0.1', 8080), timeout=2):",
+      "            pass",
+      "    except OSError:",
+      "        return None",
+      "    return proxy_text",
+      "",
+      "ciphertext = encrypt('fixture')",
+      "```",
+      "## 修复建议",
+      "服务端校验加密参数的权限边界。",
+    ].join("\n"),
+  );
+
+  assert.match(report, /### PoC 脚本（Python）/);
+  assert.match(report, /def encrypt\(value\):/);
+  assert.match(report, /ciphertext = encrypt\('fixture'\)/);
+  assert.match(report, /http:\/\/127\.0\.0\.1:8080/);
+  assert.match(report, /except OSError:/);
+  assert.doesNotMatch(report, /TARGET_URL =/);
 });
 
 test("does not generate an executable replay script from a traffic appendix", () => {
@@ -662,7 +781,7 @@ test("does not generate an executable replay script from a traffic appendix", ()
     ].join("\n"),
   );
 
-  assert.match(report, /本报告未附 Python 脚本。/);
+  assert.doesNotMatch(report, /PoC 脚本（Python）|本报告未附 Python 脚本/);
   assert.doesNotMatch(report, /BURP_PROXY|TARGET_URL =/);
 });
 
@@ -685,4 +804,49 @@ test("renders a replay request and script for a header-only report-owned request
   assert.match(report, /```http\nGET \/api\/records\/42 HTTP\/1\.1\nHost: audit\.example\.test/);
   assert.match(report, /TARGET_URL = "https:\/\/audit\.example\.test\/api\/records\/42"/);
   assert.match(report, /METHOD = "GET"/);
+});
+
+test("derives the replay protocol from a matching Origin without rewriting the Burp request", () => {
+  const report = formatDeveloperDeliveryReport(
+    [
+      "# 用户资料读取异常",
+      "## 测试过程",
+      "测试时间：未记录",
+      "<!-- artex:developer-test-facts-v1 -->",
+      "验证步骤：不携带认证信息请求用户资料接口。",
+      "验证结果：接口返回其他用户资料。",
+      "影响范围与限制：仅确认用户资料读取。",
+      "## Burp 复现",
+      "```http",
+      "GET /api/user/profile HTTP/1.1",
+      "Host: audit.example.test",
+      "Origin: https\\://audit.example.test",
+      "Inner-Referer: /assistant",
+      "```",
+    ].join("\n"),
+  );
+
+  assert.match(report, /目标地址：https:\/\/audit\.example\.test\/api\/user\/profile/);
+  assert.match(report, /TARGET_URL = "https:\/\/audit\.example\.test\/api\/user\/profile"/);
+  assert.match(report, /验证步骤：不携带认证信息请求用户资料接口。/);
+  assert.match(report, /验证结果：接口返回其他用户资料。/);
+  assert.doesNotMatch(report, /测试角色：|预期行为：|### 步骤 1：/);
+  assert.match(report, /Origin: https\\:\/\/audit\.example\.test/);
+});
+
+test("does not derive a Python replay target from a mismatched Origin", () => {
+  const result = prepareDeveloperDeliveryReport(
+    [
+      "# 用户资料读取异常",
+      "## Burp 复现",
+      "```http",
+      "GET /api/user/profile HTTP/1.1",
+      "Host: audit.example.test",
+      "Origin: https://other.example.test",
+      "```",
+    ].join("\n"),
+  );
+
+  assert.doesNotMatch(result.markdown, /TARGET_URL =/);
+  assert.ok(result.issues.some((issue) => issue.includes("目标地址")));
 });

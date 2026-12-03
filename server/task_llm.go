@@ -617,6 +617,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	if t.AntiHoneypotEnabled {
+		wk.SetTargetHoneypotReporter(s.targetHoneypotSignalReporter(t))
+	}
 	if t.AntiHoneypotEnabled && s.antiHoneypotRunnerAvailable() {
 		wk.SetCommandRunner(s.workerCommandRunner)
 	}

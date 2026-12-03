@@ -72,7 +72,7 @@ type HealthResponse struct {
 	WorkspaceReady         bool `json:"workspace_ready"`
 	// SandboxSupervisor proves the endpoint owns one disposable Runner container
 	// per task. A standalone Runner deliberately leaves this false so it cannot
-	// satisfy the anti-honeypot deployment preflight.
+	// satisfy the 蜜罐识别与规避 deployment preflight.
 	SandboxSupervisor bool `json:"sandbox_supervisor"`
 }
 

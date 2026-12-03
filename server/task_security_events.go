@@ -5,7 +5,7 @@ import (
 	"strconv"
 )
 
-// taskSecurityEvents exposes only the short, classified anti-honeypot audit
+// taskSecurityEvents exposes only the short, classified 蜜罐识别与规避 audit
 // trail. Raw command and target data are intentionally not accepted or emitted
 // by this API.
 func (s *Server) taskSecurityEvents(w http.ResponseWriter, r *http.Request) {

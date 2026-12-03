@@ -273,7 +273,7 @@ func TestRemoteRunnerRequiresHealthyDedicatedEndpoint(t *testing.T) {
 	health.ProtocolVersion = runnerpkg.ProtocolVersion
 	health.SandboxSupervisor = false
 	if err := remote.CheckDedicatedRunner(context.Background()); err == nil || !strings.Contains(err.Error(), "not a Sandbox Supervisor") {
-		t.Fatalf("standalone Runner passed anti-honeypot preflight: %v", err)
+		t.Fatalf("独立 Runner 通过了蜜罐识别与规避预检: %v", err)
 	}
 }
 

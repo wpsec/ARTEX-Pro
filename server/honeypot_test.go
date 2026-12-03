@@ -49,6 +49,6 @@ func TestTripHoneypotLeavesDisabledTaskRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	if engine.IsPaused(task.ID) || ctx.Err() != nil {
-		t.Fatal("disabled anti-honeypot policy altered task execution")
+		t.Fatal("禁用的蜜罐识别与规避策略改变了任务执行")
 	}
 }

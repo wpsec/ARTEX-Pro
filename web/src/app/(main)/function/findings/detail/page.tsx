@@ -405,7 +405,6 @@ function FindingDetailInner() {
             name={finding.name}
             category={finding.vulnclass}
             summary={finding.summary}
-            taskId={finding.task_id}
             findingId={finding.finding_id}
             cvssVector={finding.delivery_report_cvss_vector}
             reportEvidenceVersion={finding.delivery_report_evidence_version}

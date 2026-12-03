@@ -500,7 +500,7 @@ CVSS 4.0：%s  评分待复核
 
 ~~~text
 账号权限和利用前提未验证
-└─ 请求结果和业务影响未验证
+└─ GET /test：请求结果和业务影响未验证
 ~~~
 
 ## 测试过程
@@ -511,7 +511,9 @@ CVSS 4.0：%s  评分待复核
 
 ## Burp 复现
 
-以下请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已发送或验证。
+步骤 1：读取测试资源
+
+目标地址：https://report-fixture.example.test/test
 
 ~~~http
 GET /test HTTP/1.1

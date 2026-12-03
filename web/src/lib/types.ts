@@ -46,7 +46,8 @@ export interface Task {
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
   active_llm_profile_id?: number; // profile used by the next LLM call
-  anti_honeypot_enabled?: boolean; // 创建时固化的反蜜罐执行策略
+  honeypot_avoidance_enabled?: boolean; // 创建时固化的蜜罐识别与规避策略
+  anti_honeypot_enabled?: boolean; // 兼容旧服务端字段
   llm_failover_state?: "default" | "ready" | "chain_exhausted" | string;
   llm_failover_reason?: string;
   source_task_ids?: string[]; // directly related tasks inherited as read-only context
@@ -64,6 +65,37 @@ export interface TaskSecurityEvent {
   severity: "info" | "warning" | "critical";
   detail?: string;
   created_at: string;
+}
+
+// 目标侧风险属于任务上下文，不会写回共享资产。仅记录固定分类，避免在普通任务详情
+// 中二次暴露目标原始响应或执行输出。
+export interface TaskTargetHoneypot {
+  id: number;
+  task_id: number;
+  asset_id: number;
+  intent_id?: number;
+  source: "operator" | "detector";
+  signal: "operator_review" | "deception_fingerprint" | "interaction_trap" | "inconsistent_service";
+  confidence: "low" | "medium" | "high";
+  status: "suspected" | "avoided" | "isolated" | "resolved";
+  block_rule_id?: number;
+  created_at: string;
+  updated_at: string;
+  avoided_at?: string;
+  isolated_at?: string;
+  resolved_at?: string;
+}
+
+export interface TaskTargetHoneypotList {
+  honeypot_avoidance_enabled?: boolean;
+  enabled: boolean;
+  items: TaskTargetHoneypot[];
+}
+
+export interface TaskTargetHoneypotAvoidanceResult {
+  risk: TaskTargetHoneypot;
+  blocked_intents: number[];
+  stopping_intents: number[];
 }
 
 export interface TaskCategory {
@@ -1180,9 +1212,11 @@ export interface Settings {
   // worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction;每 run 读一次,对
   // 之后启动的 run 生效。
   noa_compaction?: boolean;
-  // 反蜜罐是新建任务的默认执行策略；每个任务创建时会固化为独立快照。
+  // 蜜罐识别与规避是新建任务的默认执行策略；每个任务创建时会固化为独立快照。
+  honeypot_avoidance_enabled?: boolean;
+  honeypot_avoidance_runner_available?: boolean;
+  // 兼容旧客户端的字段；新代码应使用 honeypot_avoidance_*。
   anti_honeypot_enabled?: boolean;
-  // 专用 Worker Runner 是否已就绪；仅作为反蜜罐开关的部署状态，不是独立配置项。
   anti_honeypot_runner_available?: boolean;
   // ---- 漏洞 IM 推送（渠道本身是独立资源，见 /api/notify/*，这里只有三项全局配置）----
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血

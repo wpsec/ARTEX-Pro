@@ -43,13 +43,13 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // 实验功能:noa 上下文压缩(默认关)。
   const [noaCompaction, setNoaCompaction] = React.useState(false);
-  const [antiHoneypot, setAntiHoneypot] = React.useState(false);
-  const [antiHoneypotRunnerAvailable, setAntiHoneypotRunnerAvailable] = React.useState(false);
+  const [honeypotAvoidance, setHoneypotAvoidance] = React.useState(false);
+  const [honeypotAvoidanceRunnerAvailable, setHoneypotAvoidanceRunnerAvailable] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
-  const antiHoneypotStatusLabel = (() => {
-    if (antiHoneypot) return "已开启 · 新任务采用反蜜罐策略";
-    if (antiHoneypotRunnerAvailable) return "已关闭 · 新任务采用标准执行策略";
+  const honeypotAvoidanceStatusLabel = (() => {
+    if (honeypotAvoidance) return "已开启 · 新任务采用蜜罐识别与规避策略";
+    if (honeypotAvoidanceRunnerAvailable) return "已关闭 · 新任务采用标准执行策略";
     return "专用 Worker Runner 未就绪，无法开启";
   })();
 
@@ -67,8 +67,8 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
-    setAntiHoneypot(!!s.anti_honeypot_enabled);
-    setAntiHoneypotRunnerAvailable(!!s.anti_honeypot_runner_available);
+    setHoneypotAvoidance(!!(s.honeypot_avoidance_enabled ?? s.anti_honeypot_enabled));
+    setHoneypotAvoidanceRunnerAvailable(!!(s.honeypot_avoidance_runner_available ?? s.anti_honeypot_runner_available));
   }, []);
 
   const saveWorkers = () => {
@@ -172,21 +172,21 @@ export default function SystemSettingsPage() {
       });
   };
 
-  const toggleAntiHoneypot = (v: boolean) => {
-    if (v && !antiHoneypotRunnerAvailable) {
-      toast.error("反蜜罐需要先部署专用 Worker Runner");
+  const toggleHoneypotAvoidance = (v: boolean) => {
+    if (v && !honeypotAvoidanceRunnerAvailable) {
+      toast.error("蜜罐识别与规避需要先部署专用 Worker Runner");
       return;
     }
-    setAntiHoneypot(v);
+    setHoneypotAvoidance(v);
     setSaving(true);
     api
-      .setSettings({ anti_honeypot_enabled: v })
+      .setSettings({ honeypot_avoidance_enabled: v })
       .then((s) => {
         apply(s);
-        toast.success(v ? "已开启反蜜罐（仅影响之后新建的任务）" : "已关闭反蜜罐默认策略");
+        toast.success(v ? "已开启蜜罐识别与规避（仅影响之后新建的任务）" : "已关闭蜜罐识别与规避默认策略");
       })
       .catch((e) => {
-        setAntiHoneypot(!v);
+        setHoneypotAvoidance(!v);
         toast.error(`保存失败：${(e as Error).message}`);
       })
       .finally(() => setSaving(false));
@@ -328,28 +328,28 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <ShieldAlertIcon className="size-4" />
-              反蜜罐
+              蜜罐识别与规避
             </CardTitle>
-            <CardDescription id="anti-honeypot-description">
-              开启后，之后新建的任务会保存反蜜罐执行策略；已创建和正在运行的任务不受影响，不会被重启或替换。
+            <CardDescription id="honeypot-avoidance-description">
+              目标是识别明确的蜜罐线索后，在当前任务内及时规避关联资产、停止继续交互并通知操作员；不承诺反制或绕过目标。之后新建的任务会保存该策略，已创建和正在运行的任务不受影响，不会被重启或替换。
               启用的任务会将 Worker、规划 Agent 和任务主 Agent 的命令、文件操作转入专用 Runner，不暴露后台任务 API；Runner
               上报可信异常时，会中断同任务并行执行、暂停任务并记录脱敏审计。专用 Runner 提供独立 scratch
               与受限文件操作；未纳入 Runner 协议的 MCP 不会在该模式连接，宿主扩展仅保留受任务范围约束的能力。每任务一次性容器和不可绕过的网络策略仍取决于部署层配置，因此会增加启动和执行开销。
               开启开关和创建新任务时都会验证 Sandbox Supervisor 网关身份、Runner 连通性、能力协议版本、非 root 约束、只读根文件系统与 scratch
-              就绪状态；普通 Runner 不能满足反蜜罐前置条件。检查失败时会明确拒绝，不会回退到宿主机执行。
+              就绪状态；普通 Runner 不能满足该策略的前置条件。检查失败时会明确拒绝，不会回退到宿主机执行。
               无论开关状态如何，系统始终最小化目标可见标识，不向目标暴露平台名称、内部任务标识或本地路径。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="anti-honeypot" className="font-normal text-muted-foreground text-sm">
-              {antiHoneypotStatusLabel}
+            <Label htmlFor="honeypot-avoidance" className="font-normal text-muted-foreground text-sm">
+              {honeypotAvoidanceStatusLabel}
             </Label>
             <Switch
-              id="anti-honeypot"
-              aria-describedby="anti-honeypot-description"
-              checked={antiHoneypot}
-              disabled={!loaded || saving || (!antiHoneypotRunnerAvailable && !antiHoneypot)}
-              onCheckedChange={toggleAntiHoneypot}
+              id="honeypot-avoidance"
+              aria-describedby="honeypot-avoidance-description"
+              checked={honeypotAvoidance}
+              disabled={!loaded || saving || (!honeypotAvoidanceRunnerAvailable && !honeypotAvoidance)}
+              onCheckedChange={toggleHoneypotAvoidance}
             />
           </CardContent>
         </Card>

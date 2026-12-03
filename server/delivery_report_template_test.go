@@ -72,10 +72,9 @@ func TestNormalizeStructuredDeliveryTestProcess(t *testing.T) {
 	}, "\r\n")
 	want := strings.Join([]string{
 		"", time, "", marker,
-		"测试角色：部门成员。",
-		"预期行为：待核实。",
-		"实际结果：待核实。",
-		"未验证范围：现有记录无法确认响应包含用户列表。",
+		"验证步骤：待核实。",
+		"验证结果：待核实。",
+		"影响范围与限制：现有记录无法确认响应包含用户列表。",
 		"  文件预览也未核实。", "", "",
 	}, "\r\n")
 	if got := normalizeStructuredDeliveryTestProcess(input); got != want {
@@ -101,8 +100,8 @@ func TestValidateDeliveryReportTemplate(t *testing.T) {
 		{"no title", strings.Replace(valid, "# 测试系统-模块 /test 测试缺陷：测试结果", "测试报告", 1), false},
 		{"duplicate finding name", strings.Replace(valid, "CVSS 4.0：", "漏洞名称：测试系统-模块 /test 测试缺陷\nCVSS 4.0：", 1), false},
 		{"invalid header vector", strings.Replace(valid, vector, "CVSS:4.0/AV:N", 1), false},
-		{"attack chain without tree", strings.Replace(valid, "└─ 请求结果和业务影响未验证", "请求结果和业务影响未验证", 1), false},
-		{"attack chain has multiple roots", strings.Replace(valid, "└─ 请求结果和业务影响未验证", "另一个请求根节点\n└─ 请求结果和业务影响未验证", 1), false},
+		{"attack chain without tree", strings.Replace(valid, "└─ GET /test：请求结果和业务影响未验证", "GET /test：请求结果和业务影响未验证", 1), false},
+		{"attack chain has multiple roots", strings.Replace(valid, "└─ GET /test：请求结果和业务影响未验证", "另一个请求根节点\n└─ GET /test：请求结果和业务影响未验证", 1), false},
 		{"attack chain splits into multiple trees", strings.Replace(valid, "## 测试过程", "```text\n第二个根节点\n└─ 第二个结果\n```\n\n## 测试过程", 1), false},
 		{"packet cannot supply attack chain", strings.Replace(valid, "## 攻击链路", "```http\n## 攻击链路\n```", 1), false},
 		{"comment cannot supply attack chain", strings.Replace(valid, "## 攻击链路", "<!--\n## 攻击链路\n-->", 1), false},
@@ -114,8 +113,18 @@ func TestValidateDeliveryReportTemplate(t *testing.T) {
 		{"missing CVSS score", strings.Replace(valid, " 评分待复核", "", 1), false},
 		{"no forced time or tool ledger", valid, true},
 		{"timestamp wording is not a format gate", strings.Replace(valid, "测试时间：未记录", "测试时间：2026-11-01 10:00:00。协议和工具未记录。", 1), true},
-		{"Burp wording is reviewed as content", strings.Replace(valid, "请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已发送或验证。", "HTTP 工具请求包供授权测试人员使用。", 1), true},
-		{"non-HTTP Burp note", strings.Replace(valid, "```http\nGET /test HTTP/1.1\nHost: report-fixture.example.test\n```", "Burp 不适用：本地命令验证。", 1), true},
+		{"Burp wording is reviewed as content", strings.Replace(valid, "步骤 1：读取测试资源", "HTTP 工具请求供授权测试人员使用。", 1), false},
+		{"Burp request requires a step description", strings.Replace(valid, "步骤 1：读取测试资源\n\n", "", 1), false},
+		{"Burp request requires a target address", strings.Replace(valid, "目标地址：https://report-fixture.example.test/test\n\n", "", 1), false},
+		{"Burp target must match Host", strings.Replace(valid, "Host: report-fixture.example.test", "Host: other.example.test", 1), false},
+		{"Burp credential placeholder is rejected", strings.Replace(valid, "Host: report-fixture.example.test", "Host: report-fixture.example.test\nAuthorization: Bearer <captured JWT>", 1), false},
+		{"Burp literal credential placeholder is rejected", strings.Replace(valid, "Host: report-fixture.example.test", "Host: report-fixture.example.test\nAuthorization: REPLACE_WITH_SESSION_JWT_FROM_AUTHORIZED_ACCOUNT", 1), false},
+		{"Burp business parameter placeholder is rejected", strings.Replace(valid, "Host: report-fixture.example.test\n~~~", "Host: report-fixture.example.test\nContent-Type: application/json\n\n{\"role_id\":\"<自建角色ID>\"}\n~~~", 1), false},
+		{"Burp literal business parameter placeholder is rejected", strings.Replace(valid, "Host: report-fixture.example.test\n~~~", "Host: report-fixture.example.test\nContent-Type: application/json\n\n{\"role_id\":\"REPLACE_WITH_NEW_ROLE_ID\"}\n~~~", 1), false},
+		{"Burp HTTP code block cannot contain multiple requests", strings.Replace(valid, "Host: report-fixture.example.test\n~~~", "Host: report-fixture.example.test\n\nPOST /other HTTP/1.1\nHost: report-fixture.example.test\n~~~", 1), false},
+		{"Burp payload markup is preserved", strings.Replace(valid, "Host: report-fixture.example.test\n~~~", "Host: report-fixture.example.test\nContent-Type: application/json\n\n{\"payload\":\"<svg onload=alert(1)>\"}\n~~~", 1), true},
+		{"attack chain covers every Burp request", strings.Replace(valid, "GET /test：请求结果和业务影响未验证", "GET /other：请求结果和业务影响未验证", 1), false},
+		{"non-HTTP Burp note", strings.Replace(valid, "~~~http\nGET /test HTTP/1.1\nHost: report-fixture.example.test\n~~~", "Burp 不适用：本地命令验证。", 1), true},
 		{"repeated CVSS in body", strings.Replace(valid, "重复请求的实际影响未验证。", "CVSS 4.0："+vector, 1), false},
 		{"risk rationale in body", strings.Replace(valid, "重复请求的实际影响未验证。", "当前材料支持低危判断，重复请求的其他影响未验证。", 1), true},
 		{"SQL remediation quality is reviewed as content", strings.Replace(strings.Replace(valid, "重复请求的实际影响未验证。", "SQL 注入结论待核实。", 1), "现有材料不足以定位具体实现，需结合源码确认修复位置。", "对 name 字段进行输入校验与过滤。", 1), true},
@@ -140,13 +149,59 @@ func TestValidateDeliveryReportTemplate(t *testing.T) {
 	}
 }
 
-func TestValidateDeliveryReportTemplateDoesNotUseTrafficAppendixAsBurpPackage(t *testing.T) {
+func TestValidateDeliveryReportTemplateRequiresDocumentedEncryptionPoC(t *testing.T) {
+	vector := "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
+	report := deliveryReportFixture("重复请求的实际影响未验证。", vector)
+	supplement := strings.Join([]string{
+		"### 加密过程",
+		"",
+		"- 算法与模式：AES-CBC。",
+		"- 密钥材料来源或派生：测试页面运行时配置中记录的派生值。",
+		"- 填充：PKCS#7。",
+		"- 编码顺序：UTF-8 明文 → AES-CBC → Base64。",
+		"",
+		"### PoC 脚本（Python）",
+		"",
+		"```python",
+		"import os",
+		"import socket",
+		"",
+		"def encrypt(value):",
+		"    return value.encode(\"utf-8\")",
+		"",
+		"def select_proxy():",
+		"    proxy_text = os.environ.get(\"BURP_PROXY\", \"http://127.0.0.1:8080\")",
+		"    try:",
+		"        with socket.create_connection((\"127.0.0.1\", 8080), timeout=2):",
+		"            pass",
+		"    except OSError:",
+		"        return None",
+		"    return proxy_text",
+		"",
+		"ciphertext = encrypt(\"fixture\")",
+		"```",
+	}, "\n")
+	report = strings.Replace(report, "~~~\n\n## 修复建议", "~~~\n\n"+supplement+"\n\n## 修复建议", 1)
+	if err := validateDeliveryReportTemplate(report, vector); err != nil {
+		t.Fatalf("documented encryption PoC was rejected: %v", err)
+	}
+	missingProcess := strings.Replace(report, "### 加密过程\n\n", "", 1)
+	if err := validateDeliveryReportTemplate(missingProcess, vector); err == nil {
+		t.Fatal("encryption PoC without its documented process was accepted")
+	}
+	missingEncryptCall := strings.Replace(report, "ciphertext = encrypt(\"fixture\")", "ciphertext = b\"fixture\"", 1)
+	if err := validateDeliveryReportTemplate(missingEncryptCall, vector); err == nil {
+		t.Fatal("encryption PoC without an encryption call was accepted")
+	}
+}
+
+func TestValidateDeliveryReportTemplateDoesNotUseTrafficAppendixAsBurpReproduction(t *testing.T) {
 	vector := "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
 	report := deliveryReportFixture("重复请求的实际影响未验证。", vector)
 	report = strings.Replace(report, "~~~http\nGET /test HTTP/1.1\nHost: report-fixture.example.test\n~~~", "完整请求包待补齐。", 1)
 	report += "\n\n" + deliveryEvidenceAppendixMarker + "\n```http\nGET /from-bound-traffic HTTP/1.1\nHost: traffic.example.test\n```"
 	if err := validateDeliveryReportTemplate(report, vector); err == nil || !strings.Contains(err.Error(), "Burp 复现") {
-		t.Fatalf("traffic appendix unexpectedly satisfied the Burp package requirement: %v", err)
+		t.Fatalf("traffic appendix unexpectedly satisfied the Burp reproduction requirement: %v", err)
 	}
 }
 

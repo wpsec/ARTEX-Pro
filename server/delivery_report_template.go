@@ -2,6 +2,8 @@ package server
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,6 +17,24 @@ var (
 	deliveryNarrativeTerms       = strings.NewReplacer("逐字节完全相同", "完全相同", "逐字节相同", "完全相同", "上传腿", "上传步骤", "证据显示", "")
 	deliveryNarrativeBoilerplate = regexp.MustCompile(`(?:经|通过)(?:本次)?(?:渗透)?测试(?:发现|验证|确认)[，,:：]\s*|(?:证据|测试记录|测试结果|测试|验证结果)(?:显示|表明)[，,:：]\s*|(?:需要注意的是|综上(?:所述)?)[，,:：]\s*`)
 	deliveryFieldLine            = regexp.MustCompile(`^(?:[-*+]\s+)?(?:\*\*)?([^：:*]+)(?:\*\*)?[：:](?:\*\*)?\s*(.*)$`)
+	deliveryBurpTargetLine       = regexp.MustCompile(`^(?:[-*+]\s*)?(?:目标地址|请求地址)[：:]\s*(\S+)\s*$`)
+	deliveryBurpStepLine         = regexp.MustCompile(`^(?:[-*+]\s*)?(?:复现)?步骤\s*\d+[：:]\s*(.+)$`)
+	deliveryPlaceholderTemplate  = regexp.MustCompile(`(?:\{\{[^{}\r\n]+\}\}|\$\{[^{}\r\n]+\})`)
+	deliveryPlaceholderAngle     = regexp.MustCompile(`<([^>\r\n]{1,160})>`)
+	deliveryPlaceholderTerm      = regexp.MustCompile(`(?i)(?:普通用户|管理员|该账号|当前账号|自建|上述|下述|真实|有效|待替换|替换|填写|填入|捕获|会话(?:获取)?|JWT|Token|UID|Base64|AES|SQL|密钥|密码|角色\s*ID|资源\s*ID|用户\s*ID)`)
+	deliveryPlaceholderLiteral   = regexp.MustCompile(`(?i)(?:\breplace(?:[_ -]?with)(?:[_ -][a-z0-9]+)*|\bplaceholder(?:[_ -][a-z0-9]+)*|\bchange[_ -]?me\b|\btodo\b|\bredacted\b|\byour[_ -]?(?:jwt|token|cookie|id|key)\b)`)
+	deliveryHTTPPacketLine       = regexp.MustCompile(`(?mi)^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE)\s+\S+\s+HTTP/\d(?:\.\d)?\s*$`)
+	deliveryPoCProxyFallback     = regexp.MustCompile(`(?is)BURP_PROXY.*127\.0\.0\.1:8080.*except\s+(?:OSError|\([^\n)]*OSError[^\n)]*\)).*return\s+None`)
+	deliveryPoCEncryptFunction   = regexp.MustCompile(`(?im)^\s*def\s+encrypt(?:_|\b)`)
+	deliveryEncryptionAlgorithm  = regexp.MustCompile(`(?im)^\s*(?:[-*+]\s*)?(?:算法(?:与模式)?|加密算法)[：:]\s*\S+`)
+	deliveryEncryptionKeySource  = regexp.MustCompile(`(?im)^\s*(?:[-*+]\s*)?(?:密钥材料(?:来源(?:或派生)?|派生)?|密钥(?:来源(?:或派生)?|派生)?|IV(?:来源(?:或派生)?|派生)?|Nonce(?:来源(?:或派生)?|派生)?)[：:]\s*\S+`)
+	deliveryEncryptionPadding    = regexp.MustCompile(`(?im)^\s*(?:[-*+]\s*)?(?:填充|Padding)[：:]\s*\S+`)
+	deliveryEncryptionEncoding   = regexp.MustCompile(`(?im)^\s*(?:[-*+]\s*)?(?:编码(?:顺序)?|序列化)[：:]\s*\S+`)
+)
+
+const (
+	deliveryEncryptionHeading = "加密过程"
+	deliveryPoCScriptHeading  = "PoC 脚本（Python）"
 )
 
 type deliveryField struct {
@@ -25,14 +45,24 @@ type deliveryField struct {
 var (
 	deliveryDescriptionFields = []deliveryField{{"漏洞现象", "待核实。"}, {"受影响功能", "待核实。"}, {"已确认影响", "待核实。"}, {"触发位置", "待核实。"}, {label: "测试范围"}}
 	deliveryRemediationFields = []deliveryField{{"修复措施", "待补充。"}, {"修复后验收", "待核实。"}}
-	deliveryTestProcessFields = []deliveryField{{"测试角色", "待核实。"}, {"预期行为", "待核实。"}, {"实际结果", "待核实。"}, {label: "未验证范围"}}
+	deliveryTestProcessFields = []deliveryField{{"验证步骤", "待核实。"}, {"验证结果", "待核实。"}, {label: "影响范围与限制"}}
 )
 
 func normalizeStructuredDeliveryTestProcess(body string) string {
-	timeLine, remaining, found := strings.Cut(strings.TrimLeft(body, " \t\r\n"), "\n")
+	trimmed := strings.TrimLeft(body, " \t\r\n")
+	prefix := body[:len(body)-len(trimmed)]
+	timeLine, remaining, found := strings.Cut(trimmed, "\n")
 	if !found || !(strings.HasPrefix(timeLine, "测试时间：") || strings.HasPrefix(timeLine, "测试时间:")) {
 		return body
 	}
+	// 旧草稿的实际结果和结论边界仍有交接价值；测试角色和通用预期则不进入交付正文。
+	remaining = strings.NewReplacer(
+		"\n实际结果：", "\n验证结果：",
+		"\n实际结果:", "\n验证结果：",
+		"\n未验证范围：", "\n影响范围与限制：",
+		"\n未验证范围:", "\n影响范围与限制：",
+	).Replace("\n" + remaining)[1:]
+	body = prefix + timeLine + "\n" + remaining
 	return normalizeStructuredDeliveryFields(body, strings.TrimLeft(remaining, " \t\r\n"), agent.DeliveryReportTestFactsMarker, deliveryTestProcessFields)
 }
 
@@ -491,6 +521,9 @@ func validateDeliveryReportTemplate(report, expectedVector string) error {
 			return
 		}
 		if level == 3 {
+			if sectionIndex >= 0 && sections[sectionIndex] == "Burp 复现" && deliveryBurpSubheadingAllowed(text) {
+				return
+			}
 			problem = "固定章节内不得添加额外子标题：“" + text + "”"
 			return
 		}
@@ -552,10 +585,15 @@ func validateDeliveryReportTemplate(report, expectedVector string) error {
 		burpBody := report[burpBodyStart:burpBodyEnd]
 		burpNotApplicable := strings.Contains(burpBody, "Burp 不适用")
 		if !burpNotApplicable {
-			if _, err := burpReproductionExchangesFromReport(report); err != nil {
-				problem = "“Burp 复现”必须提供可直接导入的完整 HTTP 请求包：" + err.Error()
+			requests, err := validateDeliveryBurpReproduction(report)
+			if err != nil {
+				problem = "“Burp 复现”必须提供完整、可复制的 HTTP 请求：" + err.Error()
+			} else if err := validateDeliveryAttackChainReproduction(report, requests); err != nil {
+				problem = "“攻击链路”必须覆盖 Burp 复现的完整利用顺序：" + err.Error()
+			} else if err := validateDeliveryBurpSupplement(burpBody); err != nil {
+				problem = "“Burp 复现”中的加密说明或 PoC 无法复现：" + err.Error()
 			} else if deliveryBurpClaimsActualSend(burpBody) {
-				problem = "Burp 请求包仅供工程师复现或复测，不得描述为已通过 Burp 发送或验证"
+				problem = "Burp 请求仅供工程师复现或复测，不得描述为已通过 Burp 发送或验证"
 			}
 		}
 	}
@@ -568,13 +606,126 @@ func validateDeliveryReportTemplate(report, expectedVector string) error {
 	return nil
 }
 
-func deliveryBurpHTTPRequestBlockPresent(content string) bool {
-	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+func deliveryBurpSubheadingAllowed(heading string) bool {
+	return heading == deliveryEncryptionHeading || heading == deliveryPoCScriptHeading
+}
+
+func validateDeliveryBurpSupplement(burpBody string) error {
+	sections, err := deliveryBurpSupplementSections(burpBody)
+	if err != nil {
+		return err
+	}
+	encryption, hasEncryption := sections[deliveryEncryptionHeading]
+	poc, hasPoC := sections[deliveryPoCScriptHeading]
+	if hasEncryption && !hasPoC {
+		return fmt.Errorf("记录了加密过程但缺少 Python PoC 脚本")
+	}
+	if hasEncryption {
+		if err := validateDeliveryEncryptionProcess(encryption); err != nil {
+			return err
+		}
+	}
+	if hasPoC {
+		if err := validateDeliveryPoCScript(poc, hasEncryption); err != nil {
+			return err
+		}
+		if script, ok := deliveryPythonCodeBlock(poc); ok && !hasEncryption && deliveryPoCEncryptFunction.MatchString(script) {
+			return fmt.Errorf("PoC 包含加密逻辑但缺少加密过程说明")
+		}
+	}
+	return nil
+}
+
+func deliveryBurpSupplementSections(body string) (map[string]string, error) {
+	sections := make(map[string]string)
+	current := ""
+	lines := make([]string, 0)
+	inFence := false
 	var fence byte
 	fenceLength := 0
-	httpFence := false
-	requestFound := false
-	for _, line := range lines {
+	flush := func() error {
+		if current == "" {
+			return nil
+		}
+		if _, exists := sections[current]; exists {
+			return fmt.Errorf("“%s”只能出现一次", current)
+		}
+		sections[current] = strings.TrimSpace(strings.Join(lines, "\n"))
+		current, lines = "", nil
+		return nil
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if marker, length := deliveryOpeningFence(line); marker != 0 {
+			if !inFence {
+				inFence, fence, fenceLength = true, marker, length
+			} else if marker == fence && length >= fenceLength && strings.TrimSpace(trimmed[length:]) == "" {
+				inFence, fence, fenceLength = false, 0, 0
+			}
+		}
+		if !inFence {
+			level, heading := deliveryMarkdownHeading(line)
+			if level == 3 && deliveryBurpSubheadingAllowed(heading) {
+				if err := flush(); err != nil {
+					return nil, err
+				}
+				current = heading
+				continue
+			}
+		}
+		if current != "" {
+			lines = append(lines, line)
+		}
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return sections, nil
+}
+
+func validateDeliveryEncryptionProcess(process string) error {
+	for _, requirement := range []struct {
+		name  string
+		match *regexp.Regexp
+	}{
+		{"算法与模式", deliveryEncryptionAlgorithm},
+		{"密钥材料来源或派生方式", deliveryEncryptionKeySource},
+		{"填充方式", deliveryEncryptionPadding},
+		{"编码顺序", deliveryEncryptionEncoding},
+	} {
+		if !requirement.match.MatchString(process) {
+			return fmt.Errorf("加密过程缺少%s", requirement.name)
+		}
+	}
+	if deliveryPlaceholderTemplate.MatchString(process) || deliveryPlaceholderLiteral.MatchString(process) || deliveryPlaceholderAngleHasTerm(process) {
+		return fmt.Errorf("加密过程仍含待替换占位符")
+	}
+	return nil
+}
+
+func validateDeliveryPoCScript(poc string, requiresEncryption bool) error {
+	script, ok := deliveryPythonCodeBlock(poc)
+	if !ok || strings.TrimSpace(script) == "" {
+		return fmt.Errorf("缺少完整的 Python 代码块")
+	}
+	if !deliveryPoCProxyFallback.MatchString(script) {
+		return fmt.Errorf("PoC 必须默认使用 http://127.0.0.1:8080，并在 Burp 不可用时直连")
+	}
+	if requiresEncryption && (!deliveryPoCEncryptFunction.MatchString(script) || strings.Count(script, "encrypt(") < 2) {
+		return fmt.Errorf("加密场景的 PoC 必须包含并调用 encrypt 函数")
+	}
+	if deliveryPlaceholderTemplate.MatchString(script) || deliveryPlaceholderLiteral.MatchString(script) || deliveryPlaceholderAngleHasTerm(script) {
+		return fmt.Errorf("PoC 脚本仍含待替换占位符")
+	}
+	return nil
+}
+
+func deliveryPythonCodeBlock(content string) (string, bool) {
+	var fence byte
+	fenceLength := 0
+	python := false
+	lines := make([]string, 0)
+	for _, line := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if fence == 0 {
 			marker, length := deliveryOpeningFence(line)
@@ -582,8 +733,7 @@ func deliveryBurpHTTPRequestBlockPresent(content string) bool {
 				continue
 			}
 			fence, fenceLength = marker, length
-			httpFence = strings.EqualFold(strings.TrimSpace(trimmed[length:]), "http")
-			requestFound = false
+			python = strings.EqualFold(strings.TrimSpace(trimmed[length:]), "python")
 			continue
 		}
 		run := 0
@@ -591,17 +741,204 @@ func deliveryBurpHTTPRequestBlockPresent(content string) bool {
 			run++
 		}
 		if run >= fenceLength && strings.TrimSpace(trimmed[run:]) == "" {
-			if httpFence && requestFound {
-				return true
+			if python {
+				return strings.Join(lines, "\n"), true
 			}
-			fence, fenceLength, httpFence, requestFound = 0, 0, false, false
+			fence, fenceLength, python = 0, 0, false
+			lines = lines[:0]
 			continue
 		}
-		if httpFence && isDeliveryHTTPRequestLine(trimmed) {
-			requestFound = true
+		if python {
+			lines = append(lines, line)
+		}
+	}
+	return "", false
+}
+
+type deliveryBurpRequest struct {
+	Description string
+	Method      string
+	Target      string
+}
+
+func validateDeliveryBurpReproduction(report string) ([]deliveryBurpRequest, error) {
+	lines := strings.Split(strings.ReplaceAll(report, "\r\n", "\n"), "\n")
+	inBurpSection := false
+	var fence byte
+	fenceLength := 0
+	httpFence := false
+	packet := make([]string, 0)
+	targetURL := ""
+	description := ""
+	requests := make([]deliveryBurpRequest, 0)
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if fence != 0 {
+			run := 0
+			for run < len(trimmed) && trimmed[run] == fence {
+				run++
+			}
+			if run >= fenceLength && strings.TrimSpace(trimmed[run:]) == "" {
+				if httpFence {
+					request, err := validateDeliveryBurpHTTPRequest(strings.Join(packet, "\n"), targetURL, description, len(requests)+1)
+					if err != nil {
+						return nil, err
+					}
+					requests = append(requests, request)
+				}
+				fence, fenceLength, httpFence = 0, 0, false
+				packet = packet[:0]
+				targetURL, description = "", ""
+				continue
+			}
+			if httpFence {
+				packet = append(packet, line)
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "## ") {
+			inBurpSection = strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")) == "Burp 复现"
+			continue
+		}
+		if !inBurpSection {
+			continue
+		}
+		if match := deliveryBurpTargetLine.FindStringSubmatch(trimmed); match != nil {
+			targetURL = match[1]
+			continue
+		}
+		if match := deliveryBurpStepLine.FindStringSubmatch(trimmed); match != nil {
+			description = strings.TrimSpace(match[1])
+			continue
+		}
+		marker, length := deliveryOpeningFence(line)
+		if marker == 0 {
+			continue
+		}
+		fence, fenceLength = marker, length
+		httpFence = strings.EqualFold(strings.TrimSpace(trimmed[length:]), "http")
+		packet = packet[:0]
+	}
+	if fence != 0 {
+		return nil, fmt.Errorf("代码块未闭合")
+	}
+	if len(requests) == 0 {
+		return nil, fmt.Errorf("至少包含一段完整 HTTP 请求")
+	}
+	return requests, nil
+}
+
+func validateDeliveryBurpHTTPRequest(packet, targetURL, description string, position int) (deliveryBurpRequest, error) {
+	packet = strings.TrimSuffix(strings.ReplaceAll(packet, "\r\n", "\n"), "\n")
+	if len(deliveryHTTPPacketLine.FindAllStringIndex(packet, -1)) != 1 {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 的 http 代码块只能包含一条 HTTP 请求，请拆分为独立步骤和代码块", position)
+	}
+	head, body, _ := strings.Cut(packet, "\n\n")
+	lines := strings.Split(head, "\n")
+	if len(lines) < 2 {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 缺少完整请求行或 Host 请求头", position)
+	}
+	requestLine := strings.Fields(strings.TrimSpace(lines[0]))
+	if len(requestLine) != 3 || !strings.HasPrefix(strings.ToUpper(requestLine[2]), "HTTP/") || strings.ContainsAny(requestLine[1], "<>") {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 的请求行无效或仍含占位符", position)
+	}
+	if strings.TrimSpace(description) == "" {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 缺少步骤说明", position)
+	}
+	target, err := url.Parse(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(targetURL), `\:`, ":"), `\/`, "/"))
+	if err != nil || target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 缺少可用于生成 PoC 的 HTTP(S) 目标地址", position)
+	}
+	host := ""
+	for _, line := range lines[1:] {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(name) == "" {
+			return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 的请求头格式无效", position)
+		}
+		if deliveryHeaderHasPlaceholder(value) {
+			return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 的请求头仍包含待替换占位符，请保留授权测试中实际捕获的原始值", position)
+		}
+		if strings.EqualFold(strings.TrimSpace(name), "Host") {
+			host = strings.TrimSpace(value)
+		}
+	}
+	if deliveryBodyHasPlaceholder(body) {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 的请求正文仍包含待替换占位符，请保留授权测试中实际捕获的原始值", position)
+	}
+	if host == "" || strings.ContainsAny(host, "<>") {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 缺少可用的 Host 请求头", position)
+	}
+	if !deliveryBurpHostMatchesTarget(host, target) {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 的 Host 与目标地址不一致", position)
+	}
+	if absolute, err := url.Parse(requestLine[1]); err == nil && absolute.IsAbs() && (absolute.Scheme != target.Scheme || !strings.EqualFold(absolute.Host, target.Host)) {
+		return deliveryBurpRequest{}, fmt.Errorf("复现步骤 %d 的请求目标与目标地址不一致", position)
+	}
+	return deliveryBurpRequest{Description: strings.TrimSpace(description), Method: strings.ToUpper(requestLine[0]), Target: requestLine[1]}, nil
+}
+
+func deliveryHeaderHasPlaceholder(value string) bool {
+	return deliveryPlaceholderTemplate.MatchString(value) || deliveryPlaceholderLiteral.MatchString(value) || deliveryPlaceholderAngle.MatchString(value)
+}
+
+func deliveryBodyHasPlaceholder(body string) bool {
+	return deliveryPlaceholderTemplate.MatchString(body) || deliveryPlaceholderLiteral.MatchString(body) || deliveryPlaceholderAngleHasTerm(body)
+}
+
+func deliveryPlaceholderAngleHasTerm(value string) bool {
+	for _, match := range deliveryPlaceholderAngle.FindAllStringSubmatch(value, -1) {
+		if len(match) > 1 && deliveryPlaceholderTerm.MatchString(match[1]) {
+			return true
 		}
 	}
 	return false
+}
+
+func deliveryBurpHostMatchesTarget(host string, target *url.URL) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == strings.ToLower(target.Host) {
+		return true
+	}
+	if target.Port() != "" {
+		return false
+	}
+	defaultPort := "80"
+	if target.Scheme == "https" {
+		defaultPort = "443"
+	}
+	return host == strings.ToLower(net.JoinHostPort(target.Hostname(), defaultPort))
+}
+
+func validateDeliveryAttackChainReproduction(report string, requests []deliveryBurpRequest) error {
+	start, end := -1, len(report)
+	inAttackChain := false
+	walkDeliveryMarkdown(report, func(line string, offset int) {
+		level, title := deliveryMarkdownHeading(line)
+		if level != 2 {
+			return
+		}
+		if inAttackChain && end == len(report) {
+			end = offset
+		}
+		inAttackChain = title == "攻击链路"
+		if inAttackChain {
+			start = offset + len(line)
+		}
+	})
+	if start < 0 || end < start {
+		return fmt.Errorf("缺少攻击链路内容")
+	}
+	chain := strings.ToUpper(report[start:end])
+	searchFrom := 0
+	for index, request := range requests {
+		needle := strings.ToUpper(request.Method + " " + request.Target)
+		position := strings.Index(chain[searchFrom:], needle)
+		if position < 0 {
+			return fmt.Errorf("未包含复现步骤 %d 的 %s", index+1, request.Method+" "+request.Target)
+		}
+		searchFrom += position + len(needle)
+	}
+	return nil
 }
 
 func deliveryCVSSHeaderHasScore(line, prefix, vector string) bool {

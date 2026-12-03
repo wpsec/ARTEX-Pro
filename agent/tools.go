@@ -52,12 +52,13 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
-	findingRecorder FindingRecorder
-	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs              *db.CompanyStore // company store (optional)
-	ts              *db.ExplorationStore
-	worker          string
-	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	findingRecorder        FindingRecorder
+	targetHoneypotReporter TargetHoneypotReporter
+	as                     *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs                     *db.CompanyStore // company store (optional)
+	ts                     *db.ExplorationStore
+	worker                 string
+	taskID                 int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -127,6 +128,13 @@ func (t *ToolSet) SetNotifyGoal(fn func([]string)) { t.notifyGoal = fn }
 // the main-agent chat and cross-task orchestration, so a runtime-added hint fires a
 // planner round announced by name instead of a bare wake.
 func (t *ToolSet) SetNotifyHint(fn func([]string)) { t.notifyHint = fn }
+
+// SetTargetHoneypotReporter enables fixed-category target risk signals for this
+// run. The control plane owns the resulting task-local avoidance; a Worker cannot
+// choose a broader scope, confirm isolation, or resume work.
+func (t *ToolSet) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
+	t.targetHoneypotReporter = fn
+}
 
 // SetResumeTask wires the task-revive callback (see ToolSet.resumeTask). Set only by
 // the main-agent chat, so runtime-added goals can pull a finished task back to running.

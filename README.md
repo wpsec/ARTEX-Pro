@@ -79,7 +79,7 @@ git diff --check
 
 ## 架构与开发文档
 
-ARTEX-Pro 由 Go 控制面、Next.js 前端和 PostgreSQL 组成。Planner/Worker 围绕资产图和探索图推进任务，流量记录、范围规则和拦截审批共同约束执行。反蜜罐模式启用后，Worker 可在任务级非 root Sandbox 中运行，并通过受控出网代理访问授权目标。
+ARTEX-Pro 由 Go 控制面、Next.js 前端和 PostgreSQL 组成。Planner/Worker 围绕资产图和探索图推进任务，流量记录、范围规则和拦截审批共同约束执行。蜜罐识别与规避启用后，Worker 可在任务级非 root Sandbox 中运行；明确的高置信度目标侧蜜罐线索会立即规避关联资产并停止相关工作，中低置信度线索只上报操作员复核，不会尝试反制或绕过目标防护。
 
 开发记录按用途存放：
 
@@ -91,14 +91,14 @@ ARTEX-Pro 由 Go 控制面、Next.js 前端和 PostgreSQL 组成。Planner/Worke
 | `dev_docs/history/` | 已完成或已取代的记录 |
 | `docs/` | 面向使用者的架构与操作文档 |
 
-提交前同步影响到的文档。有关当前反蜜罐 Sandbox 与报告恢复的实现，参见 [0.3.21 架构说明](docs/2026-12-03-0.3.21-架构说明.md)。
+提交前同步影响到的文档。有关当前蜜罐识别与规避 Sandbox 和报告恢复的实现，参见 [0.3.21 架构说明](docs/2026-12-03-0.3.21-架构说明.md)。
 
 ## 分支与提交
 
 在 `artex-dev` 完成功能、测试和评审后，通过 Pull Request 合入 `main`。提交信息使用 `<type>(<scope>): <简体中文主题>`，例如：
 
 ```text
-feat(security): 增加任务级反蜜罐执行边界
+feat(security): 增加任务级蜜罐识别与规避执行边界
 ```
 
 不要提交 `.env`、`config.json`、本地数据库、测试目标、API Key、密码或 Token。对外测试仅限于明确授权的范围。

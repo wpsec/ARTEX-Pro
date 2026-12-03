@@ -39,7 +39,7 @@ type WorkerCommandRunner interface {
 }
 
 // dedicatedWorkerCommandRunner marks a runner that executes outside the control
-// plane host. Anti-honeypot tasks must never silently fall back to host execution.
+// plane host. 蜜罐识别与规避任务绝不能静默回退到控制面的宿主执行。
 type dedicatedWorkerCommandRunner interface {
 	UsesDedicatedWorkerRunner() bool
 }
@@ -52,7 +52,7 @@ func IsDedicatedWorkerCommandRunner(r WorkerCommandRunner) bool {
 }
 
 // TaskCommandRevoker lets the control plane invalidate a remote task boundary
-// immediately after a critical anti-honeypot signal.
+// immediately after a critical 蜜罐识别与规避信号.
 type TaskCommandRevoker interface {
 	RevokeTask(context.Context, int64) error
 }
@@ -69,7 +69,7 @@ type TaskHTTPExecutor interface {
 }
 
 // DedicatedWorkerRunnerHealthChecker verifies that a dedicated Runner remains
-// eligible for anti-honeypot tasks without exposing its control-plane state.
+// eligible for 蜜罐识别与规避任务 without exposing its control-plane state.
 type DedicatedWorkerRunnerHealthChecker interface {
 	CheckDedicatedRunner(context.Context) error
 }
@@ -101,7 +101,7 @@ func runnerUsesIsolatedWorkspace(r WorkerCommandRunner) bool {
 }
 
 // DirectWorkerCommandRunner preserves the existing in-process Bash behavior.
-// It is the compatibility default for tasks created without anti-honeypot mode.
+// It is the compatibility default for tasks created without 蜜罐识别与规避策略.
 type DirectWorkerCommandRunner struct{}
 
 func (DirectWorkerCommandRunner) BashTool(WorkerCommandRun) actool.CoreTool    { return actool.NewBash() }
@@ -110,7 +110,7 @@ func (DirectWorkerCommandRunner) BashEnv(run WorkerCommandRun) []string {
 	return proxyEnv(run.ProxyAddr, run.ProxyCACert)
 }
 
-// HardenedHostWorkerCommandRunner is an interim boundary used by anti-honeypot
+// HardenedHostWorkerCommandRunner is an interim boundary used by 蜜罐识别与规避
 // tasks before an operator deploys a disposable-container Runner. It removes
 // inherited environment variables and exposes no background-task API, but it is
 // still a host process and therefore must not be represented as full isolation.
@@ -122,7 +122,7 @@ func (HardenedHostWorkerCommandRunner) FileTools(WorkerCommandRun) []actool.Core
 func (HardenedHostWorkerCommandRunner) BashTool(run WorkerCommandRun) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name:        "Bash",
-		Description: "在任务专属工作目录中执行前台 shell 命令。反蜜罐模式下命令使用最小环境，不继承控制面环境变量，也不提供后台任务 API。",
+		Description: "在任务专属工作目录中执行前台 shell 命令。蜜罐识别与规避模式下命令使用最小环境，不继承控制面环境变量，也不提供后台任务 API。",
 		Prompt:      "命令仅在当前任务工作目录中以前台方式执行。不要试图读取宿主环境、控制面凭据或绕过任务授权范围。",
 		Schema: map[string]any{
 			"type": "object",

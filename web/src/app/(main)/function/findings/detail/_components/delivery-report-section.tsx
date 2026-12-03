@@ -1,5 +1,4 @@
 import { CopyButton } from "@/components/copy-button";
-import { BurpPackageDownloadButton } from "@/components/burp-package-download-button";
 import { Markdown } from "@/components/markdown";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -10,7 +9,6 @@ export function DeliveryReportSection({
   name,
   category,
   summary,
-  taskId,
   findingId,
   cvssVector,
   reportEvidenceVersion,
@@ -22,7 +20,6 @@ export function DeliveryReportSection({
   name?: string;
   category?: string;
   summary?: string;
-  taskId?: string;
   findingId?: string;
   cvssVector?: string;
   reportEvidenceVersion?: number;
@@ -30,11 +27,7 @@ export function DeliveryReportSection({
   stale?: boolean;
   hasDetailedReport: boolean;
 }) {
-  const {
-    markdown: report,
-    issues,
-    hasBurpReproductionRequests,
-  } = prepareDeveloperDeliveryReport(content ?? "", {
+  const { markdown: report, issues } = prepareDeveloperDeliveryReport(content ?? "", {
     name,
     category,
     summary,
@@ -45,8 +38,8 @@ export function DeliveryReportSection({
     hasDetailedReport,
     stale,
   });
-  const reviewNotice = issues.length ? `报告草稿：${issues.join("、")}。` : "";
-  const copyText = reviewNotice ? `> ${reviewNotice}\n\n${report}` : report;
+  const checkNotice = issues.length ? `交付检查提示：${issues.join("、")}。` : "";
+  const copyText = report;
 
   return (
     <Card>
@@ -54,18 +47,15 @@ export function DeliveryReportSection({
         <CardHeader className="flex-row flex-wrap items-center justify-start gap-2">
           <CopyButton
             text={copyText}
-            label={reviewNotice ? "复制报告草稿" : "复制交付报告"}
-            successMessage={reviewNotice ? "已复制报告草稿" : "已复制交付报告"}
+            label="复制交付报告"
+            successMessage="已复制交付报告"
           />
-          {taskId && findingId && hasBurpReproductionRequests ? (
-            <BurpPackageDownloadButton taskId={taskId} findingId={findingId} />
-          ) : null}
         </CardHeader>
       ) : null}
       <CardContent className="space-y-3">
-        {report && reviewNotice ? (
+        {report && checkNotice ? (
           <Alert>
-            <AlertDescription>{reviewNotice}</AlertDescription>
+            <AlertDescription>{checkNotice}</AlertDescription>
           </Alert>
         ) : null}
         {report ? (

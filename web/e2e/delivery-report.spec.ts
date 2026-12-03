@@ -407,7 +407,7 @@ test("finding detail previews and copies the same developer report", async ({ co
   await expect(page.getByText(/src\/server\/records\.ts:42/)).toBeVisible();
   await expect(page.getByText("修复后验证", { exact: true })).toBeVisible();
   await expect(page.getByText("没有权限的用户应被拒绝。")).toBeVisible();
-  for (const heading of ["漏洞描述", "测试过程", "Burp 复现包", "攻击链路", "复现脚本（Python）", "修复建议"]) {
+  for (const heading of ["漏洞描述", "测试过程", "Burp 复现包", "攻击链路", "PoC 脚本（Python）", "修复建议"]) {
     await expect(page.getByText(heading, { exact: true })).toBeVisible();
   }
   await expect(page.getByText(/首轮上传腿/)).toHaveCount(0);
@@ -432,7 +432,7 @@ test("finding detail previews and copies the same developer report", async ({ co
   expect(copied).toContain("src/server/records.ts:42");
   expect(copied).toContain("没有权限的用户应被拒绝。");
   expect(copied).toMatch(
-    /### Burp 复现包\n[\s\S]*```http\nGET \/api\/records\/42 HTTP\/1\.1[\s\S]*### 攻击链路\n[\s\S]*### 复现脚本（Python）\n[\s\S]*TARGET_URL = "http:\/\/app\.example\/api\/records\/42"[\s\S]*## 修复建议/,
+    /### Burp 复现包\n[\s\S]*```http\nGET \/api\/records\/42 HTTP\/1\.1[\s\S]*### 攻击链路\n[\s\S]*### PoC 脚本（Python）\n[\s\S]*TARGET_URL = "http:\/\/app\.example\/api\/records\/42"[\s\S]*## 修复建议/,
   );
   expect(copied).not.toMatch(/首轮上传腿|seq/);
   expect(copied).not.toContain("CVSS-B");
@@ -442,11 +442,11 @@ test("finding detail previews and copies the same developer report", async ({ co
   reportStale = true;
   await page.reload();
   await page.getByRole("tab", { name: "交付报告" }).click();
-  await expect(page.getByText("报告草稿：测试记录有更新，交付前请核对报告。")).toBeVisible();
-  await page.getByRole("button", { name: "复制报告草稿" }).click();
+  await expect(page.getByText("交付检查提示：测试记录有更新，交付前请核对报告。")).toBeVisible();
+  await page.getByRole("button", { name: "复制交付报告" }).click();
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
-    .toMatch(/^> 报告草稿：测试记录有更新，交付前请核对报告。\n\n/);
+    .not.toMatch(/^> 报告草稿：/);
   expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("页面加载时的附件证据版本：2。");
   await page.getByRole("tab", { name: "概览" }).click();
   await expect(page.getByText("详细报告原文保持不变。")).toBeVisible();
@@ -455,7 +455,7 @@ test("finding detail previews and copies the same developer report", async ({ co
   reportHasAppendix = false;
   await page.reload();
   await page.getByRole("tab", { name: "交付报告" }).click();
-  await expect(page.getByText("报告草稿：缺少完整原始 HTTP 请求报文。")).toBeVisible();
-  await expect(page.getByRole("button", { name: "复制交付报告" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "复制报告草稿" })).toBeEnabled();
+  await expect(page.getByText("交付检查提示：Burp 复现章节缺少完整原始 HTTP 请求报文。")).toBeVisible();
+  await expect(page.getByRole("button", { name: "复制交付报告" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "复制报告草稿" })).toHaveCount(0);
 });

@@ -1221,9 +1221,9 @@ const TaskRow = React.memo(function TaskRow({
           <TaskNameEditor task={task} onRename={onRename} />
           {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
-          {task.anti_honeypot_enabled && (
-            <Badge variant="outline" className="shrink-0" title="反蜜罐任务策略快照">
-              反蜜罐
+		  {(task.honeypot_avoidance_enabled ?? task.anti_honeypot_enabled) && (
+            <Badge variant="outline" className="shrink-0" title="蜜罐识别与规避任务策略快照">
+			  蜜罐识别与规避
             </Badge>
           )}
         </div>

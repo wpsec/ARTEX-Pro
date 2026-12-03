@@ -41,6 +41,7 @@ import type {
   TaskNode,
   TaskScopeRow,
   TaskSecurityEvent,
+  TaskTargetHoneypot,
 } from "@/lib/types";
 
 // 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
@@ -118,20 +119,21 @@ function securitySeverityLabel(severity: TaskSecurityEvent["severity"]): string 
 }
 
 function TaskSecurityEventsCard({ events }: { events: TaskSecurityEvent[] }) {
+  const environmentEvents = events.filter((event) => event.source !== "target_asset");
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
-          <ShieldAlertIcon className="size-4 text-amber-500" /> 反蜜罐安全事件
+          <ShieldAlertIcon className="size-4 text-amber-500" /> 执行环境反制事件
           <span className="font-normal text-muted-foreground text-xs">（仅分类标签与脱敏详情）</span>
         </CardTitle>
       </CardHeader>
       <CardContent>
-        {events.length === 0 ? (
+        {environmentEvents.length === 0 ? (
           <p className="text-muted-foreground text-sm">尚未记录环境异常或熔断事件。</p>
         ) : (
           <div className="flex flex-col gap-2">
-            {events.map((event) => (
+            {environmentEvents.map((event) => (
               <div
                 key={event.id}
                 className="flex flex-wrap items-start gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm"
@@ -156,6 +158,72 @@ function TaskSecurityEventsCard({ events }: { events: TaskSecurityEvent[] }) {
                 {event.detail && <p className="basis-full break-words text-muted-foreground text-xs">{event.detail}</p>}
               </div>
             ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+const TARGET_HONEYPOT_SIGNAL_LABELS: Record<TaskTargetHoneypot["signal"], string> = {
+  operator_review: "操作员复核",
+  deception_fingerprint: "诱饵指纹",
+  interaction_trap: "交互陷阱",
+  inconsistent_service: "服务行为不一致",
+};
+
+const TARGET_HONEYPOT_SOURCE_LABELS: Record<TaskTargetHoneypot["source"], string> = {
+  operator: "操作员登记",
+  detector: "自动线索",
+};
+
+function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
+  if (risk.status === "avoided") {
+    if (risk.source === "detector" && risk.confidence === "high") {
+      return { label: "自动规避", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
+    }
+    return { label: "已规避", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  }
+  if (risk.status === "isolated") {
+    return { label: "已隔离", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
+  }
+  if (risk.status === "resolved") {
+    return { label: "已解除", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
+  }
+  return { label: "待复核", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+}
+
+function TaskTargetHoneypotsCard({ risks }: { risks: TaskTargetHoneypot[] }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <ShieldAlertIcon className="size-4 text-amber-500" /> 蜜罐识别与规避
+          <span className="font-normal text-muted-foreground text-xs">（仅影响当前任务资产）</span>
+        </CardTitle>
+        <CardDescription>明确的高置信度自动线索会立即规避当前任务资产；中低置信度仅上报待复核。</CardDescription>
+      </CardHeader>
+      <CardContent>
+        {risks.length === 0 ? (
+          <p className="text-muted-foreground text-sm">尚未登记目标侧风险线索。</p>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {risks.map((risk) => {
+              const status = targetHoneypotStatus(risk);
+              return (
+                <div key={risk.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm">
+                  <span className={status.className}>{status.label}</span>
+                  <span className="font-mono text-xs">资产 #{risk.asset_id}</span>
+                  <span className="text-muted-foreground text-xs">{TARGET_HONEYPOT_SOURCE_LABELS[risk.source]}</span>
+                  <span className="text-muted-foreground text-xs">{TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]}</span>
+                  <span className="text-muted-foreground text-xs">置信度：{risk.confidence}</span>
+                  {risk.intent_id != null && <span className="text-muted-foreground text-xs">意图 #{risk.intent_id}</span>}
+                  <time className="ml-auto text-muted-foreground text-xs" dateTime={risk.updated_at}>
+                    {securityEventTime(risk.updated_at)}
+                  </time>
+                </div>
+              );
+            })}
           </div>
         )}
       </CardContent>
@@ -240,6 +308,7 @@ function ExpandableTaskText({ text }: { text: string }) {
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
   const [securityEvents, setSecurityEvents] = React.useState<TaskSecurityEvent[]>([]);
+  const [targetHoneypots, setTargetHoneypots] = React.useState<TaskTargetHoneypot[]>([]);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
@@ -490,12 +559,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       if (loading) return;
       loading = true;
       try {
-        const [taskResp, statsResp, intentsResp, findingsResp, securityEventsResp] = await Promise.all([
+        const [taskResp, statsResp, intentsResp, findingsResp, securityEventsResp, targetHoneypotsResp] = await Promise.all([
           api.task(taskId),
           api.stats(taskId),
           api.intents(taskId),
           api.findings(taskId),
           api.taskSecurityEvents(taskId).catch(() => null),
+          api.taskTargetHoneypots(taskId).catch(() => null),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -515,6 +585,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setIntents(intentsResp);
         setFindings(findingsResp);
         if (securityEventsResp) setSecurityEvents(securityEventsResp);
+        if (targetHoneypotsResp) setTargetHoneypots(targetHoneypotsResp.items);
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
@@ -587,7 +658,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
         </CardContent>
       </Card>
-      {(task?.anti_honeypot_enabled || securityEvents.length > 0) && <TaskSecurityEventsCard events={securityEvents} />}
+	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || securityEvents.some((event) => event.source !== "target_asset")) && (
+        <TaskSecurityEventsCard events={securityEvents} />
+      )}
+	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || targetHoneypots.length > 0) && <TaskTargetHoneypotsCard risks={targetHoneypots} />}
       {/* 目标管理：查看/新增/修改/删除本任务的探索目标。新增与修改会通知规划者并复活任务，
           删除仅通知规划者（不复活）。目标 = 最终可交付/可核验的结果，不是攻击步骤或侦察动作。 */}
       <Card>

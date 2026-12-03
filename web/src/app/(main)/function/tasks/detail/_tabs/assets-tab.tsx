@@ -14,6 +14,8 @@ import {
   NetworkIcon,
   PlusIcon,
   SearchIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
   SmartphoneIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -43,7 +45,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
-import type { Asset, CyberspaceTaskEvidence, NewAssetType } from "@/lib/types";
+import type { Asset, CyberspaceTaskEvidence, NewAssetType, TaskTargetHoneypot } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { CyberspaceCandidates } from "./cyberspace-candidates";
@@ -366,8 +368,20 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [selectedEvidence, setSelectedEvidence] = React.useState<string[]>([]);
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
+	const [honeypotAvoidanceEnabled, setHoneypotAvoidanceEnabled] = React.useState(false);
+  const [targetHoneypots, setTargetHoneypots] = React.useState<TaskTargetHoneypot[]>([]);
+  const [riskTarget, setRiskTarget] = React.useState<Asset | null>(null);
+  const [riskSignal, setRiskSignal] = React.useState<TaskTargetHoneypot["signal"]>("operator_review");
+  const [riskConfidence, setRiskConfidence] = React.useState<TaskTargetHoneypot["confidence"]>("medium");
+  const [riskSaving, setRiskSaving] = React.useState(false);
+  const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [isolating, setIsolating] = React.useState(false);
   const assetsRequestRef = React.useRef(0);
   const dslMode = query.trim() !== "";
+  const targetHoneypotByAsset = React.useMemo(
+    () => new Map(targetHoneypots.map((risk) => [risk.asset_id, risk])),
+    [targetHoneypots],
+  );
 
   React.useEffect(() => {
     setPage(0);
@@ -397,16 +411,21 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       try {
         // The search always stays within this task's assets: taskAssets and
         // searchTaskAssets both pin task_id server-side.
-        const [current, nextCounts] = await Promise.all([
+        const [current, nextCounts, targetHoneypotResp] = await Promise.all([
           dsl
             ? api.searchTaskAssets(taskId, dsl, tab, size, page * size)
             : api.taskAssets(taskId, tab, size, page * size),
           api.assetCounts(taskId),
+          api.taskTargetHoneypots(taskId).catch(() => null),
         ]);
         if (!active || assetsRequestRef.current !== request) return;
         setRows(current.assets);
         setTotal(current.total);
         setCounts(nextCounts ?? {});
+        if (targetHoneypotResp) {
+		  setHoneypotAvoidanceEnabled(targetHoneypotResp.enabled);
+          setTargetHoneypots(targetHoneypotResp.items);
+        }
         setDslError("");
       } catch (reason) {
         if (!active || assetsRequestRef.current !== request) return;
@@ -444,6 +463,55 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     setLoaded(false);
     setRefreshKey((current) => current + 1);
   }, []);
+
+  const reportTargetHoneypot = async () => {
+    if (!riskTarget) return;
+    setRiskSaving(true);
+    try {
+      const result = await api.reportTaskTargetHoneypot(taskId, {
+        asset_id: riskTarget.id,
+        signal: riskSignal,
+        confidence: riskConfidence,
+      });
+      const stopped = result.stopping_intents.length;
+      const blocked = result.blocked_intents.length;
+      toast.success(
+        `已登记并规避疑似蜜罐目标${stopped ? `，已停止 ${stopped} 个执行中的意图` : ""}${blocked ? `，已阻断 ${blocked} 个待执行意图` : ""}`,
+      );
+      setRiskTarget(null);
+      refresh();
+    } catch (reason) {
+      toast.error(`登记失败：${String((reason as Error)?.message ?? reason)}`);
+    } finally {
+      setRiskSaving(false);
+    }
+  };
+
+  const isolateTargetHoneypot = async () => {
+    if (!isolateRisk) return;
+    setIsolating(true);
+    try {
+      const result = await api.isolateTaskTargetHoneypot(taskId, isolateRisk.id);
+      const affected = result.blocked_intents.length + result.stopping_intents.length;
+      toast.success(affected > 0 ? `已隔离目标并停止 ${affected} 个关联意图` : "已隔离目标资产");
+      setIsolateRisk(null);
+      refresh();
+    } catch (reason) {
+      toast.error(`隔离失败：${String((reason as Error)?.message ?? reason)}`);
+    } finally {
+      setIsolating(false);
+    }
+  };
+
+  const resolveTargetHoneypot = async (risk: TaskTargetHoneypot) => {
+    try {
+      await api.resolveTaskTargetHoneypot(taskId, risk.id);
+      toast.success(`已解除该资产的任务内${risk.status === "avoided" ? "规避" : "隔离"}；关联意图不会自动重跑`);
+      refresh();
+    } catch (reason) {
+      toast.error(`解除隔离失败：${String((reason as Error)?.message ?? reason)}`);
+    }
+  };
 
   const remove = async () => {
     if (!removeTarget) return;
@@ -483,9 +551,86 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       >
         <SearchIcon />
       </Button>
+      {targetHoneypotActions(asset)}
       {removeButton(asset)}
     </div>
   );
+
+  function targetHoneypotActions(asset: Asset) {
+	if (!honeypotAvoidanceEnabled) return null;
+    const risk = targetHoneypotByAsset.get(asset.id);
+    if (!risk || risk.status === "resolved") {
+      return (
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={() => setRiskTarget(asset)}
+          aria-label={`将资产 ${assetLabel(asset)} 标记为疑似蜜罐`}
+          title="标记为疑似蜜罐"
+        >
+          <ShieldAlertIcon className="text-amber-500" />
+        </Button>
+      );
+    }
+    if (risk.status === "isolated") {
+      return (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="gap-1 px-2 text-red-600 hover:text-red-700 dark:text-red-400"
+          onClick={() => void resolveTargetHoneypot(risk)}
+          title="解除任务内隔离"
+        >
+          <ShieldCheckIcon className="size-3.5" /> 已隔离
+        </Button>
+      );
+    }
+    if (risk.status === "avoided") {
+      const automaticallyAvoided = risk.source === "detector" && risk.confidence === "high";
+      return (
+        <>
+          {automaticallyAvoided ? (
+            <span
+              className="inline-flex h-8 items-center gap-1 px-2 text-red-600 text-sm dark:text-red-400"
+              title="明确蜜罐已自动规避，无需人工确认"
+            >
+              <ShieldCheckIcon className="size-3.5" /> 已自动规避
+            </span>
+          ) : (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="gap-1 px-2 text-amber-700 hover:text-amber-800 dark:text-amber-300"
+              onClick={() => setIsolateRisk(risk)}
+              title="确认隔离已规避目标"
+            >
+              <ShieldAlertIcon className="size-3.5" /> 已规避
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => void resolveTargetHoneypot(risk)}
+            aria-label={`解除资产 ${assetLabel(asset)} 的自动规避`}
+            title="解除自动规避"
+          >
+            <ShieldCheckIcon className="text-amber-600 dark:text-amber-400" />
+          </Button>
+        </>
+      );
+    }
+    return (
+      <Button
+        variant="ghost"
+        size="sm"
+        className="gap-1 px-2 text-amber-700 hover:text-amber-800 dark:text-amber-300"
+        onClick={() => setIsolateRisk(risk)}
+        title="确认隔离目标资产"
+      >
+        <ShieldAlertIcon className="size-3.5" /> 待复核
+      </Button>
+    );
+  }
 
   function addEvidence(item: CyberspaceTaskEvidence) {
     setSelectedEvidence((ids) =>
@@ -623,7 +768,12 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-28">
+                  <div className="flex w-max items-center">
+                    {targetHoneypotActions(asset)}
+                    {removeButton(asset)}
+                  </div>
+                </TableCell>
               </TableRow>
             ))}
           </AssetCard>
@@ -681,7 +831,12 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                   <TableCell>
                     <SourceCell asset={asset} />
                   </TableCell>
-                  <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                  <TableCell className="w-28">
+                    <div className="flex w-max items-center">
+                      {targetHoneypotActions(asset)}
+                      {removeButton(asset)}
+                    </div>
+                  </TableCell>
                 </TableRow>
               );
             })}
@@ -710,12 +865,77 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-28">
+                  <div className="flex w-max items-center">
+                    {targetHoneypotActions(asset)}
+                    {removeButton(asset)}
+                  </div>
+                </TableCell>
               </TableRow>
             ))}
           </AssetCard>
         </TabsContent>
       </Tabs>
+
+      <Sheet open={Boolean(riskTarget)} onOpenChange={(open) => !open && !riskSaving && setRiskTarget(null)}>
+        <SheetContent className="w-full sm:max-w-lg">
+          <SheetHeader>
+            <SheetTitle>登记疑似蜜罐目标</SheetTitle>
+            <SheetDescription className="[overflow-wrap:anywhere]">
+              {riskTarget
+                ? `为“${assetLabel(riskTarget)}”登记固定分类线索。提交后系统会立即在当前任务内规避该资产、阻断关联意图并停止关联执行，避免继续消耗 Token；你仍可随后确认隔离或解除规避。`
+                : "登记固定分类线索。"}
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex flex-1 flex-col gap-5 px-4">
+            <div className="flex flex-col gap-2 font-medium text-sm">
+              <span>信号类别</span>
+              <Select
+                value={riskSignal}
+                onValueChange={(value) => setRiskSignal(value as TaskTargetHoneypot["signal"])}
+              >
+                <SelectTrigger aria-label="信号类别">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="operator_review">操作员复核</SelectItem>
+                  <SelectItem value="deception_fingerprint">诱饵指纹</SelectItem>
+                  <SelectItem value="interaction_trap">交互陷阱</SelectItem>
+                  <SelectItem value="inconsistent_service">服务行为不一致</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex flex-col gap-2 font-medium text-sm">
+              <span>置信度</span>
+              <Select
+                value={riskConfidence}
+                onValueChange={(value) => setRiskConfidence(value as TaskTargetHoneypot["confidence"])}
+              >
+                <SelectTrigger aria-label="置信度">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="low">低</SelectItem>
+                  <SelectItem value="medium">中</SelectItem>
+                  <SelectItem value="high">高</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <p className="text-muted-foreground text-xs">
+              不在此处录入目标响应、命令输出或自由文本证据；这些信息应继续使用既有证据流程保存。
+            </p>
+          </div>
+          <SheetFooter>
+            <Button variant="outline" onClick={() => setRiskTarget(null)} disabled={riskSaving}>
+              取消
+            </Button>
+            <Button onClick={() => void reportTargetHoneypot()} disabled={riskSaving || !riskTarget}>
+              {riskSaving ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
+              {riskSaving ? "规避中" : "登记并规避"}
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
 
       <AddTaskAssetsSheet onAttached={refresh} onOpenChange={setAddOpen} open={addOpen} taskId={taskId} />
       {previewAsset && (
@@ -774,6 +994,32 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             >
               {removing ? <Spinner data-icon="inline-start" /> : <Trash2Icon data-icon="inline-start" />}
               {removing ? "移出中" : "确认移出"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={Boolean(isolateRisk)} onOpenChange={(open) => !open && !isolating && setIsolateRisk(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认隔离疑似蜜罐目标？</AlertDialogTitle>
+            <AlertDialogDescription>
+              该资产已先被任务内规避。确认后会保留精确拦截规则，并停止直接关联该资产的开放或运行中
+              Intent。其他资产与其他任务不会暂停；解除规避或隔离后也不会自动重跑这些 Intent。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isolating}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={isolating}
+              onClick={(event) => {
+                event.preventDefault();
+                void isolateTargetHoneypot();
+              }}
+            >
+              {isolating ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
+              {isolating ? "隔离中" : "确认隔离"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

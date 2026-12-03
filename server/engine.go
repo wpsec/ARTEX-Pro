@@ -907,6 +907,31 @@ func (e *Engine) KillWork(intentID int64) error {
 	return nil
 }
 
+func (e *Engine) stopWorkForTargetHoneypot(intentID int64, cause error) error {
+	e.workMu.Lock()
+	run := e.work[intentID]
+	e.workMu.Unlock()
+	if run == nil {
+		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或尚未启动）", intentID)
+	}
+	run.cancel(cause)
+	return nil
+}
+
+// StopWorkForTargetHoneypotAvoidance ends only work directly associated with an
+// automatically detected target risk. It is intentionally task-local so unrelated
+// assets do not lose test coverage.
+func (e *Engine) StopWorkForTargetHoneypotAvoidance(intentID int64) error {
+	return e.stopWorkForTargetHoneypot(intentID, agent.AbortWorkTargetHoneypotAvoided)
+}
+
+// StopWorkForTargetHoneypotIsolation ends only work directly associated with an
+// operator-confirmed target risk. Unlike runner integrity events, it must not stop
+// unrelated assets in the same task.
+func (e *Engine) StopWorkForTargetHoneypotIsolation(intentID int64) error {
+	return e.stopWorkForTargetHoneypot(intentID, agent.AbortWorkTargetHoneypotIsolated)
+}
+
 // Broadcaster exposes the engine's live activity pub/sub (used by the SSE handler).
 func (e *Engine) Broadcaster() *Broadcaster { return e.bc }
 
@@ -1279,6 +1304,20 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
 	hasChatMessage := message != ""
+	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if wTaskID > 0 && e.m != nil && e.m.PG() != nil {
+		avoided, err := e.m.PG().TaskTargetHoneypotIntentAvoided(wTaskID, intent.ID)
+		if err != nil {
+			log.Printf("[honeypot-avoidance] task %s intent #%d 读取资产规避状态失败: %v", t.ID, intent.ID, err)
+		} else if avoided {
+			if err := transitionIntentStateWithReason(t.Store, intent.ID, "running", "blocked", db.IntentBlockedTargetHoneypot); err != nil {
+				log.Printf("[honeypot-avoidance] task %s intent #%d 规避状态落库失败: %v", t.ID, intent.ID, err)
+			}
+			e.touch(t.ID)
+			t.Notify()
+			return true
+		}
+	}
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
@@ -1317,7 +1356,6 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		limit:  e.emptyTurnNudgeLimit(),
 		label:  label,
 	}
-	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	if e.m != nil && e.m.assets != nil && wTaskID > 0 {
 		selected, selectErr := e.m.assets.HasTaskCyberspaceSearchSelection(workCtx, wTaskID)
 		authorized, authorizationErr := e.m.assets.HasTaskCyberspaceAuthorization(workCtx, wTaskID)
@@ -1471,6 +1509,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
+		return true
+	}
+	if errors.Is(workCause, agent.AbortWorkTargetHoneypotAvoided) || errors.Is(workCause, agent.AbortWorkTargetHoneypotIsolated) {
+		if err := transitionIntentStateWithReason(t.Store, intent.ID, "running", "blocked", db.IntentBlockedTargetHoneypot); err != nil {
+			log.Printf("[honeypot-avoidance] task %s intent #%d 规避状态落库失败: %v", t.ID, intent.ID, err)
+		}
+		log.Printf("[target-honeypot] task %s intent #%d 已因目标资产隔离停止(blocked)", t.ID, intent.ID)
+		e.touch(t.ID)
+		t.Notify()
 		return true
 	}
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).

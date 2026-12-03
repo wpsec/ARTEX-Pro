@@ -38,6 +38,10 @@ CVSS 4.0：CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:N/VI:L/VA:N/SC:N/SI:N/SA:N  评�
 
 离线合成请求样例，不能直接发送到真实目标。以下请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已通过 Burp 发送或验证。
 
+步骤 1：并发提交相同业务编号
+
+目标地址：https://report-eval.invalid/api/registrations
+
 ```http
 POST /api/registrations HTTP/1.1
 Host: report-eval.invalid

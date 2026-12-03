@@ -173,6 +173,14 @@ func TestTaskDTOUsesEmptyArrays(t *testing.T) {
 	}
 }
 
+func TestTaskDTOExposesHoneypotAvoidanceCompatibilityAlias(t *testing.T) {
+	t.Parallel()
+	dto := taskDTO(&Task{ID: "7", AntiHoneypotEnabled: true}, "created")
+	if !dto.HoneypotAvoidance || !dto.AntiHoneypotEnabled {
+		t.Fatalf("蜜罐识别与规避字段不一致: new=%t legacy=%t", dto.HoneypotAvoidance, dto.AntiHoneypotEnabled)
+	}
+}
+
 func TestApplyTaskArchiveBlocker(t *testing.T) {
 	t.Parallel()
 	dto := taskDTO(&Task{ID: "7"}, "paused")
@@ -649,11 +657,11 @@ func TestTaskRuntimeAvailableAntiHoneypotRequiresDedicatedRunner(t *testing.T) {
 	task := &Task{ID: "7", AntiHoneypotEnabled: true}
 	s := &Server{m: &Manager{}, workerCommandRunner: agent.HardenedHostWorkerCommandRunner{}, llmOn: true, llmProv: &scriptedLLMProvider{}}
 	if s.taskRuntimeAvailable(task, "worker") {
-		t.Fatal("anti-honeypot task must not run on the control-plane host")
+		t.Fatal("蜜罐识别与规避任务不得在控制面宿主执行")
 	}
 	s.workerCommandRunner = &agent.RemoteWorkerCommandRunner{}
 	if !s.taskRuntimeAvailable(task, "worker") {
-		t.Fatal("anti-honeypot task with dedicated runner and provider must be runnable")
+		t.Fatal("具备专用 Runner 和 Provider 的蜜罐识别与规避任务应可运行")
 	}
 }
 
@@ -696,7 +704,7 @@ func TestCheckAntiHoneypotRunnerRequiresReadyRemoteEndpoint(t *testing.T) {
 	health.RootFilesystemReadOnly = true
 	health.SandboxSupervisor = false
 	if err := s.checkAntiHoneypotRunner(context.Background()); err == nil {
-		t.Fatal("standalone Runner passed anti-honeypot preflight")
+		t.Fatal("独立 Runner 通过了蜜罐识别与规避预检")
 	}
 }
 

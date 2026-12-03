@@ -1,4 +1,4 @@
-# 反蜜罐 Sandbox Supervisor 基础实现
+# 蜜罐识别与规避 Sandbox Supervisor 基础实现
 
 ## 已实现
 
@@ -10,13 +10,13 @@
 - Supervisor 正常退出时仅销毁它自身跟踪的任务容器；不执行 Docker 全局清理，不影响其他服务或镜像。
 - Supervisor 启动时以 `io.artex.supervisor=<实例名>` 精确筛选并回收上一次异常退出遗留的同实例任务容器，随后由任务请求按需重建；不匹配其它 Supervisor 的容器。
 - 新增 `artex -sandbox-supervisor` 独立进程模式。它与 `-runner` 互斥，默认仅监听 `127.0.0.1:8791`。
-- 健康协议仅由 Sandbox Supervisor 网关声明任务级容器管理能力；控制面开启反蜜罐或创建反蜜罐任务时必须验证该声明，普通 `-runner` 端点不能通过预检。
-- Supervisor 就绪检查同时确认 Docker 守护进程、固定 Digest 镜像和指定 Sandbox 网络均已存在，且网络必须为 Docker `internal` 网络；出口代理应是该网络中唯一连接外部网络的双宿主服务。镜像缺失、网络缺失或网络允许 Runner 直接出网时，反蜜罐开关与任务创建会被明确拒绝，不会等到首个任务再触发隐式拉取或失败。
-- 反蜜罐任务中，Worker、规划 Agent 与任务主 Agent 的 Bash、`Read`、`Write`、`Edit`、`LS` 均使用同一个任务容器；规划 Agent 和主 Agent 使用任务根 scratch，Worker 使用 Intent 子目录。协议中的 `intent_id=0` 代表任务根 scratch，正数仍代表 Worker Intent 目录。
+- 健康协议仅由 Sandbox Supervisor 网关声明任务级容器管理能力；控制面开启蜜罐识别与规避或创建对应任务时必须验证该声明，普通 `-runner` 端点不能通过预检。
+- Supervisor 就绪检查同时确认 Docker 守护进程、固定 Digest 镜像和指定 Sandbox 网络均已存在，且网络必须为 Docker `internal` 网络；出口代理应是该网络中唯一连接外部网络的双宿主服务。镜像缺失、网络缺失或网络允许 Runner 直接出网时，蜜罐识别与规避开关与任务创建会被明确拒绝，不会等到首个任务再触发隐式拉取或失败。
+- 蜜罐识别与规避任务中，Worker、规划 Agent 与任务主 Agent 的 Bash、`Read`、`Write`、`Edit`、`LS` 均使用同一个任务容器；规划 Agent 和主 Agent 使用任务根 scratch，Worker 使用 Intent 子目录。协议中的 `intent_id=0` 代表任务根 scratch，正数仍代表 Worker Intent 目录。
 - 隔离任务不启用控制面 WebFetch、宿主 WAF 预检或控制面 MCP；目标侧命令与文件处理进入 Runner。宿主扩展复用任务范围过滤器，普通模式不受影响。
-- 三类任务 Agent 在反蜜罐模式下均不接收控制面 `data` 或任务目录路径，即使操作员自定义的提示模板引用 `DataDir`，也只会得到空值；产物指引统一为 Runner scratch。
-- 自定义 HTTP 工具在反蜜罐任务中由 Runner 原生执行：控制面仅渲染并签发绑定 method、URL、headers、body、timeout 和显式代理的单次能力票据，绝不代发目标请求。响应保持既有 `status`/`body` 形状，并在首跳重定向时附加 `redirect_url`；Runner 不自动访问下一跳，后续请求必须重新签名。
-- Runner HTTP 操作与命令一样可撤销：任务熔断、取消或关闭会取消同任务在途 HTTP，再等待任务工作全部退出后删除 scratch。该 HTTP 路由纳入能力协议 v3，旧 v2 Supervisor 或 Runner 不能通过反蜜罐预检。
+- 三类任务 Agent 在蜜罐识别与规避模式下均不接收控制面 `data` 或任务目录路径，即使操作员自定义的提示模板引用 `DataDir`，也只会得到空值；产物指引统一为 Runner scratch。
+- 自定义 HTTP 工具在蜜罐识别与规避任务中由 Runner 原生执行：控制面仅渲染并签发绑定 method、URL、headers、body、timeout 和显式代理的单次能力票据，绝不代发目标请求。响应保持既有 `status`/`body` 形状，并在首跳重定向时附加 `redirect_url`；Runner 不自动访问下一跳，后续请求必须重新签名。
+- Runner HTTP 操作与命令一样可撤销：任务熔断、取消或关闭会取消同任务在途 HTTP，再等待任务工作全部退出后删除 scratch。该 HTTP 路由纳入能力协议 v3，旧 v2 Supervisor 或 Runner 不能通过蜜罐识别与规避预检。
 - 配置 `-sandbox-skills-source` 与 `-sandbox-skills-snapshot-root` 后，Supervisor 会在启动任务容器前创建技能树私有副本，仅接受常规文件与目录、拒绝符号链接和特殊文件，单任务上限 64 MiB。副本挂载到 `/run/artex/skills` 并由 Runner 以 `ARTEX_SKILL_DIR` 暴露给任务命令；容器销毁、启动失败与 Supervisor 恢复时均会回收该副本。
 
 ## 部署前提

@@ -173,7 +173,7 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 		"布尔注入的真、假条件各自成并列分支",
 		"非 HTTP 攻击链以“本地终端记录”为根",
 		"不要把占位主机、身份、Cookie 或 Token 改成真实测试条件",
-		"所有 HTTP 报告都必须有独立的 Burp 复现章节和至少一段足以复现核心结论的 HTTP 请求包",
+		"所有 HTTP 报告都必须有独立的 Burp 复现章节，并完整保留利用链中的每一段原始 HTTP 请求",
 		"首条证据请求采集时间",
 		"没有可靠记录时写“测试时间：未记录”",
 		"修复建议只写一项与已确认行为相符的主要措施",
@@ -206,7 +206,7 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 		"<!-- artex:developer-report-fields-v1 -->",
 		"描述按行写“漏洞现象：”“受影响功能：”“已确认影响：”“触发位置：”",
 		"修复建议按行写“修复措施：”和“修复后验收：”",
-		"材料无法确认某种影响时，在未验证范围直接说清无法确认什么",
+		"影响结论的边界另写“影响范围与限制：”",
 		"用功能的业务名称开头",
 		"写实际页面、菜单或按钮，以及对应的正常业务动作",
 		"写接口所属模块、业务用途和浏览器入口的核实状态",
@@ -224,7 +224,7 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 			t.Fatalf("delivery report guidance retains a style blacklist or hard limit: %q", absent)
 		}
 	}
-	if !strings.Contains(DeliveryReportDraftRules, "简述测试角色、预期行为和实际结果") {
+	if !strings.Contains(DeliveryReportDraftRules, "随后写“验证步骤：”“验证结果：”") {
 		t.Fatal("JSON drafts must lead with what the developer needs to compare")
 	}
 	if !strings.Contains(DeliveryReportDraftRules, "描述最后另起一行写“触发位置：…”") {

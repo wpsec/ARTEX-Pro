@@ -55,47 +55,89 @@ func main() {
 
 func run() int {
 	var (
-		addr             = flag.String("addr", ":8787", "HTTP listen address")
-		dataDir          = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
-		proxy            = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
-		runnerMode       = flag.Bool("runner", false, "run the isolated Worker Runner service")
-		runnerAddr       = flag.String("runner-addr", "127.0.0.1:8790", "isolated Worker Runner listen address")
-		runnerPublicKey  = flag.String("runner-public-key", "", "Runner capability public-key file")
-		runnerWorkspace  = flag.String("runner-workspace", "/workspace", "isolated Worker Runner scratch root")
-		runnerProxy      = flag.String("runner-proxy", "", "egress proxy reachable from the Worker Runner")
-		runnerProxyCA    = flag.String("runner-proxy-ca", "", "CA certificate path inside the Worker Runner")
-		runnerSkillsDir  = flag.String("runner-skills-dir", "", "read-only skills snapshot path inside the Worker Runner")
-		runnerURL        = flag.String("runner-url", strings.TrimSpace(os.Getenv("ARTEX_RUNNER_URL")), "dedicated Worker Runner endpoint")
-		runnerPublicOut  = flag.String("runner-public-key-out", strings.TrimSpace(os.Getenv("ARTEX_RUNNER_PUBLIC_KEY")), "public-key path shared read-only with Worker Runner")
-		sandboxMode      = flag.Bool("sandbox-supervisor", false, "run the disposable Worker Sandbox Supervisor")
-		sandboxAddr      = flag.String("sandbox-addr", "127.0.0.1:8791", "Sandbox Supervisor listen address")
-		sandboxInstance  = flag.String("sandbox-instance", "artex-supervisor", "unique Sandbox Supervisor instance name on this Docker host")
-		sandboxPublicKey = flag.String("sandbox-public-key", "", "capability public-key file shared read-only with Sandbox Supervisor")
-		sandboxImage     = flag.String("sandbox-image", "", "digest-pinned Worker Runner image for Sandbox Supervisor")
-		sandboxNetwork   = flag.String("sandbox-network", "", "egress-enforced Docker network for task sandboxes")
-		sandboxProxy     = flag.String("sandbox-egress-proxy", "", "egress proxy URL reachable from task sandboxes")
-		sandboxProxyCA   = flag.String("sandbox-egress-proxy-ca", "", "public egress proxy CA file on the Supervisor host")
-		sandboxSkills    = flag.String("sandbox-skills-source", "", "read-only source skills directory copied per task sandbox")
-		sandboxSkillRoot = flag.String("sandbox-skills-snapshot-root", "", "Supervisor-owned root for per-task skills snapshots")
-		sandboxCPU       = flag.String("sandbox-cpus", "1.0", "CPU limit per task sandbox")
-		sandboxMemory    = flag.String("sandbox-memory", "1g", "memory limit per task sandbox")
-		sandboxPIDs      = flag.Int("sandbox-pids", 256, "process limit per task sandbox")
+		addr                         = flag.String("addr", ":8787", "HTTP listen address")
+		dataDir                      = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
+		proxy                        = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		runnerMode                   = flag.Bool("runner", false, "run the isolated Worker Runner service")
+		runnerAddr                   = flag.String("runner-addr", "127.0.0.1:8790", "isolated Worker Runner listen address")
+		runnerPublicKey              = flag.String("runner-public-key", "", "Runner capability public-key file")
+		runnerWorkspace              = flag.String("runner-workspace", "/workspace", "isolated Worker Runner scratch root")
+		runnerProxy                  = flag.String("runner-proxy", "", "egress proxy reachable from the Worker Runner")
+		runnerProxyCA                = flag.String("runner-proxy-ca", "", "CA certificate path inside the Worker Runner")
+		runnerSkillsDir              = flag.String("runner-skills-dir", "", "read-only skills snapshot path inside the Worker Runner")
+		runnerURL                    = flag.String("runner-url", strings.TrimSpace(os.Getenv("ARTEX_RUNNER_URL")), "dedicated Worker Runner endpoint")
+		runnerPublicOut              = flag.String("runner-public-key-out", strings.TrimSpace(os.Getenv("ARTEX_RUNNER_PUBLIC_KEY")), "public-key path shared read-only with Worker Runner")
+		sandboxMode                  = flag.Bool("sandbox-supervisor", false, "run the disposable Worker Sandbox Supervisor")
+		sandboxAddr                  = flag.String("sandbox-addr", "127.0.0.1:8791", "Sandbox Supervisor listen address")
+		sandboxInstance              = flag.String("sandbox-instance", "artex-supervisor", "unique Sandbox Supervisor instance name on this Docker host")
+		sandboxPublicKey             = flag.String("sandbox-public-key", "", "capability public-key file shared read-only with Sandbox Supervisor")
+		sandboxImage                 = flag.String("sandbox-image", "", "digest-pinned Worker Runner image for Sandbox Supervisor")
+		sandboxNetwork               = flag.String("sandbox-network", "", "egress-enforced Docker network for task sandboxes")
+		sandboxProxy                 = flag.String("sandbox-egress-proxy-url", "", "egress proxy URL reachable from task sandboxes")
+		sandboxProxyCA               = flag.String("sandbox-egress-proxy-ca", "", "public egress proxy CA file on the Supervisor host")
+		sandboxEgressAdminURL        = flag.String("sandbox-egress-admin-url", "", "protected Sandbox egress gateway admin URL")
+		sandboxEgressAdminTokenFile  = flag.String("sandbox-egress-admin-token-file", "", "Sandbox egress gateway admin token file")
+		sandboxSkills                = flag.String("sandbox-skills-source", "", "read-only source skills directory copied per task sandbox")
+		sandboxSkillRoot             = flag.String("sandbox-skills-snapshot-root", "", "Supervisor-owned root for per-task skills snapshots")
+		sandboxCPU                   = flag.String("sandbox-cpus", "1.0", "CPU limit per task sandbox")
+		sandboxMemory                = flag.String("sandbox-memory", "1g", "memory limit per task sandbox")
+		sandboxPIDs                  = flag.Int("sandbox-pids", 256, "process limit per task sandbox")
+		sandboxEgressMode            = flag.Bool("sandbox-egress-proxy", false, "run the Sandbox egress gateway")
+		sandboxEgressAddr            = flag.String("sandbox-egress-addr", ":8792", "Sandbox egress gateway data-plane listen address")
+		sandboxEgressAdminAddr       = flag.String("sandbox-egress-admin-addr", "127.0.0.1:8793", "Sandbox egress gateway admin-plane listen address")
+		sandboxEgressPolicyURL       = flag.String("sandbox-egress-policy-url", "", "control-plane Sandbox egress policy endpoint")
+		sandboxEgressPolicyTokenFile = flag.String("sandbox-egress-policy-token-file", "", "control-plane Sandbox egress policy token file")
+		sandboxEgressProtectedCIDRs  = flag.String("sandbox-egress-protected-cidrs", "", "comma-separated protected control-plane, database, metadata CIDRs")
 	)
 	flag.Parse()
-	if *runnerMode && *sandboxMode {
-		log.Printf("[sandbox] -runner and -sandbox-supervisor cannot run in one process")
+	modeCount := 0
+	for _, enabled := range []bool{*runnerMode, *sandboxMode, *sandboxEgressMode} {
+		if enabled {
+			modeCount++
+		}
+	}
+	if modeCount > 1 {
+		log.Printf("[sandbox] -runner、-sandbox-supervisor 与 -sandbox-egress-proxy 不能在同一进程运行")
 		return 1
 	}
 	if *runnerMode {
 		return runWorkerRunner(*runnerAddr, *runnerPublicKey, *runnerWorkspace, *runnerProxy, *runnerProxyCA, *runnerSkillsDir)
 	}
 	if *sandboxMode {
+		adminToken, err := readRequiredSandboxSecret(*sandboxEgressAdminTokenFile, "Sandbox egress 管理令牌")
+		if err != nil {
+			log.Printf("[sandbox] 启动失败: %v", err)
+			return 1
+		}
 		return runSandboxSupervisor(*sandboxAddr, sandbox.Config{
 			Instance: *sandboxInstance, Image: *sandboxImage, Network: *sandboxNetwork, PublicKeyPath: *sandboxPublicKey,
 			EgressProxyURL: *sandboxProxy, EgressProxyCAPath: *sandboxProxyCA,
+			EgressAdminURL: *sandboxEgressAdminURL, EgressAdminToken: adminToken,
 			SkillsSourcePath: *sandboxSkills, SkillsSnapshotRoot: *sandboxSkillRoot,
 			CPU: *sandboxCPU, Memory: *sandboxMemory, PIDs: *sandboxPIDs,
 		})
+	}
+	if *sandboxEgressMode {
+		adminToken, err := readRequiredSandboxSecret(*sandboxEgressAdminTokenFile, "Sandbox egress 管理令牌")
+		if err != nil {
+			log.Printf("[sandbox-egress] 启动失败: %v", err)
+			return 1
+		}
+		policyToken, err := readRequiredSandboxSecret(*sandboxEgressPolicyTokenFile, "Sandbox egress 策略令牌")
+		if err != nil {
+			log.Printf("[sandbox-egress] 启动失败: %v", err)
+			return 1
+		}
+		return runSandboxEgressProxy(sandbox.EgressProxyConfig{
+			ListenAddr: *sandboxEgressAddr, AdminAddr: *sandboxEgressAdminAddr,
+			AdminToken: adminToken, PolicyEndpoint: *sandboxEgressPolicyURL,
+			PolicyToken: policyToken, ProtectedCIDRs: splitSandboxEgressCIDRs(*sandboxEgressProtectedCIDRs),
+		})
+	}
+	policyToken, err := readOptionalSandboxSecret(*sandboxEgressPolicyTokenFile, "Sandbox egress 策略令牌")
+	if err != nil {
+		log.Printf("[sandbox-egress] 控制面配置失败: %v", err)
+		return 1
 	}
 
 	// hand the build version to the server package so GET /api/health can report it
@@ -182,6 +224,7 @@ func run() int {
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
 	var serverOptions server.ServerOptions
+	serverOptions.SandboxEgressPolicyToken = policyToken
 	if strings.TrimSpace(*runnerURL) != "" {
 		publicPath := strings.TrimSpace(*runnerPublicOut)
 		if publicPath == "" {

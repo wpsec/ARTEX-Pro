@@ -40,7 +40,7 @@ var BuildVersion = "dev"
 
 const antiHoneypotRunnerCheckTimeout = 3 * time.Second
 
-var errAntiHoneypotRunnerUnavailable = errors.New("反蜜罐 Runner 未就绪")
+var errAntiHoneypotRunnerUnavailable = errors.New("蜜罐识别与规避 Runner 未就绪")
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -138,8 +138,11 @@ type Server struct {
 	taskAgents  map[string]*taskAgentBundle
 	// workerCommandRunner is installed only when the deployment configured a
 	// dedicated Runner endpoint. It is immutable after startup so a task's saved
-	// anti-honeypot policy cannot switch execution boundaries mid-run.
+	// 蜜罐识别与规避策略不能在任务运行中切换执行边界。
 	workerCommandRunner agent.WorkerCommandRunner
+	// sandboxEgressPolicyToken authenticates only the separate egress gateway.
+	// It is neither a console credential nor available to task Runners.
+	sandboxEgressPolicyToken string
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
@@ -172,7 +175,8 @@ type triggeredRun struct {
 // ServerOptions holds deployment-level integrations that are intentionally not
 // configurable per task from the UI.
 type ServerOptions struct {
-	WorkerCommandRunner agent.WorkerCommandRunner
+	WorkerCommandRunner      agent.WorkerCommandRunner
+	SandboxEgressPolicyToken string
 }
 
 func (s *Server) antiHoneypotRunnerAvailable() bool {
@@ -229,8 +233,9 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, skillDir: skillDir, jwtKey: key,
-		workerCommandRunner: options.WorkerCommandRunner,
-		jwtKeyPath:          filepath.Join(keyDir, jwtKeyFilename), chatBusy: map[string]bool{}, conversationDeleting: map[string]bool{},
+		workerCommandRunner:      options.WorkerCommandRunner,
+		sandboxEgressPolicyToken: strings.TrimSpace(options.SandboxEgressPolicyToken),
+		jwtKeyPath:               filepath.Join(keyDir, jwtKeyFilename), chatBusy: map[string]bool{}, conversationDeleting: map[string]bool{},
 		conversationFileOps: map[string]int{},
 		chatCancel:          map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
@@ -828,6 +833,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/internal/sandbox-egress/health", s.sandboxEgressPolicyHealth)
+	mux.HandleFunc("POST /api/internal/sandbox-egress/authorize", s.authorizeSandboxEgress)
+	mux.HandleFunc("POST /api/internal/sandbox-egress/denied", s.recordSandboxEgressHardDeny)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
@@ -855,6 +863,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	mux.HandleFunc("GET /api/tasks/{id}/security-events", s.taskSecurityEvents)
+	mux.HandleFunc("GET /api/tasks/{id}/target-honeypots", s.taskTargetHoneypots)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots", s.reportTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/isolate", s.isolateTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/resolve", s.resolveTaskTargetHoneypot)
 	mux.HandleFunc("POST /api/tasks/{id}/report-recovery", s.writeTaskReports)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
@@ -999,7 +1011,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/web-search/test", s.testWebSearch)
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/tasks/{id}/findings/{finding_id}/delivery-report", s.getFindingDeliveryReport)
-	mux.HandleFunc("GET /api/tasks/{id}/findings/{finding_id}/burp-package", s.downloadFindingBurpPackage)
 	mux.HandleFunc("PUT /api/tasks/{id}/findings/{finding_id}/delivery-report", s.saveFindingDeliveryReport)
 	mux.HandleFunc("POST /api/tasks/{id}/findings/{finding_id}/delivery-report/generate", s.generateFindingDeliveryReport)
 	mux.HandleFunc("GET /api/chat/mentions", s.searchChatMentions)
@@ -1832,7 +1843,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, errAntiHoneypotRunnerUnavailable) {
-			writeErr(w, http.StatusServiceUnavailable, "反蜜罐 Runner 未就绪，拒绝创建任务："+err.Error())
+			writeErr(w, http.StatusServiceUnavailable, "蜜罐识别与规避 Runner 未就绪，拒绝创建任务："+err.Error())
 			return
 		}
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -3664,7 +3675,10 @@ func (s *Server) settingsPayload() map[string]any {
 		// 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent 由 noa
 		// 接管上下文压缩,取代内置 compaction;每 run 读一次,对之后启动的 run 生效。
 		"noa_compaction": s.m.NoaCompactionEnabled(),
-		// 反蜜罐只决定后续新建任务的策略快照；不会重启或重配正在运行的任务。
+		// 蜜罐识别与规避只决定后续新建任务的策略快照；不会重启或重配正在运行的任务。
+		"honeypot_avoidance_enabled":          s.m.AntiHoneypotEnabled(),
+		"honeypot_avoidance_runner_available": s.antiHoneypotRunnerAvailable(),
+		// 兼容旧客户端；服务端持久化键暂不迁移，以免已创建任务的策略快照失效。
 		"anti_honeypot_enabled":          s.m.AntiHoneypotEnabled(),
 		"anti_honeypot_runner_available": s.antiHoneypotRunnerAvailable(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
@@ -3739,8 +3753,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
 		// 实验功能:noa 上下文压缩开关(默认关);每 run 读,对之后启动的 run 生效,无需重建 agent。
 		NoaCompaction *bool `json:"noa_compaction"`
-		// 反蜜罐是新建任务的默认执行策略；创建后保存为任务快照。
-		AntiHoneypotEnabled *bool `json:"anti_honeypot_enabled"`
+		// 新字段表达产品语义；旧字段保留给升级前客户端。
+		HoneypotAvoidanceEnabled *bool `json:"honeypot_avoidance_enabled"`
+		AntiHoneypotEnabled      *bool `json:"anti_honeypot_enabled"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -3770,10 +3785,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.AntiHoneypotEnabled != nil {
-		if err := s.setAntiHoneypotEnabled(r.Context(), *req.AntiHoneypotEnabled); err != nil {
-			if *req.AntiHoneypotEnabled {
-				writeErr(w, http.StatusServiceUnavailable, "反蜜罐需要就绪的专用 Worker Runner："+err.Error())
+	honeypotAvoidanceEnabled := req.HoneypotAvoidanceEnabled
+	if honeypotAvoidanceEnabled == nil {
+		honeypotAvoidanceEnabled = req.AntiHoneypotEnabled
+	}
+	if honeypotAvoidanceEnabled != nil {
+		if err := s.setAntiHoneypotEnabled(r.Context(), *honeypotAvoidanceEnabled); err != nil {
+			if *honeypotAvoidanceEnabled {
+				writeErr(w, http.StatusServiceUnavailable, "蜜罐识别与规避需要就绪的专用 Worker Runner："+err.Error())
 				return
 			}
 			writeErr(w, 500, err.Error())

@@ -555,7 +555,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
--- 反蜜罐策略在任务创建时固化，避免运行中的任务因全局配置切换而改变执行边界。
+-- 蜜罐识别与规避策略在任务创建时固化，避免运行中的任务因全局配置切换而改变执行边界。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS anti_honeypot_enabled BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cyberspace_provider_ids TEXT[];
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window JSONB;
@@ -571,7 +571,7 @@ CREATE TABLE IF NOT EXISTS task_run_window_audit (
     PRIMARY KEY(task_id, revision)
 );
 
--- 反蜜罐熔断只记录分类后的诊断，不保存命令、响应或环境原文，避免把控制面
+-- 蜜罐识别与规避熔断只记录分类后的诊断，不保存命令、响应或环境原文，避免把控制面
 -- 凭据或目标回显二次扩散到审计库。
 CREATE TABLE IF NOT EXISTS task_security_events (
     id         BIGSERIAL PRIMARY KEY,
@@ -1518,6 +1518,37 @@ CREATE INDEX IF NOT EXISTS idx_task_intercept_task ON task_intercept_rules(task_
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 目标侧疑似蜜罐是任务私有评估，绝不写入共享 assets 或全局拦截规则。该表仅
+-- 保存固定分类，不保存目标响应、命令输出或操作员自由文本，避免成为敏感数据副本。
+CREATE TABLE IF NOT EXISTS task_target_honeypots (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id      BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    intent_id     BIGINT,
+    source        TEXT NOT NULL CHECK (source IN ('operator','detector')),
+    signal        TEXT NOT NULL CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service')),
+    confidence    TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
+    status        TEXT NOT NULL DEFAULT 'suspected' CONSTRAINT task_target_honeypots_status_check CHECK (status IN ('suspected','avoided','isolated','resolved')),
+    block_rule_id BIGINT REFERENCES task_intercept_rules(id) ON DELETE SET NULL,
+    avoided_at    TIMESTAMPTZ,
+    isolated_at   TIMESTAMPTZ,
+    resolved_at   TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(task_id, asset_id)
+);
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS avoided_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_status_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_status_check
+    CHECK (status IN ('suspected','avoided','isolated','resolved'));
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_task_status
+    ON task_target_honeypots(task_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_asset
+    ON task_target_honeypots(asset_id, updated_at DESC);
+DROP TRIGGER IF EXISTS trg_task_target_honeypots_upd ON task_target_honeypots;
+CREATE TRIGGER trg_task_target_honeypots_upd BEFORE UPDATE ON task_target_honeypots
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================

@@ -59,7 +59,7 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
-	AntiHoneypotEnabled  bool                   `json:"anti_honeypot_enabled"`  // 反蜜罐策略快照(创建时定)
+	AntiHoneypotEnabled  bool                   `json:"anti_honeypot_enabled"`  // 兼容字段：蜜罐识别与规避策略快照(创建时定)
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -285,7 +285,7 @@ const (
 	// agent(planner/worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction。
 	// 每 run 读一次,切换只影响之后启动的 run。
 	settingNoaCompaction = "noa_compaction"
-	// 反蜜罐只作为新建任务的默认策略。创建后保存到 tasks，不能在运行中切换。
+	// 存储键沿用旧名，产品语义为“蜜罐识别与规避”；创建后保存到 tasks，不能在运行中切换。
 	settingAntiHoneypotEnabled = "anti_honeypot_enabled"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
@@ -518,8 +518,8 @@ func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
 }
 
-// AntiHoneypotEnabled returns the operator-selected default for newly created
-// tasks. Existing tasks use their persisted execution-policy snapshot.
+// AntiHoneypotEnabled returns the legacy storage-backed default for the
+// 蜜罐识别与规避 policy. Existing tasks use their persisted policy snapshot.
 func (m *Manager) AntiHoneypotEnabled() bool {
 	return m.pg.GetBool(settingAntiHoneypotEnabled, false)
 }
@@ -904,8 +904,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled, AntiHoneypotEnabled: pt.AntiHoneypotEnabled,
-		runWindow:       newTaskRunWindowState(pt.RunWindow, pt.RunWindowRevision),
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		runWindow:  newTaskRunWindowState(pt.RunWindow, pt.RunWindowRevision),
+		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
 }

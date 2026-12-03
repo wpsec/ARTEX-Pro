@@ -317,18 +317,21 @@ func TestReportEvalReturnsSafeCompletionFailureCategory(t *testing.T) {
 func TestDeliveryReportCompletionSystemIncludesEvidenceGuardrails(t *testing.T) {
 	prompt := deliveryReportCompletionSystem()
 	for _, required := range []string{
-		"本次只生成交付报告草稿，不调用工具",
-		"平台生成标题、含完整向量、分数和等级的 CVSS 4.0 评分行和五节标题；Burp 下载包只从 burp_reproduction 原文生成",
+		"本次只生成交付报告内容，不调用工具",
+		"平台生成标题、含完整向量、分数和等级的 CVSS 4.0 评分行和五节标题；Burp 原始请求只从 burp_reproduction 原文生成",
 		"只返回这个 JSON 对象",
 		`{"cvss_vector":"","description":"","attack_chain":"","test_process":"","burp_reproduction":"","remediation":""}`,
 		"description 用短句写问题、受影响功能、权限条件、实际结果和已确认的影响",
 		"test_process 第一行必须为“测试时间：<test_time_hint>”",
-		"burp_reproduction 对 HTTP 场景附最小必要请求包",
+		"burp_reproduction 对 HTTP 场景为每个请求先写",
+		"请求参数经过加密、签名或编码且已有完整测试记录时",
+		"加密过程按行写“算法与模式：”“密钥材料来源或派生：”“填充：”“编码顺序：”",
+		"捕获 Burp 不可用或配置无效后直连继续运行",
 		"不得声称已通过 Burp 发送或验证",
 		"attack_chain 不超过 230 字",
 		"attack_chain 只写一棵短树。单一流程的根节点使用实际页面或功能入口",
 		"HTTP 节点原样复制 METHOD/path",
-		"平台会添加 text 代码围栏",
+		"平台会为 attack_chain 添加 text 代码围栏",
 		"首条证据请求采集时间",
 		"不改变详细报告的章节和台账",
 		"动笔前先从原始请求/响应、命令输出和执行记录整理事实",
@@ -353,17 +356,17 @@ func TestDeliveryReportCompletionSystemIncludesEvidenceGuardrails(t *testing.T) 
 		"布尔注入的真、假条件各自成并列分支",
 		"非 HTTP 攻击链以“本地终端记录”为根",
 		"合成样本不能直接发往真实目标，也不能要求把样本值替换成真实凭据",
-		"所有 HTTP 报告都必须有独立的 Burp 复现章节和至少一段足以复现核心结论的 HTTP 请求包",
+		"所有 HTTP 报告都必须有独立的 Burp 复现章节，并完整保留利用链中的每一段原始 HTTP 请求",
 		"原始请求不完整时不能保存交付报告",
 		"必须保留采集到的 Authorization、Cookie、Token、会话标识、业务参数和响应内容原值",
 		"结果用自然语言说明业务状态，不得只写状态码/响应长度缩写或变量名",
 		"把字节数、逐字节比较、内部序号、脚本阶段名称和具体文件属主留在测试台账",
-		"简述测试角色、预期行为和实际结果",
+		"随后写“验证步骤：”“验证结果：”",
 		"正文以 800 字为参考预算",
 		"无身份、真假条件等独立对照放在独立分支，不接在主流程之后造成因果暗示",
 		"除第一行根节点外，攻击链代码块中每个非空行都必须以“├─”或“└─”开始",
 		"不另加定级子标题",
-		"不加子标题",
+		"不写内部调试过程",
 	} {
 		if !strings.Contains(prompt, required) {
 			t.Fatalf("report completion prompt is missing %q", required)
@@ -452,7 +455,7 @@ func TestDeliveryReportDraftKeepsOnlyMarkedTestFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(draft.TestProcess, "实际结果：显示了其他部门目录。") || strings.Contains(draft.TestProcess, "蓝色标签") {
+	if !strings.Contains(draft.TestProcess, "验证结果：显示了其他部门目录。") || strings.Contains(draft.TestProcess, "测试角色：") || strings.Contains(draft.TestProcess, "预期行为：") || strings.Contains(draft.TestProcess, "蓝色标签") {
 		t.Fatalf("unexpected structured draft test process: %q", draft.TestProcess)
 	}
 	if !strings.Contains(draft.Description, "测试范围：离线合成场景，未测试真实目标。") || strings.Contains(draft.Description, "金色标签") {
@@ -897,7 +900,7 @@ func TestDeliveryReportDraftRemovesLegacySubheadings(t *testing.T) {
 		Remediation:      "服务端校验作业归属。",
 		TestProcess:      "测试时间：2026-11-01 10:00:00（北京时间）\n步骤。### 发现过程与攻击思路：普通账号的变更被保存（seq 5–11）。### 失败尝试与未验证项：文件详情的响应（0 字节），内容未验证。",
 		AttackChain:      "普通用户\n└─ POST /api/jobs/job-a/types\n   └─ 配置改变",
-		BurpReproduction: "```http\nPOST /api/jobs/job-a/types HTTP/1.1\nHost: report-eval.invalid\n```",
+		BurpReproduction: "步骤 1：修改作业\n目标地址：https://report-eval.invalid/api/jobs/job-a/types\n```http\nPOST /api/jobs/job-a/types HTTP/1.1\nHost: report-eval.invalid\n```",
 	})
 	if err != nil {
 		t.Fatal(err)

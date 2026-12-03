@@ -439,7 +439,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if runInfo.IsolatedWorkspace {
 		executor, ok := s.workerCommandRunner.(agent.TaskHTTPExecutor)
 		if !ok {
-			return actool.Errorf("反蜜罐任务的隔离 Runner 未提供自定义 HTTP 通道"), nil
+			return actool.Errorf("蜜罐识别与规避任务的隔离 Runner 未提供自定义 HTTP 通道"), nil
 		}
 		response, err := executor.ExecuteHTTP(ctx, agent.WorkerCommandRun{TaskID: runInfo.TaskID, IntentID: runInfo.IntentID}, runner.HTTPRequest{
 			Method: method, URL: rawURL, Headers: headers, Body: body, TimeoutMS: spec.TimeoutMs, Proxy: strings.TrimSpace(spec.Proxy),

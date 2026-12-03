@@ -1,5 +1,5 @@
 // Package runner defines the narrow command-execution protocol used by an
-// anti-honeypot Worker Runner. It deliberately has no dependency on database,
+// 蜜罐识别与规避 Worker Runner. It deliberately has no dependency on database,
 // LLM, HTTP API, or agent packages.
 package runner
 

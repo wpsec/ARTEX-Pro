@@ -100,6 +100,75 @@ WHERE task_id=$1 AND source='cyberspace' AND kind IN ('ip','cidr') AND net >>= $
 	return false, reason, nil
 }
 
+// TaskExecutionTargetMatch is the general task-boundary check used by isolated
+// Runner egress. Unlike the red-team-specific immutable snapshot, it follows
+// the task's current explicit scope and directly linked assets so authorized
+// discovery can continue without granting a Runner unrestricted network access.
+func (s *AssetStore) TaskExecutionTargetMatch(ctx context.Context, taskID int64, asset string) (bool, string, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return false, "任务授权范围检查不可用", nil
+	}
+	asset = strings.TrimSpace(asset)
+	if ip := net.ParseIP(asset); ip != nil {
+		var matched bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+	SELECT 1
+	FROM tasks task
+	WHERE task.id=$1 AND task.deleted_at IS NULL AND task.archived_at IS NULL
+	  AND (
+		EXISTS (
+			SELECT 1 FROM task_scope scope
+			WHERE scope.task_id=task.id
+			  AND scope.kind IN ('ip','cidr')
+			  AND scope.net >>= $2::inet
+		)
+		OR EXISTS (
+			SELECT 1 FROM assets asset
+			WHERE task.id=ANY(asset.task_ids) AND try_inet(asset.ip)=$2::inet
+		)
+	  )
+)`, taskID, ip.String()).Scan(&matched)
+		if err != nil {
+			return false, "任务授权范围匹配失败", err
+		}
+		if matched {
+			return true, "IP 命中任务授权范围或已关联资产", nil
+		}
+		return false, "IP 未命中任务授权范围", nil
+	}
+	domain := DomainKey(asset)
+	if domain == "" {
+		return false, "目标格式无法匹配任务授权范围", nil
+	}
+	var matched bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+	SELECT 1
+	FROM tasks task
+	WHERE task.id=$1 AND task.deleted_at IS NULL AND task.archived_at IS NULL
+	  AND (
+		EXISTS (
+			SELECT 1 FROM task_scope scope
+			WHERE scope.task_id=task.id AND (
+				(scope.kind='root_domain' AND ($2=scope.domain OR $2 LIKE '%.' || scope.domain))
+				OR (scope.kind='subdomain' AND $2=scope.domain)
+			)
+		)
+		OR EXISTS (
+			SELECT 1 FROM assets asset
+			WHERE task.id=ANY(asset.task_ids)
+			  AND ($2=asset.domain OR $2=asset.root_domain)
+		)
+	  )
+)`, taskID, domain).Scan(&matched)
+	if err != nil {
+		return false, "任务授权范围匹配失败", err
+	}
+	if matched {
+		return true, "域名命中任务授权范围或已关联资产", nil
+	}
+	return false, "域名未命中任务授权范围", nil
+}
+
 func taskCyberspaceAuthorizationMatchTx(tx *sql.Tx, taskID int64, asset string) (bool, error) {
 	asset = strings.TrimSpace(asset)
 	if ip := net.ParseIP(asset); ip != nil {
