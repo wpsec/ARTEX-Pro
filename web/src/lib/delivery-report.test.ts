@@ -8,6 +8,60 @@ import test from "node:test";
 
 const cvssVector = "CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N";
 
+test("HTTP/2 report packets use HTTP/1.1 editor text and retain the source protocol", () => {
+  const source = [
+    "# 下载接口复核",
+    "## Burp 复现",
+    "步骤 1：无凭证读取文件",
+    "目标地址：https://download.example.test/file",
+    "```http",
+    "GET /file HTTP/2.0",
+    "Host: download.example.test",
+    "X-Tenant: fixture",
+    "Accept: */*",
+    "```",
+  ].join("\n");
+  const report = formatDeveloperDeliveryReport(source);
+  assert.match(report, /原始协议：HTTP\/2\.0/);
+  assert.match(report, /Burp Inspector 中选择 HTTP\/2/);
+  assert.match(report, /GET \/file HTTP\/1\.1\nHost: download\.example\.test\nX-Tenant: fixture\nAccept: \*\/\*\n\n/);
+  assert.doesNotMatch(report, /GET \/file HTTP\/2/);
+  assert.doesNotMatch(report, /Authorization:|Cookie:/i);
+  assert.match(formatDeveloperDeliveryReport(report), /原始协议：HTTP\/2\.0/);
+});
+
+test("report formatting retains a request body's trailing newline", () => {
+  const body = '{"value":"fixture"}\n';
+  const source = [
+    "# 正文完整性",
+    "## Burp 复现",
+    "步骤 1：提交业务参数",
+    "目标地址：https://download.example.test/file",
+    "```http",
+    "POST /file HTTP/1.1",
+    "Host: download.example.test",
+    "Content-Type: application/json",
+    "",
+    body,
+    "```",
+  ].join("\n");
+  const report = formatDeveloperDeliveryReport(source);
+  assert.ok(report.includes(body + "\n```"));
+  assert.match(report, /BODY = "\{\\"value\\":\\"fixture\\"\}\\n"\.encode\("utf-8"\)/);
+});
+
+test("report packets retain CRLF body bytes instead of normalizing signed payloads", () => {
+  const body = "fixture\r\n\r\nsecond line\r\n";
+  const source =
+    "# 正文完整性\n## Burp 复现\n步骤 1：提交原始正文\n目标地址：https://download.example.test/file\n```http\n" +
+    "POST /file HTTP/2.0\r\nHost: download.example.test\r\nContent-Type: text/plain\r\nX-Signature: fixture-signature\r\n\r\n" +
+    body +
+    "\n```";
+  const report = formatDeveloperDeliveryReport(source);
+  assert.ok(report.includes("\n\n" + body + "\n```"));
+  assert.match(report, /BODY = "fixture\\r\\n\\r\\nsecond line\\r\\n"\.encode\("utf-8"\)/);
+});
+
 test("registered findings without a saved report retain the delivery report template", () => {
   const report = formatRecordedFindingReport("297", {
     id: "297",

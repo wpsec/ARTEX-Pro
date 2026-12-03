@@ -1,3 +1,4 @@
+import { burpRequestForCopy, burpSourceProtocol } from "./burp-request";
 import { scoreCVSS4Base } from "./cvss-v4";
 import { statusMeta } from "./status";
 import type { Finding } from "./types";
@@ -84,6 +85,7 @@ type ParsedHTTPRequest = {
 };
 
 type BoundHTTPRequest = ParsedHTTPRequest & {
+  sourceProtocol?: string;
   step: number;
   description: string;
   responsePacket?: string;
@@ -91,6 +93,7 @@ type BoundHTTPRequest = ParsedHTTPRequest & {
 };
 
 type BurpReportRequest = {
+  sourceProtocol?: string;
   step: number;
   description: string;
   packet: string;
@@ -137,10 +140,9 @@ function parseBoundHTTPRequest(urlValue: string, packet: string): ParsedHTTPRequ
   }
   if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) return undefined;
 
-  const separator = packet.includes("\r\n\r\n") ? "\r\n\r\n" : "\n\n";
-  const separatorIndex = packet.indexOf(separator);
-  const headerText = separatorIndex < 0 ? packet : packet.slice(0, separatorIndex);
-  const body = separatorIndex < 0 ? "" : packet.slice(separatorIndex + separator.length);
+  const separator = /\r?\n\r?\n/.exec(packet);
+  const headerText = separator ? packet.slice(0, separator.index) : packet;
+  const body = separator ? packet.slice(separator.index + separator[0].length) : "";
   const [requestLine, ...headerLines] = headerText.split(/\r?\n/);
   const request = /^([A-Z]+)\s+(\S+)\s+HTTP\/\d(?:\.\d)?$/i.exec(requestLine ?? "");
   if (!request) return undefined;
@@ -205,10 +207,9 @@ function boundHTTPRequestFromReport(packet: string, targetURL: string): ParsedHT
 }
 
 function hasReplayPlaceholder(packet: string) {
-  const separator = packet.includes("\r\n\r\n") ? "\r\n\r\n" : "\n\n";
-  const separatorIndex = packet.indexOf(separator);
-  const headerText = separatorIndex < 0 ? packet : packet.slice(0, separatorIndex);
-  const body = separatorIndex < 0 ? "" : packet.slice(separatorIndex + separator.length);
+  const separator = /\r?\n\r?\n/.exec(packet);
+  const headerText = separator ? packet.slice(0, separator.index) : packet;
+  const body = separator ? packet.slice(separator.index + separator[0].length) : "";
   for (const line of headerText.split(/\r?\n/).slice(1)) {
     const header = /^[^:\s]+:[ \t]*(.*)$/.exec(line);
     if (
@@ -228,15 +229,17 @@ function hasReplayPlaceholder(packet: string) {
 }
 
 function splitConcatenatedHTTPPackets(packet: string) {
-  const lines = packet.split(/\r?\n/);
-  const starts = lines.flatMap((line, index) => (rawHTTPPacketLine.test(line.trim()) ? [index] : []));
+  const starts: number[] = [];
+  let offset = 0;
+  for (const line of packet.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    if (rawHTTPPacketLine.test(line.trim())) starts.push(offset);
+    offset += line.length;
+  }
   if (starts.length <= 1 || starts[0] !== 0) return [packet];
-  return starts.map((start, index) =>
-    lines
-      .slice(start, starts[index + 1])
-      .join("\n")
-      .replace(/\n$/, ""),
-  );
+  return starts.map((start, index) => {
+    const request = packet.slice(start, starts[index + 1]);
+    return index + 1 < starts.length ? request.replace(/\r?\n$/, "") : request;
+  });
 }
 
 function boundHTTPRequestsForReplay(content: string): BoundHTTPRequestSelection {
@@ -250,9 +253,10 @@ function boundHTTPRequestsForReplay(content: string): BoundHTTPRequestSelection 
   let packet: string[] = [];
   let targetURL = "";
   let description = "";
+  let sourceProtocol: string | undefined;
 
   const finishPacket = () => {
-    const rawPackets = splitConcatenatedHTTPPackets(packet.join("\n").replace(/\n$/, ""));
+    const rawPackets = splitConcatenatedHTTPPackets(packet.join("").replace(/\r?\n$/, ""));
     for (const [index, rawPacket] of rawPackets.entries()) {
       const requestLine = /^([A-Z]+)\s+\S+\s+HTTP\/\d(?:\.\d)?$/im.test(rawPacket);
       const host = /^Host:\s*[^<>\s][^<>]*$/im.test(rawPacket);
@@ -261,8 +265,10 @@ function boundHTTPRequestsForReplay(content: string): BoundHTTPRequestSelection 
         incompleteCount++;
         continue;
       }
-      const hasPlaceholder = hasReplayPlaceholder(rawPacket);
-      const parsed = boundHTTPRequestFromReport(rawPacket, targetURL);
+      const normalizedPacket = burpRequestForCopy(rawPacket, "\n");
+      const originalProtocol = burpSourceProtocol(rawPacket) ?? sourceProtocol;
+      const hasPlaceholder = hasReplayPlaceholder(normalizedPacket);
+      const parsed = boundHTTPRequestFromReport(normalizedPacket, targetURL);
       let displayTargetURL: string | undefined;
       if (parsed) {
         displayTargetURL = parsed.url;
@@ -272,7 +278,8 @@ function boundHTTPRequestsForReplay(content: string): BoundHTTPRequestSelection 
       const record = {
         step,
         description: index === 0 ? description : `链路请求 ${index + 1}`,
-        packet: rawPacket,
+        packet: normalizedPacket,
+        sourceProtocol: originalProtocol,
         targetURL: displayTargetURL,
       };
       packets.push(record);
@@ -284,11 +291,12 @@ function boundHTTPRequestsForReplay(content: string): BoundHTTPRequestSelection 
         pythonUnavailableCount++;
         continue;
       }
-      requests.push({ ...parsed, step, description: record.description });
+      requests.push({ ...parsed, step, description: record.description, sourceProtocol: originalProtocol });
     }
   };
 
-  for (const line of content.split(/\r?\n/)) {
+  for (const sourceLine of content.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    const line = sourceLine.replace(/\r?\n$/, "");
     const trimmed = line.trim();
     if (fence) {
       const marker = /^(`+|~+)/.exec(trimmed)?.[0] ?? "";
@@ -299,8 +307,9 @@ function boundHTTPRequestsForReplay(content: string): BoundHTTPRequestSelection 
         packet = [];
         targetURL = "";
         description = "";
+        sourceProtocol = undefined;
       } else {
-        packet.push(line);
+        packet.push(sourceLine);
       }
       continue;
     }
@@ -311,6 +320,11 @@ function boundHTTPRequestsForReplay(content: string): BoundHTTPRequestSelection 
     }
     if (appendixMarker.test(trimmed)) break;
     if (!inBurpSection) continue;
+    const protocol = /^原始协议[：:]\s*(HTTP\/2(?:\.0)?)(?:[；;。\s]|$)/i.exec(trimmed);
+    if (protocol) {
+      sourceProtocol = protocol[1];
+      continue;
+    }
     const address = /^(?:[-*+]\s*)?(?:目标地址|请求地址)[：:]\s*(\S+)\s*$/.exec(trimmed);
     if (address) {
       targetURL = address[1];
@@ -901,6 +915,11 @@ export function prepareDeveloperDeliveryReport(
         [
           `步骤 ${request.step}：${request.description || "按此请求复现漏洞"}`,
           ...(request.targetURL ? [`目标地址：${request.targetURL}`] : []),
+          ...(request.sourceProtocol
+            ? [
+                `原始协议：${request.sourceProtocol}；以下为 HTTP/1.1 文本表示。按原协议复测时，在 Burp Inspector 中选择 HTTP/2。`,
+              ]
+            : []),
           markdownHTTPPacket(request.packet),
         ].join("\n\n"),
       ),

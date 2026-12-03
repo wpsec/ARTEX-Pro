@@ -179,7 +179,8 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 		"修复建议只写一项与已确认行为相符的主要措施",
 		"失败尝试只写实际做过且失败的操作",
 		"Repeater 串行重放不能证明并发",
-		"攻击链只画一棵树。单一流程以材料中的页面或功能入口为根",
+		"攻击链只画一棵树。单一流程从记录中最早且与漏洞成立有关的入口或数据发现操作开始",
+		"来源未记录，发现过程未验证",
 		"根节点可用“验证请求组”仅作分组",
 		"每个 HTTP 请求或命令行都必须缩进并以 ├─ 或 └─ 开始",
 		"命令及路径必须逐字复制原始记录",
@@ -235,7 +236,7 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 	}
 	if strings.Contains(DeliveryReportWritingRules, "JSON 的 description 字段") || !strings.Contains(DeliveryReportDraftRules, "description 用短句写问题") ||
 		!strings.Contains(DeliveryReportDraftRules, "cvss_vector 优先使用输入提供的有效向量") ||
-		!strings.Contains(DeliveryReportDraftRules, "attack_chain 只写一棵短树。单一流程的根节点使用实际页面或功能入口") ||
+		!strings.Contains(DeliveryReportDraftRules, "attack_chain 只写一棵短树。单一流程从记录中最早且与漏洞成立有关的入口或数据发现操作开始") ||
 		!strings.Contains(DeliveryReportDraftRules, "格式示例：\n验证请求组\n├─ 主流程") {
 		t.Fatal("JSON draft format rules must stay separate from the full Markdown Reporter rules")
 	}

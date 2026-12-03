@@ -6,6 +6,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { CopyButton } from "@/components/copy-button";
+import { burpRequestForCopy } from "@/lib/burp-request";
 
 // Tailwind-styled element overrides (no typography plugin in this project, so we
 // style each element). `node` is stripped — it's not a valid DOM attribute.
@@ -96,7 +97,7 @@ const copyReproductionComponents: Components = {
       <div className="my-1.5 overflow-hidden rounded-md bg-muted/70">
         <div className="flex justify-start border-border/70 border-b px-2 py-1">
           <CopyButton
-            text={codeText}
+            text={language === "http" ? burpRequestForCopy(codeText) : codeText}
             label={copyAction.label}
             successMessage={copyAction.successMessage}
             size="sm"
