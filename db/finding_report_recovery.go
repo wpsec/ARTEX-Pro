@@ -277,7 +277,7 @@ FROM finding_report_recoveries recovery
 JOIN findings f ON f.id=recovery.finding_id
 LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
 WHERE recovery.finding_id=$1
-FOR UPDATE`, recovery.FindingID).Scan(&state, &attempts, &jobEvidence, &currentEvidence, &detailed, &delivery)
+	FOR UPDATE OF recovery`, recovery.FindingID).Scan(&state, &attempts, &jobEvidence, &currentEvidence, &detailed, &delivery)
 	if errors.Is(err, sql.ErrNoRows) {
 		return FindingReportRecoveryOutcome{Ignored: true}, tx.Commit()
 	}
