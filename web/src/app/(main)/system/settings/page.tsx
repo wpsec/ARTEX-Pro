@@ -49,9 +49,9 @@ export default function SystemSettingsPage() {
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
   const honeypotAvoidanceStatusLabel = (() => {
-    if (honeypotAvoidance) return "已开启 · 新任务采用蜜罐识别与规避策略";
-    if (honeypotAvoidanceRunnerAvailable) return "已关闭 · 新任务采用标准执行策略";
-    return "专用 Worker Runner 未就绪，无法开启";
+    if (honeypotAvoidance) return "已开启 · 仅之后新建的任务生效";
+    if (honeypotAvoidanceRunnerAvailable) return "已关闭 · 可随时开启";
+    return "不可开启 · 未配置专用 Sandbox Runner";
   })();
 
   const apply = React.useCallback((s: Settings) => {
@@ -333,13 +333,8 @@ export default function SystemSettingsPage() {
               蜜罐识别与规避
             </CardTitle>
             <CardDescription id="honeypot-avoidance-description">
-              目标是识别明确的蜜罐线索后，在当前任务内及时规避关联资产、停止继续交互并通知操作员；不承诺反制或绕过目标。之后新建的任务会保存该策略，已创建和正在运行的任务不受影响，不会被重启或替换。
-              启用的任务会将 Worker、规划 Agent 和任务主 Agent 的命令、文件操作转入专用 Runner，不暴露后台任务 API；Runner
-              上报可信异常时，会中断同任务并行执行、暂停任务并记录脱敏审计。专用 Runner 提供独立 scratch
-              与受限文件操作；未纳入 Runner 协议的 MCP 不会在该模式连接，宿主扩展仅保留受任务范围约束的能力。每任务一次性容器和不可绕过的网络策略仍取决于部署层配置，因此会增加启动和执行开销。
-              开启开关和创建新任务时都会验证 Sandbox Supervisor 网关身份、Runner 连通性、能力协议版本、非 root 约束、只读根文件系统与 scratch
-              就绪状态；普通 Runner 不能满足该策略的前置条件。检查失败时会明确拒绝，不会回退到宿主机执行。
-              无论开关状态如何，系统始终最小化目标可见标识，不向目标暴露平台名称、内部任务标识或本地路径。
+              识别高置信度蜜罐后，仅规避当前任务的关联资产并通知操作员；不反制、不绕过目标。
+              仅之后新建的任务生效，且必须使用专用 Sandbox Runner；未部署时不会回退到宿主机执行。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
@@ -347,6 +342,9 @@ export default function SystemSettingsPage() {
               <Label htmlFor="honeypot-avoidance" className="font-normal text-muted-foreground text-sm">
                 {honeypotAvoidanceStatusLabel}
               </Label>
+              {!honeypotAvoidanceRunnerAvailable ? (
+                <p className="text-muted-foreground text-xs">请部署 Sandbox Supervisor 和 egress 后重试。</p>
+              ) : null}
               {honeypotAvoidanceMetrics?.available ? (
                 <p className="text-muted-foreground text-xs">
                   隔离 Runner：{honeypotAvoidanceMetrics.active_runners} 个；排队任务：
