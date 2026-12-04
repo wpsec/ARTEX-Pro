@@ -70,6 +70,13 @@ export interface TaskSecurityEvent {
   created_at: string;
 }
 
+export interface TaskSecurityEventPage {
+  events: TaskSecurityEvent[];
+  page: number;
+  size: number;
+  total: number;
+}
+
 // 目标侧风险属于任务上下文，不会写回共享资产。仅记录固定分类，避免在普通任务详情
 // 中二次暴露目标原始响应或执行输出。
 export interface TaskTargetHoneypot {
@@ -96,6 +103,9 @@ export interface TaskTargetHoneypotList {
   honeypot_avoidance_enabled?: boolean;
   enabled: boolean;
   items: TaskTargetHoneypot[];
+  page: number;
+  size: number;
+  total: number;
 }
 
 export interface TaskTargetHoneypotAvoidanceResult {
@@ -864,6 +874,7 @@ export interface BatchControlItem {
   ok: boolean;
   status?: string;
   queued?: boolean;
+  runner_released?: boolean;
   error?: string;
 }
 

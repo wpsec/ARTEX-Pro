@@ -167,8 +167,53 @@ function securityEventDetail(event: TaskSecurityEvent): string {
   return details.join(" · ");
 }
 
-function TaskSecurityEventsCard({ events }: { events: TaskSecurityEvent[] }) {
-  const environmentEvents = events.filter((event) => event.source !== "target_asset");
+function TaskCollectionPager({
+  page,
+  size,
+  total,
+  onPageChange,
+}: {
+  page: number;
+  size: number;
+  total: number;
+  onPageChange: (page: number) => void;
+}) {
+  const lastPage = Math.max(0, Math.ceil(total / size) - 1);
+  if (total <= size) return null;
+  return (
+    <div className="flex items-center justify-end gap-2 text-muted-foreground text-xs">
+      <span>
+        第 {page + 1}/{lastPage + 1} 页，共 {total} 条
+      </span>
+      <Button size="sm" variant="outline" className="h-7 px-2" disabled={page === 0} onClick={() => onPageChange(page - 1)}>
+        上一页
+      </Button>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-7 px-2"
+        disabled={page >= lastPage}
+        onClick={() => onPageChange(page + 1)}
+      >
+        下一页
+      </Button>
+    </div>
+  );
+}
+
+function TaskSecurityEventsCard({
+  events,
+  page,
+  size,
+  total,
+  onPageChange,
+}: {
+  events: TaskSecurityEvent[];
+  page: number;
+  size: number;
+  total: number;
+  onPageChange: (page: number) => void;
+}) {
   return (
     <Card>
       <CardHeader>
@@ -176,12 +221,12 @@ function TaskSecurityEventsCard({ events }: { events: TaskSecurityEvent[] }) {
           <ShieldAlertIcon className="size-4 text-amber-500" /> 执行环境安全事件
         </CardTitle>
       </CardHeader>
-      <CardContent>
-        {environmentEvents.length === 0 ? (
+      <CardContent className="flex flex-col gap-3">
+        {events.length === 0 ? (
           <p className="text-muted-foreground text-sm">尚未记录环境异常或熔断事件。</p>
         ) : (
           <div className="flex flex-col gap-2">
-            {environmentEvents.map((event) => (
+            {events.map((event) => (
               <div
                 key={event.id}
                 className="flex flex-wrap items-start gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm"
@@ -210,6 +255,7 @@ function TaskSecurityEventsCard({ events }: { events: TaskSecurityEvent[] }) {
             ))}
           </div>
         )}
+        <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} />
       </CardContent>
     </Card>
   );
@@ -273,10 +319,18 @@ function TaskTargetHoneypotsCard({
   taskId,
   risks,
   enabled,
+  page,
+  size,
+  total,
+  onPageChange,
 }: {
   taskId: string;
   risks: TaskTargetHoneypot[];
   enabled: boolean;
+  page: number;
+  size: number;
+  total: number;
+  onPageChange: (page: number) => void;
 }) {
   const [currentRisks, setCurrentRisks] = React.useState(risks);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
@@ -342,7 +396,7 @@ function TaskTargetHoneypotsCard({
           列出被标记的资产、规避状态和识别依据。原始响应不复制到风险记录，可通过关联意图查看会话证据。
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="flex flex-col gap-3">
         {currentRisks.length === 0 ? (
           <p className="text-muted-foreground text-sm">
             {enabled ? "当前任务尚无蜜罐识别线索。" : "当前任务未启用蜜罐识别与规避。"}
@@ -461,6 +515,7 @@ function TaskTargetHoneypotsCard({
             })}
           </div>
         )}
+        <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} />
       </CardContent>
       <AlertDialog
         open={Boolean(isolateRisk)}
@@ -599,7 +654,11 @@ function ExpandableTaskText({ text }: { text: string }) {
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
   const [securityEvents, setSecurityEvents] = React.useState<TaskSecurityEvent[]>([]);
+  const [securityEventsPage, setSecurityEventsPage] = React.useState(0);
+  const [securityEventsTotal, setSecurityEventsTotal] = React.useState(0);
   const [targetHoneypots, setTargetHoneypots] = React.useState<TaskTargetHoneypot[]>([]);
+  const [targetHoneypotsPage, setTargetHoneypotsPage] = React.useState(0);
+  const [targetHoneypotsTotal, setTargetHoneypotsTotal] = React.useState(0);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
@@ -846,7 +905,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     let cancelled = false;
     let loading = false;
 
-    const load = async () => {
+    const load = async (includeCoverage = false) => {
       if (loading) return;
       loading = true;
       try {
@@ -855,8 +914,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           api.stats(taskId),
           api.intents(taskId),
           api.findings(taskId),
-          api.taskSecurityEvents(taskId).catch(() => null),
-          api.taskTargetHoneypots(taskId).catch(() => null),
+          api.taskSecurityEvents(taskId, { page: securityEventsPage, environmentOnly: true }).catch(() => null),
+          api.taskTargetHoneypots(taskId, { page: targetHoneypotsPage }).catch(() => null),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -875,18 +934,26 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
-        if (securityEventsResp) setSecurityEvents(securityEventsResp);
-        if (targetHoneypotsResp) setTargetHoneypots(targetHoneypotsResp.items);
-        // coverage is independent + may 503 when no asset store — fetch separately so
-        // its failure never blocks the others.
-        api
-          .taskCoverage(taskId)
-          .then((c) => {
-            if (!cancelled) setCoverage(c);
-          })
-          .catch(() => {
-            // A transient coverage failure is retried by the next poll.
-          });
+        if (securityEventsResp) {
+          setSecurityEvents(securityEventsResp.events);
+          setSecurityEventsTotal(securityEventsResp.total);
+        }
+        if (targetHoneypotsResp) {
+          setTargetHoneypots(targetHoneypotsResp.items);
+          setTargetHoneypotsTotal(targetHoneypotsResp.total);
+        }
+        if (includeCoverage) {
+          // Coverage aggregates can be costly on large task scopes, so they use the
+          // slower metadata cadence instead of competing with interactive refreshes.
+          api
+            .taskCoverage(taskId)
+            .then((c) => {
+              if (!cancelled) setCoverage(c);
+            })
+            .catch(() => {
+              // A transient coverage failure is retried by the next metadata refresh.
+            });
+        }
       } catch {
         // transient errors are ignored; the next poll will retry
       } finally {
@@ -894,22 +961,26 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       }
     };
 
-    void load();
+    void load(true);
     void loadScope();
     void loadTokens();
     void loadGoals();
     void loadConstraints();
     const timer = setInterval(() => {
       void load();
+    }, 3000);
+    const metadataTimer = setInterval(() => {
+      void load(true);
       void loadTokens();
       void loadGoals();
       void loadConstraints();
-    }, 3000);
+    }, 15000);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      clearInterval(metadataTimer);
     };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [taskId, securityEventsPage, targetHoneypotsPage, loadScope, loadTokens, loadGoals, loadConstraints]);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
@@ -950,13 +1021,23 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
 	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || securityEvents.some((event) => event.source !== "target_asset")) && (
-        <TaskSecurityEventsCard events={securityEvents} />
+        <TaskSecurityEventsCard
+          events={securityEvents}
+          page={securityEventsPage}
+          size={25}
+          total={securityEventsTotal}
+          onPageChange={setSecurityEventsPage}
+        />
       )}
       {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || targetHoneypots.length > 0) && (
         <TaskTargetHoneypotsCard
           taskId={taskId}
           risks={targetHoneypots}
           enabled={task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled ?? false}
+          page={targetHoneypotsPage}
+          size={25}
+          total={targetHoneypotsTotal}
+          onPageChange={setTargetHoneypotsPage}
         />
       )}
       {/* 目标管理：查看/新增/修改/删除本任务的探索目标。新增与修改会通知规划者并复活任务，

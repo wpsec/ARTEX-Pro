@@ -16,6 +16,8 @@ const (
 	TaskTargetHoneypotStatusAvoided   = "avoided"
 	TaskTargetHoneypotStatusIsolated  = "isolated"
 	TaskTargetHoneypotStatusResolved  = "resolved"
+	maxTaskTargetHoneypotPageSize     = 100
+	maxTaskTargetHoneypotAssetFilter  = 200
 
 	// IntentBlockedTargetHoneypot is retained for persisted legacy cancellation causes.
 	IntentBlockedTargetHoneypot = "target_honeypot_avoided"
@@ -166,6 +168,57 @@ func (d *DB) ListTaskTargetHoneypots(taskID int64) ([]*TaskTargetHoneypot, error
 		out = append(out, risk)
 	}
 	return out, rows.Err()
+}
+
+// ListTaskTargetHoneypotsPage returns one task-local risk page. assetIDs, when
+// present, narrows the page to assets already visible in a task-scoped view.
+func (d *DB) ListTaskTargetHoneypotsPage(taskID int64, assetIDs []int64, offset, limit int) ([]*TaskTargetHoneypot, int64, error) {
+	if taskID <= 0 {
+		return nil, 0, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
+	}
+	if offset < 0 {
+		return nil, 0, fmt.Errorf("%w: offset must not be negative", ErrTaskTargetHoneypotInvalid)
+	}
+	if limit <= 0 || limit > maxTaskTargetHoneypotPageSize {
+		limit = maxTaskTargetHoneypotPageSize
+	}
+	if len(assetIDs) > maxTaskTargetHoneypotAssetFilter {
+		return nil, 0, fmt.Errorf("%w: too many asset ids", ErrTaskTargetHoneypotInvalid)
+	}
+	for _, assetID := range assetIDs {
+		if assetID <= 0 {
+			return nil, 0, fmt.Errorf("%w: asset id must be positive", ErrTaskTargetHoneypotInvalid)
+		}
+	}
+	where, args := "task_id=$1", []any{taskID}
+	if len(assetIDs) > 0 {
+		where += " AND asset_id = ANY($2)"
+		args = append(args, assetIDs)
+	}
+	var total int64
+	if err := d.QueryRow("SELECT COUNT(*) FROM task_target_honeypots WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	args = append(args, limit, offset)
+	limitArg, offsetArg := len(args)-1, len(args)
+	rows, err := d.Query("SELECT "+taskTargetHoneypotCols+" FROM task_target_honeypots WHERE "+where+
+		fmt.Sprintf(" ORDER BY updated_at DESC, id DESC LIMIT $%d OFFSET $%d", limitArg, offsetArg), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]*TaskTargetHoneypot, 0)
+	for rows.Next() {
+		risk, err := scanTaskTargetHoneypot(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, risk)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 type taskTargetHoneypotQueryer interface {

@@ -207,7 +207,17 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	risks, err := pg.ListTaskTargetHoneypots(taskID)
+	page, size, offset, err := taskCollectionPage(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	assetIDs, err := taskCollectionAssetIDs(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	risks, total, err := pg.ListTaskTargetHoneypotsPage(taskID, assetIDs, offset, size)
 	if err != nil {
 		writeTaskTargetHoneypotError(w, err)
 		return
@@ -215,11 +225,11 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	if risks == nil {
 		risks = []*db.TaskTargetHoneypot{}
 	}
-	assetIDs := make([]int64, 0, len(risks))
+	riskAssetIDs := make([]int64, 0, len(risks))
 	for _, risk := range risks {
-		assetIDs = append(assetIDs, risk.AssetID)
+		riskAssetIDs = append(riskAssetIDs, risk.AssetID)
 	}
-	assets, err := s.m.Assets().GetByIDsInScope(taskID, assetIDs)
+	assets, err := s.m.Assets().GetByIDsInScope(taskID, riskAssetIDs)
 	if err != nil {
 		writeTaskTargetHoneypotError(w, err)
 		return
@@ -239,6 +249,9 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		"honeypot_avoidance_enabled": task.AntiHoneypotEnabled,
 		"enabled":                    task.AntiHoneypotEnabled, // 兼容旧客户端
 		"items":                      items,
+		"page":                       page,
+		"size":                       size,
+		"total":                      total,
 	})
 }
 

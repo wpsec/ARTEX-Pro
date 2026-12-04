@@ -142,31 +142,62 @@ func (d *DB) AppendTaskSecurityEvent(input TaskSecurityEventInput) (*TaskSecurit
 		input.TaskID, input.IntentID, input.Source, input.EventType, input.Severity, input.Detail))
 }
 
-// ListTaskSecurityEvents returns the newest classified events for one task.
-func (d *DB) ListTaskSecurityEvents(taskID int64, limit int) ([]*TaskSecurityEvent, error) {
+// ListTaskSecurityEventsPage returns one newest-first page and the matching total.
+func (d *DB) ListTaskSecurityEventsPage(taskID int64, offset, limit int) ([]*TaskSecurityEvent, int64, error) {
+	return d.listTaskSecurityEventsPage(taskID, offset, limit, false)
+}
+
+// ListTaskEnvironmentSecurityEventsPage excludes target-side events so an
+// execution-boundary view is not mixed with target assessment records.
+func (d *DB) ListTaskEnvironmentSecurityEventsPage(taskID int64, offset, limit int) ([]*TaskSecurityEvent, int64, error) {
+	return d.listTaskSecurityEventsPage(taskID, offset, limit, true)
+}
+
+func (d *DB) listTaskSecurityEventsPage(taskID int64, offset, limit int, environmentOnly bool) ([]*TaskSecurityEvent, int64, error) {
 	if taskID <= 0 {
-		return nil, fmt.Errorf("task id must be positive")
+		return nil, 0, fmt.Errorf("task id must be positive")
 	}
 	if limit <= 0 || limit > maxTaskSecurityEvents {
 		limit = maxTaskSecurityEvents
 	}
+	if offset < 0 {
+		return nil, 0, fmt.Errorf("event offset must not be negative")
+	}
+	where := "task_id=$1"
+	if environmentOnly {
+		where += " AND source <> 'target_asset'"
+	}
+	var total int64
+	if err := d.QueryRow("SELECT COUNT(*) FROM task_security_events WHERE "+where, taskID).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	rows, err := d.Query(`
 	SELECT id, task_id, intent_id, source, event_type, severity, detail, created_at
 	FROM task_security_events
-	WHERE task_id=$1
+		WHERE `+where+`
 	ORDER BY created_at DESC, id DESC
-	LIMIT $2`, taskID, limit)
+		LIMIT $2 OFFSET $3`, taskID, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	events := make([]*TaskSecurityEvent, 0)
 	for rows.Next() {
 		event, err := scanTaskSecurityEvent(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		events = append(events, event)
 	}
-	return events, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return events, total, nil
+}
+
+// ListTaskSecurityEvents preserves the bounded newest-first query used by
+// internal callers that do not need a total.
+func (d *DB) ListTaskSecurityEvents(taskID int64, limit int) ([]*TaskSecurityEvent, error) {
+	events, _, err := d.ListTaskSecurityEventsPage(taskID, 0, limit)
+	return events, err
 }

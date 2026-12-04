@@ -66,11 +66,12 @@ func normalizeBatchTaskIDs(raw []string) []parsedTaskID {
 }
 
 type batchControlItem struct {
-	ID     string `json:"id"`
-	OK     bool   `json:"ok"`
-	Status string `json:"status,omitempty"`
-	Queued bool   `json:"queued,omitempty"`
-	Error  string `json:"error,omitempty"`
+	ID             string `json:"id"`
+	OK             bool   `json:"ok"`
+	Status         string `json:"status,omitempty"`
+	Queued         bool   `json:"queued,omitempty"`
+	RunnerReleased bool   `json:"runner_released,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 func (s *Server) resumeAdmissionMode(t *Task) string {
@@ -302,6 +303,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 			item.Error = err.Error()
 		} else {
 			item.OK, item.Status, item.Queued = true, result.Status, result.Queued
+			item.RunnerReleased = result.RunnerReleased
 		}
 		items = append(items, item)
 	}

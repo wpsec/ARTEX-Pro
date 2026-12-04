@@ -459,13 +459,15 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       try {
         // The search always stays within this task's assets: taskAssets and
         // searchTaskAssets both pin task_id server-side.
-        const [current, nextCounts, targetHoneypotResp] = await Promise.all([
+        const [current, nextCounts] = await Promise.all([
           dsl
             ? api.searchTaskAssets(taskId, dsl, tab, size, page * size)
             : api.taskAssets(taskId, tab, size, page * size),
           api.assetCounts(taskId),
-          api.taskTargetHoneypots(taskId).catch(() => null),
         ]);
+        const targetHoneypotResp = await api
+          .taskTargetHoneypots(taskId, { assetIds: current.assets.map((asset) => asset.id), size: 100 })
+          .catch(() => null);
         if (!active || assetsRequestRef.current !== request) return;
         setRows(current.assets);
         setTotal(current.total);

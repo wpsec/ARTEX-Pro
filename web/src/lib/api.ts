@@ -89,7 +89,7 @@ import type {
   SSTask,
   Stats,
   Task,
-  TaskSecurityEvent,
+  TaskSecurityEventPage,
   TaskArchive,
   TaskArchivePage,
   TaskAssetMutation,
@@ -279,13 +279,31 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
-  taskSecurityEvents: (id: string) =>
-    get<{ events: TaskSecurityEvent[] }>(`/tasks/${encodeURIComponent(id)}/security-events`).then((r) => arr(r.events)),
-  taskTargetHoneypots: (id: string) =>
-    get<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots`).then((r) => ({
+  taskSecurityEvents: (id: string, input: { page?: number; size?: number; environmentOnly?: boolean } = {}) => {
+    const page = input.page ?? 0;
+    const size = input.size ?? 25;
+    const query = new URLSearchParams({ page: String(page), size: String(size) });
+    if (input.environmentOnly) query.set("environment_only", "true");
+    return get<TaskSecurityEventPage>(`/tasks/${encodeURIComponent(id)}/security-events?${query}`).then((r) => ({
+      events: arr(r.events),
+      page: r.page ?? page,
+      size: r.size ?? size,
+      total: r.total ?? 0,
+    }));
+  },
+  taskTargetHoneypots: (id: string, input: { page?: number; size?: number; assetIds?: number[] } = {}) => {
+    const page = input.page ?? 0;
+    const size = input.size ?? 25;
+    const query = new URLSearchParams({ page: String(page), size: String(size) });
+    if (input.assetIds && input.assetIds.length > 0) query.set("asset_ids", input.assetIds.join(","));
+    return get<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots?${query}`).then((r) => ({
       enabled: Boolean(r.honeypot_avoidance_enabled ?? r.enabled),
       items: arr(r.items),
-    })),
+      page: r.page ?? page,
+      size: r.size ?? size,
+      total: r.total ?? 0,
+    }));
+  },
   reportTaskTargetHoneypot: (
     id: string,
     input: {
@@ -378,13 +396,13 @@ export const api = {
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
-  controlTask: (id: string, action: "pause" | "resume") =>
-    post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${encodeURIComponent(id)}/control`, {
+  controlTask: (id: string, action: "pause" | "resume" | "stop") =>
+    post<{ id: string; paused: boolean; queued: boolean; status: string; runner_released?: boolean }>(`/tasks/${encodeURIComponent(id)}/control`, {
       action,
     }),
   updateTaskRunWindow: (id: string, revision: number, window: TaskRunWindow | null) =>
     put<Task>(`/tasks/${encodeURIComponent(id)}/run-window`, { revision, window }),
-  controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
+  controlTasksBatch: (taskIds: string[], action: "pause" | "resume" | "stop") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
     const query = new URLSearchParams();

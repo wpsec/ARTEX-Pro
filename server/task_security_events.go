@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"strconv"
+	"strings"
 )
 
 // taskSecurityEvents exposes the classified task audit trail. Egress denials may
@@ -18,10 +19,20 @@ func (s *Server) taskSecurityEvents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	events, err := s.m.PG().ListTaskSecurityEvents(taskID, 100)
+	page, size, offset, err := taskCollectionPage(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	environmentOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("environment_only")), "true")
+	listEvents := s.m.PG().ListTaskSecurityEventsPage
+	if environmentOnly {
+		listEvents = s.m.PG().ListTaskEnvironmentSecurityEventsPage
+	}
+	events, total, err := listEvents(taskID, offset, size)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	writeJSON(w, http.StatusOK, map[string]any{"events": events, "page": page, "size": size, "total": total})
 }

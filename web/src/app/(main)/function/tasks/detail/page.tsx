@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -217,6 +217,7 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [stopping, setStopping] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -321,6 +322,22 @@ function TaskDetailInner() {
       toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
+    }
+  }
+
+  async function stopTask() {
+    if (!task || terminal || stopping) return;
+    setStopping(true);
+    try {
+      const result = await api.controlTask(id, "stop");
+      setPaused(true);
+      taskLoadInFlight.current = null;
+      load();
+      toast.success(result.runner_released ? "任务已停止，执行环境已释放" : "任务已停止");
+    } catch (e) {
+      toast.error(`停止并释放执行环境失败：${(e as Error).message}`);
+    } finally {
+      setStopping(false);
     }
   }
 
@@ -440,6 +457,18 @@ function TaskDetailInner() {
             {controlIcon}
             {controlLabel}
           </Button>
+          {!terminal && (
+            <Button
+              size="sm"
+              variant="destructive"
+              onClick={() => void stopTask()}
+              disabled={stopping || task.run_window_status === "pausing"}
+              title="暂停任务并释放隔离执行环境；可随后恢复任务重新创建环境"
+            >
+              {stopping ? <Spinner data-icon="inline-start" /> : <XIcon data-icon="inline-start" />}
+              停止并释放
+            </Button>
+          )}
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
         <TaskRunWindowStatus task={task} />
