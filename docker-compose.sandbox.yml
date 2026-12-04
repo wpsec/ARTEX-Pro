@@ -4,6 +4,11 @@
 #
 # Usage is documented in dev_docs/dev/2026-12-03-蜜罐识别与规避部署验收.md.
 services:
+  postgres:
+    networks:
+      artex_control:
+        ipv4_address: ${ARTEX_SANDBOX_CONTROL_POSTGRES_IP:?请设置 ARTEX_SANDBOX_CONTROL_POSTGRES_IP}
+
   artex:
     image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
     command:
@@ -45,7 +50,7 @@ services:
       - ${ARTEX_SANDBOX_HOST_DIR}/certs/policy-client-ca.crt:/run/artex/sandbox/policy-client-ca.crt:ro
       - ${ARTEX_SANDBOX_HOST_DIR}/secrets/policy.token:/run/artex/sandbox/policy.token:ro
     networks:
-      default:
+      artex_control:
         ipv4_address: ${ARTEX_SANDBOX_CONTROL_ARTEX_IP:?请设置 ARTEX_SANDBOX_CONTROL_ARTEX_IP}
 
   sandbox-egress:
@@ -112,7 +117,7 @@ services:
       artex:
         condition: service_started
     networks:
-      default:
+      artex_control:
         ipv4_address: ${ARTEX_SANDBOX_EGRESS_CONTROL_IP:?请设置 ARTEX_SANDBOX_EGRESS_CONTROL_IP}
 
   sandbox-supervisor:
@@ -201,11 +206,11 @@ services:
       sandbox-egress:
         condition: service_started
     networks:
-      default:
+      artex_control:
         ipv4_address: ${ARTEX_SANDBOX_SUPERVISOR_IP:?请设置 ARTEX_SANDBOX_SUPERVISOR_IP}
 
 networks:
-  default:
+  artex_control:
     name: ${ARTEX_SANDBOX_CONTROL_NETWORK:-artex_control}
     driver: bridge
     ipam:
