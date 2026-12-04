@@ -2,11 +2,14 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -141,6 +144,15 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	if err != nil {
 		return HTTPResponse{IsError: true, Error: "Runner HTTP 代理不可用"}
 	}
+	if proxyCA != "" {
+		// TLS omits SNI for IP literals, while the recording proxy needs SNI to
+		// issue a matching leaf certificate. Keep name verification by using a
+		// stable internal DNS name derived from the authorized IP target.
+		if serverName := runnerProxyServerName(target.Hostname()); serverName != "" {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+			transport.TLSClientConfig.ServerName = serverName
+		}
+	}
 	client := &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
@@ -161,8 +173,17 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 		Status:         resp.StatusCode,
 		Body:           string(body),
 		RedirectURL:    resp.Header.Get("Location"),
-		HoneypotSignal: detectHTTPHoneypot(resp.Header, body),
+		HoneypotSignal: DetectHTTPHoneypotForURL(target.String(), resp.Header, body),
 	}
+}
+
+func runnerProxyServerName(host string) string {
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		return ""
+	}
+	sum := sha256.Sum256(ip.To16())
+	return "ip-" + hex.EncodeToString(sum[:]) + ".invalid"
 }
 
 func runnerHTTPTransport(proxyAddr, proxyCA string) (*http.Transport, error) {

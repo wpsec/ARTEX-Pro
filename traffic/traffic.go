@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +36,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 	_ "modernc.org/sqlite"
 )
 
@@ -178,6 +180,9 @@ type Traffic struct {
 	// sandboxUpstream receives only short-lived, task-bound capabilities issued by
 	// the Sandbox gateway. It is separate from the operator-configured global proxy.
 	sandboxUpstream atomic.Pointer[url.URL]
+	// sandboxHoneypotTokens ties intercepted Sandbox connections to their short-lived
+	// egress capability so detections can be reported without exposing target data.
+	sandboxHoneypotTokens sync.Map // client connection ID -> signed egress capability
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -223,6 +228,11 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
+	// A failed first boot can save the private CA before exporting its public certificate.
+	if err := restorePublicCACertificate(p, t.CACertPath()); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// Upstream selection. By default (no global egress proxy set) targets are
 	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
 	// http.ProxyFromEnvironment, so an HTTP_PROXY/HTTPS_PROXY in the environment
@@ -242,6 +252,43 @@ func Open(dir, addr string) (*Traffic, error) {
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	return t, nil
+}
+
+func restorePublicCACertificate(proxy *mproxy.Proxy, path string) error {
+	certificate := proxy.GetCertificate()
+	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw})
+	info, err := os.Lstat(path)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("traffic public CA path must be a regular file: %s", path)
+		}
+		existing, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if bytes.Equal(existing, data) {
+			return nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".public-ca-*")
+	if err != nil {
+		return fmt.Errorf("create public traffic CA certificate: %w", err)
+	}
+	defer func() {
+		if err := os.Remove(file.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[traffic] remove temporary public CA certificate: %v", err)
+		}
+	}()
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	if err := os.Chmod(file.Name(), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 // initIndex applies the schema on a single pinned connection. Pinning is what
@@ -461,9 +508,15 @@ func (s *sink) Requestheaders(flow *mproxy.Flow) {
 	if flow == nil || flow.Request == nil {
 		return
 	}
+	if flow.ConnContext != nil && flow.ConnContext.ClientConn != nil && strings.EqualFold(flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"), "enabled") {
+		if token, marked := trafficSandboxProxyToken(flow.Request.Header.Get("Proxy-Authorization")); marked && token != "" {
+			s.t.sandboxHoneypotTokens.Store(flow.ConnContext.ClientConn.Id.String(), token)
+		}
+	}
 	flow.Request.Header = flow.Request.Header.Clone()
 	flow.Request.Header.Del("Proxy-Authorization")
 	flow.Request.Header.Del("Proxy-Connection")
+	flow.Request.Header.Del("X-Sandbox-Honeypot-Detection")
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -471,6 +524,83 @@ func (s *sink) Response(f *mproxy.Flow) {
 		return
 	}
 	s.t.record(f)
+	token := s.sandboxHoneypotToken(f)
+	if token == "" || f.Request.URL == nil {
+		return
+	}
+	signal := runner.DetectHTTPHoneypotForURL(f.Request.URL.String(), f.Response.Header, f.Response.Body)
+	if signal == nil {
+		return
+	}
+	if err := s.t.reportSandboxHoneypot(token, signal); err != nil {
+		log.Printf("[traffic] Sandbox honeypot signal report failed: %v", err)
+	}
+	if signal.Confidence == "high" {
+		f.Response.StatusCode = http.StatusUnavailableForLegalReasons
+		f.Response.Header = make(http.Header)
+		f.Response.Header.Set("Content-Type", "text/plain; charset=utf-8")
+		f.Response.Body = []byte("target asset isolated by anti-honeypot")
+	}
+}
+
+func (s *sink) ClientDisconnected(client *mproxy.ClientConn) {
+	if client != nil {
+		s.t.sandboxHoneypotTokens.Delete(client.Id.String())
+	}
+}
+
+func (s *sink) sandboxHoneypotToken(flow *mproxy.Flow) string {
+	if s == nil || s.t == nil || flow == nil || flow.ConnContext == nil || flow.ConnContext.ClientConn == nil {
+		return ""
+	}
+	token, _ := s.t.sandboxHoneypotTokens.Load(flow.ConnContext.ClientConn.Id.String())
+	value, _ := token.(string)
+	return value
+}
+
+func (t *Traffic) reportSandboxHoneypot(token string, signal *runner.HoneypotSignal) error {
+	if t == nil || strings.TrimSpace(token) == "" || signal == nil {
+		return errors.New("sandbox honeypot report context is unavailable")
+	}
+	body, err := json.Marshal(struct {
+		Signal     string `json:"signal"`
+		Confidence string `json:"confidence"`
+	}{Signal: signal.Signal, Confidence: signal.Confidence})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://sandbox-honeypot.invalid/v1/report", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Proxy-Authorization", trafficSandboxProxyAuthorization(token))
+	req.Header.Set("Content-Type", "application/json")
+	transport := &http.Transport{Proxy: t.upstreamProxyForRequest}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("sandbox honeypot report redirects are not allowed")
+		},
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("sandbox honeypot report request: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return fmt.Errorf("sandbox honeypot report request: status %d", response.StatusCode)
+	}
+	return nil
+}
+
+func trafficSandboxProxyAuthorization(token string) string {
+	credentials := base64.StdEncoding.EncodeToString([]byte("artex-sandbox:" + token))
+	return "Basic " + credentials
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If

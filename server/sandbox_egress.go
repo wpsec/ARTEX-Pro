@@ -19,7 +19,7 @@ const maxSandboxEgressPolicyRequestBytes = 4 << 10
 
 func sandboxEgressPolicyRoute(path string) bool {
 	switch path {
-	case "/api/internal/sandbox-egress/health", "/api/internal/sandbox-egress/authorize", "/api/internal/sandbox-egress/denied", "/api/internal/sandbox-egress/network-pool":
+	case "/api/internal/sandbox-egress/health", "/api/internal/sandbox-egress/authorize", "/api/internal/sandbox-egress/denied", "/api/internal/sandbox-egress/network-pool", "/api/internal/sandbox-egress/honeypot":
 		return true
 	default:
 		return false
@@ -126,7 +126,90 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
 		return
 	}
-	writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: true, Reason: reason})
+	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
+	writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{
+		Allowed: true, Reason: reason,
+		DetectHoneypot: taskFound && task.AntiHoneypotEnabled,
+	})
+}
+
+func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Request) {
+	if !s.sandboxEgressAuthorized(r) {
+		writeErr(w, http.StatusUnauthorized, "未授权")
+		return
+	}
+	if s == nil || s.m == nil || s.m.PG() == nil || s.m.Assets() == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据源不可用")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxSandboxEgressPolicyRequestBytes)
+	var report sandbox.EgressHoneypotReport
+	if err := decode(r, &report); err != nil {
+		writeErr(w, http.StatusBadRequest, "蜜罐检测结果无效")
+		return
+	}
+	host, err := normalizeSandboxEgressHost(report.Host)
+	if err != nil || report.TaskID <= 0 || report.Port < 1 || report.Port > 65535 || (report.Scheme != "http" && report.Scheme != "https") || !validSandboxEgressHoneypotReport(report) {
+		writeErr(w, http.StatusBadRequest, "蜜罐检测结果无效")
+		return
+	}
+	report.Host = host
+	task, ok := s.m.Task(strconv.FormatInt(report.TaskID, 10))
+	if !ok || task == nil || !task.AntiHoneypotEnabled {
+		writeErr(w, http.StatusConflict, "任务未启用蜜罐识别与规避")
+		return
+	}
+	allowed, _, err := s.m.Assets().TaskExecutionTargetMatch(r.Context(), report.TaskID, report.Host)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "任务授权范围检查失败")
+		return
+	}
+	if !allowed {
+		writeErr(w, http.StatusForbidden, "蜜罐检测目标不在任务授权范围内")
+		return
+	}
+	targetURL := report.Scheme + "://" + net.JoinHostPort(report.Host, strconv.Itoa(report.Port)) + "/"
+	assetID, matched, err := s.m.Assets().MatchTaskTargetAuthority(report.TaskID, targetURL)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "任务资产匹配失败")
+		return
+	}
+	if !matched {
+		if _, err := s.m.PG().AppendTaskSecurityEvent(db.TaskSecurityEventInput{
+			TaskID: report.TaskID, Source: "target_asset", EventType: "target_honeypot_unmapped", Severity: "warning",
+			Detail: "classification=" + report.Signal + "; confidence=" + report.Confidence,
+		}); err != nil {
+			log.Printf("[target-honeypot] task %d 保存未匹配检测事件失败: %v", report.TaskID, err)
+			writeErr(w, http.StatusServiceUnavailable, "蜜罐检测事件保存失败")
+			return
+		}
+		task.Notify()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	input := db.TaskTargetHoneypotInput{
+		TaskID: report.TaskID, AssetID: assetID, Source: "detector",
+		Signal: report.Signal, Confidence: report.Confidence,
+	}
+	if report.Confidence == "high" {
+		if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "automatic_high_confidence_signal"); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "高置信蜜罐资产规避失败")
+			return
+		}
+	} else {
+		if _, err := s.m.PG().RecordTaskTargetHoneypot(input); err != nil {
+			writeTaskTargetHoneypotError(w, err)
+			return
+		}
+		task.Notify()
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func validSandboxEgressHoneypotReport(report sandbox.EgressHoneypotReport) bool {
+	validSignal := report.Signal == "deception_fingerprint" || report.Signal == "interaction_trap" || report.Signal == "inconsistent_service"
+	validConfidence := report.Confidence == "medium" || report.Confidence == "high"
+	return validSignal && validConfidence
 }
 
 func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Request) {

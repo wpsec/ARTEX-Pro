@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -88,6 +89,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v1/commands", "/v1/files", "/v1/http":
 		endpoint, err := s.resolver.Ensure(r.Context(), claim.TaskID)
 		if err != nil {
+			// Preserve a generic response because this boundary faces the control plane,
+			// while keeping deployment failures diagnosable on the Supervisor itself.
+			log.Printf("[sandbox] task %d Runner unavailable: %v", claim.TaskID, err)
 			http.Error(w, "task Runner is unavailable", http.StatusBadGateway)
 			return
 		}

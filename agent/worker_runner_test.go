@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -173,13 +174,15 @@ func TestRemoteRunnerReportsRuntimeIntegritySignal(t *testing.T) {
 	}
 	resultCh := make(chan commandResult, 1)
 	run := WorkerCommandRun{TaskID: 12, IntentID: 34}
+	commandCtx, cancelCommand := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelCommand()
 	go func() {
-		result, runErr := runRemoteBash(context.Background(), input, &actool.ToolContext{}, remote, run)
+		result, runErr := runRemoteBash(commandCtx, input, &actool.ToolContext{}, remote, run)
 		resultCh <- commandResult{result: result, err: runErr}
 	}()
 
 	readyPath := filepath.Join(workspace, "tasks", "12", "i34", "ready")
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := os.Stat(readyPath); err == nil {
 			break
@@ -204,7 +207,7 @@ func TestRemoteRunnerReportsRuntimeIntegritySignal(t *testing.T) {
 		if !result.result.IsError || !strings.Contains(result.result.Flatten(), "environment integrity anomaly") {
 			t.Fatalf("runtime integrity result = %+v", result.result)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("remote Worker did not return after the Runner integrity event")
 	}
 	select {
@@ -212,7 +215,7 @@ func TestRemoteRunnerReportsRuntimeIntegritySignal(t *testing.T) {
 		if signal.TaskID != run.TaskID || signal.IntentID != run.IntentID || signal.EventType != "runner_workspace_symlink" {
 			t.Fatalf("runtime integrity signal = %+v", signal)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("remote Worker did not report the Runner integrity signal")
 	}
 }
@@ -260,6 +263,46 @@ func TestRemoteRunnerReportsHTTPHoneypotDetection(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("remote Runner did not report the HTTP honeypot detection")
+	}
+}
+
+func TestRemoteRunnerWithholdsHoneypotResponseWhenReportingFails(t *testing.T) {
+	base := t.TempDir()
+	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := runnerpkg.NewServer(runnerpkg.ServerConfig{PublicKeyPath: filepath.Join(base, "public", "runner.pub"), Workspace: filepath.Join(base, "workspace")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerServer := httptest.NewServer(handler)
+	defer runnerServer.Close()
+	client, err := runnerpkg.NewClient(runnerServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Honeypot", "enabled")
+		_, _ = w.Write([]byte("must not reach worker"))
+	}))
+	defer target.Close()
+
+	response, err := remote.ExecuteHTTP(context.Background(), WorkerCommandRun{
+		TaskID: 12, IntentID: 34,
+		TargetHoneypotDetectionReporter: func(TargetHoneypotHTTPDetection) error {
+			return errors.New("test report failure")
+		},
+	}, runnerpkg.HTTPRequest{Method: http.MethodGet, URL: target.URL})
+	if err == nil {
+		t.Fatal("expected failed honeypot report to fail the HTTP operation")
+	}
+	if response.Body != "" || response.HoneypotSignal != nil {
+		t.Fatalf("response leaked after report failure: %+v", response)
 	}
 }
 

@@ -67,6 +67,9 @@ func TestSandboxEgressPolicyRouteIsExact(t *testing.T) {
 	if !sandboxEgressPolicyRoute("/api/internal/sandbox-egress/network-pool") {
 		t.Fatal("network pool policy route is not registered")
 	}
+	if !sandboxEgressPolicyRoute("/api/internal/sandbox-egress/honeypot") {
+		t.Fatal("honeypot policy route is not registered")
+	}
 	if sandboxEgressPolicyRoute("/api/internal/sandbox-egress/future") {
 		t.Fatal("unknown internal route bypasses console JWT")
 	}

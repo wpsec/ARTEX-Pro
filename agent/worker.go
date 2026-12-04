@@ -473,6 +473,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID,
 		NetworkRestricted: networkRestricted, IsolatedWorkspace: isolationEnabled,
 		EgressProxy: runProxyAddr, EgressCACert: w.proxyCACert,
+		TargetHoneypotHTTPDetectionReporter: w.targetHoneypotHTTPReporter,
 	})
 	// Run the WAF preflight before the model chooses its first network action. The
 	// result is emitted through the ordinary activity path, so Engine applies the

@@ -49,7 +49,7 @@ start_child() {
 
 stop_child_group() {
 	if [ "$child_group" -ne 0 ]; then
-		kill -TERM -- "-$child_group" 2>/dev/null || true
+		kill -TERM "-$child_group" 2>/dev/null || true
 	elif [ "$child" -ne 0 ]; then
 		kill -TERM "$child" 2>/dev/null || true
 	fi

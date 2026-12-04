@@ -846,6 +846,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/internal/sandbox-egress/health", s.sandboxEgressPolicyHealth)
 	mux.HandleFunc("POST /api/internal/sandbox-egress/authorize", s.authorizeSandboxEgress)
+	mux.HandleFunc("POST /api/internal/sandbox-egress/honeypot", s.reportSandboxEgressHoneypot)
 	mux.HandleFunc("POST /api/internal/sandbox-egress/network-pool", s.authorizeSandboxNetworkPool)
 	mux.HandleFunc("POST /api/internal/sandbox-egress/denied", s.recordSandboxEgressHardDeny)
 	mux.HandleFunc("GET /api/stats", s.stats)

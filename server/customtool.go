@@ -441,7 +441,10 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		if !ok {
 			return actool.Errorf("蜜罐识别与规避任务的隔离 Runner 未提供自定义 HTTP 通道"), nil
 		}
-		response, err := executor.ExecuteHTTP(ctx, agent.WorkerCommandRun{TaskID: runInfo.TaskID, IntentID: runInfo.IntentID}, runner.HTTPRequest{
+		response, err := executor.ExecuteHTTP(ctx, agent.WorkerCommandRun{
+			TaskID: runInfo.TaskID, IntentID: runInfo.IntentID,
+			TargetHoneypotDetectionReporter: runInfo.TargetHoneypotHTTPDetectionReporter,
+		}, runner.HTTPRequest{
 			Method: method, URL: rawURL, Headers: headers, Body: body, TimeoutMS: spec.TimeoutMs, Proxy: strings.TrimSpace(spec.Proxy),
 		})
 		if err != nil {
@@ -449,6 +452,12 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		}
 		if response.IntegrityEvent != nil {
 			return actool.Errorf("隔离 Runner 报告环境完整性异常；任务已暂停"), nil
+		}
+		if response.HoneypotSignal != nil && agent.AutomaticTargetHoneypotAvoidanceApplies(response.HoneypotSignal.Confidence) {
+			if runInfo.TargetHoneypotHTTPDetectionReporter == nil {
+				return actool.Errorf("隔离 Runner 检测到高置信度蜜罐信号，但未接入任务处置；响应已拦截"), nil
+			}
+			return actool.Errorf("隔离 Runner 检测到高置信度蜜罐信号并已上报处置；响应已拦截"), nil
 		}
 		if response.IsError {
 			return actool.Errorf(response.Error), nil

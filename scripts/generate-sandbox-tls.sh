@@ -41,6 +41,8 @@ trap cleanup EXIT
 
 openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 365 \
   -subj "/CN=ARTEX Sandbox Internal CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -keyout "$cert_dir/internal-ca.key" \
   -out "$cert_dir/internal-ca.crt"
 
@@ -50,7 +52,7 @@ issue_server() {
     -subj "/CN=$dns_name" \
     -keyout "$cert_dir/$name.key" \
     -out "$cert_dir/$name.csr"
-  printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$dns_name" >"$cert_dir/$name.ext"
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nsubjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$dns_name" >"$cert_dir/$name.ext"
   openssl x509 -req -sha256 -days 365 \
     -in "$cert_dir/$name.csr" \
     -CA "$cert_dir/internal-ca.crt" -CAkey "$cert_dir/internal-ca.key" -CAcreateserial \
@@ -64,7 +66,7 @@ issue_client() {
     -subj "/CN=$common_name" \
     -keyout "$cert_dir/$name.key" \
     -out "$cert_dir/$name.csr"
-  printf 'extendedKeyUsage=clientAuth\n' >"$cert_dir/$name.ext"
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' >"$cert_dir/$name.ext"
   openssl x509 -req -sha256 -days 365 \
     -in "$cert_dir/$name.csr" \
     -CA "$cert_dir/internal-ca.crt" -CAkey "$cert_dir/internal-ca.key" -CAcreateserial \

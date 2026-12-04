@@ -203,9 +203,8 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 			TaskID: run.TaskID, IntentID: run.IntentID, TargetURL: request.URL,
 			Signal: signal.Signal, Confidence: signal.Confidence,
 		}); err != nil {
-			// The target request already completed. A temporary reporting problem must
-			// not turn a successful bounded operation into an unexplainable tool error.
 			log.Printf("[target-honeypot] 上报 Runner HTTP 检测结果失败: %v", err)
+			return runner.HTTPResponse{}, fmt.Errorf("上报 Runner HTTP 蜜罐检测结果失败")
 		}
 	}
 	return response, nil

@@ -78,7 +78,7 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 			return err
 		}
 		if !matched {
-			return nil
+			return errors.New("Runner HTTP 蜜罐信号未匹配到当前 Intent 已锚定资产")
 		}
 		return reportSignal(agent.TargetHoneypotSignal{
 			TaskID: taskID, IntentID: detection.IntentID, AssetID: assetID,

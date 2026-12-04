@@ -18,11 +18,12 @@ import (
 )
 
 type fakeEgressPolicy struct {
-	mu       sync.Mutex
-	readyErr error
-	response EgressPolicyResponse
-	requests []EgressPolicyRequest
-	reports  []EgressDenyReport
+	mu        sync.Mutex
+	readyErr  error
+	response  EgressPolicyResponse
+	requests  []EgressPolicyRequest
+	reports   []EgressDenyReport
+	honeypots []EgressHoneypotReport
 }
 
 type blockingEgressPolicy struct {
@@ -64,6 +65,13 @@ func (f *fakeEgressPolicy) ReportDenied(_ context.Context, report EgressDenyRepo
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reports = append(f.reports, report)
+	return nil
+}
+
+func (f *fakeEgressPolicy) ReportTargetHoneypot(_ context.Context, report EgressHoneypotReport) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.honeypots = append(f.honeypots, report)
 	return nil
 }
 
@@ -408,15 +416,16 @@ func TestEgressProxyUsesTaskPolicyForEveryAllowedDestination(t *testing.T) {
 
 func TestEgressProxyForwardsHTTPThroughFixedTrafficProxy(t *testing.T) {
 	t.Parallel()
-	var requestURI, host, proxyAuthorization string
+	var requestURI, host, proxyAuthorization, honeypotDetection string
 	trafficProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestURI, host = r.RequestURI, r.Host
 		proxyAuthorization = r.Header.Get("Proxy-Authorization")
+		honeypotDetection = r.Header.Get(sandboxHoneypotHeader)
 		w.Header().Set("X-Captured-By", "traffic-proxy")
 		w.WriteHeader(http.StatusCreated)
 	}))
 	t.Cleanup(trafficProxy.Close)
-	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true, DetectHoneypot: true}}
 	proxy, err := newEgressProxy(EgressProxyConfig{
 		ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token",
 		TrafficProxyURL: trafficProxy.URL, ProtectedCIDRs: []string{"10.0.0.0/8"},
@@ -427,10 +436,7 @@ func TestEgressProxyForwardsHTTPThroughFixedTrafficProxy(t *testing.T) {
 	resolverCalls := 0
 	proxy.resolver = func(_ context.Context, _ string) ([]netip.Addr, error) {
 		resolverCalls++
-		if resolverCalls == 1 {
-			return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
-		}
-		return []netip.Addr{netip.MustParseAddr("10.1.2.3")}, nil
+		return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
 	}
 	proxy.mu.Lock()
 	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
@@ -447,6 +453,9 @@ func TestEgressProxyForwardsHTTPThroughFixedTrafficProxy(t *testing.T) {
 	if requestURI != "http://allowed.example.test:8080/path?value=1" || host != "allowed.example.test:8080" {
 		t.Fatalf("traffic proxy request = %q host=%q", requestURI, host)
 	}
+	if honeypotDetection != "enabled" {
+		t.Fatalf("traffic proxy honeypot detection = %q", honeypotDetection)
+	}
 	if resolverCalls != 1 {
 		t.Fatalf("destination DNS lookups = %d, want 1", resolverCalls)
 	}
@@ -455,13 +464,28 @@ func TestEgressProxyForwardsHTTPThroughFixedTrafficProxy(t *testing.T) {
 		t.Fatalf("traffic proxy did not receive a signed Sandbox capability: %q", proxyAuthorization)
 	}
 	claims, err := proxy.verifyProxyToken(token)
-	if err != nil || claims.TaskID != 42 || claims.Host != "allowed.example.test" || claims.HTTPHost != "allowed.example.test:8080" {
+	if err != nil || claims.TaskID != 42 || claims.Host != "allowed.example.test" || claims.HTTPHost != "allowed.example.test:8080" || !claims.DetectHoneypot {
 		t.Fatalf("traffic proxy capability claims = %#v, err=%v", claims, err)
 	}
 	policy.mu.Lock()
-	defer policy.mu.Unlock()
 	if len(policy.requests) != 1 || policy.requests[0].Host != "allowed.example.test" {
+		policy.mu.Unlock()
 		t.Fatalf("task policy requests = %#v", policy.requests)
+	}
+	policy.response = EgressPolicyResponse{Allowed: true}
+	policy.mu.Unlock()
+
+	request = httptest.NewRequest(http.MethodGet, "http://allowed.example.test:8080/runner-controlled", nil)
+	request.Host = "allowed.example.test:8080"
+	request.Header.Set(sandboxHoneypotHeader, "enabled")
+	request.RemoteAddr = "127.0.0.1:12345"
+	response = httptest.NewRecorder()
+	proxy.DataHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("unmarked response = %d", response.Code)
+	}
+	if honeypotDetection != "" {
+		t.Fatalf("runner-controlled honeypot detection header was forwarded: %q", honeypotDetection)
 	}
 }
 

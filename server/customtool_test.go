@@ -17,16 +17,28 @@ import (
 
 type fakeIsolatedHTTPExecutor struct {
 	agent.DirectWorkerCommandRunner
-	called  bool
-	run     agent.WorkerCommandRun
-	request runner.HTTPRequest
+	called   bool
+	run      agent.WorkerCommandRun
+	request  runner.HTTPRequest
+	response runner.HTTPResponse
 }
 
 func (f *fakeIsolatedHTTPExecutor) ExecuteHTTP(_ context.Context, run agent.WorkerCommandRun, request runner.HTTPRequest) (runner.HTTPResponse, error) {
 	f.called = true
 	f.run = run
 	f.request = request
-	return runner.HTTPResponse{Status: http.StatusAccepted, Body: `{"source":"runner"}`}, nil
+	if f.response.Status == 0 {
+		f.response = runner.HTTPResponse{Status: http.StatusAccepted, Body: `{"source":"runner"}`}
+	}
+	if signal := f.response.HoneypotSignal; signal != nil && run.TargetHoneypotDetectionReporter != nil {
+		if err := run.TargetHoneypotDetectionReporter(agent.TargetHoneypotHTTPDetection{
+			TaskID: run.TaskID, IntentID: run.IntentID, TargetURL: request.URL,
+			Signal: signal.Signal, Confidence: signal.Confidence,
+		}); err != nil {
+			return runner.HTTPResponse{}, err
+		}
+	}
+	return f.response, nil
 }
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -175,11 +187,19 @@ func TestRunHTTPTool(t *testing.T) {
 
 func TestIsolatedHTTPToolUsesTaskRunner(t *testing.T) {
 	executor := &fakeIsolatedHTTPExecutor{}
+	var reported agent.TargetHoneypotHTTPDetection
+	reporter := func(detection agent.TargetHoneypotHTTPDetection) error {
+		reported = detection
+		return nil
+	}
 	execRaw, _ := json.Marshal(map[string]any{
 		"method": "POST", "url": "https://target.invalid/{asset}",
 		"headers": map[string]string{"Authorization": "Bearer {token}"}, "body": `{"asset":"{asset}"}`,
 	})
-	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 17, IntentID: 23, IsolatedWorkspace: true})
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{
+		TaskID: 17, IntentID: 23, IsolatedWorkspace: true,
+		TargetHoneypotHTTPDetectionReporter: reporter,
+	})
 	result, err := (&Server{workerCommandRunner: executor}).runHTTPTool(ctx, execRaw, map[string]any{"asset": "host", "token": "masked"}, nil)
 	if err != nil || result.IsError || !executor.called {
 		t.Fatalf("isolated HTTP result=%+v err=%v called=%v", result, err, executor.called)
@@ -187,8 +207,31 @@ func TestIsolatedHTTPToolUsesTaskRunner(t *testing.T) {
 	if executor.run.TaskID != 17 || executor.run.IntentID != 23 || executor.request.URL != "https://target.invalid/host" || executor.request.Headers["Authorization"] != "Bearer masked" {
 		t.Fatalf("runner request=%+v run=%+v", executor.request, executor.run)
 	}
+	if executor.run.TargetHoneypotDetectionReporter == nil {
+		t.Fatal("task honeypot reporter was not forwarded to the isolated Runner")
+	}
 	if got := result.Flatten(); !strings.Contains(got, `"status":202`) || !strings.Contains(got, "source") {
 		t.Fatalf("runner response=%q", got)
+	}
+
+	executor.response = runner.HTTPResponse{
+		Status: 200, Body: "target body",
+		HoneypotSignal: &runner.HoneypotSignal{Signal: "interaction_trap", Confidence: "high"},
+	}
+	result, err = (&Server{workerCommandRunner: executor}).runHTTPTool(ctx, execRaw, map[string]any{"asset": "host", "token": "masked"}, nil)
+	if err != nil || !result.IsError || strings.Contains(result.Flatten(), "target body") {
+		t.Fatalf("high-confidence honeypot response was exposed: result=%+v err=%v", result, err)
+	}
+	if reported.TaskID != 17 || reported.IntentID != 23 || reported.TargetURL != "https://target.invalid/host" {
+		t.Fatalf("honeypot reporter context=%+v", reported)
+	}
+
+	ctxWithoutReporter := agent.WithRunInfo(context.Background(), agent.RunInfo{
+		TaskID: 17, IntentID: 23, IsolatedWorkspace: true,
+	})
+	result, err = (&Server{workerCommandRunner: executor}).runHTTPTool(ctxWithoutReporter, execRaw, map[string]any{"asset": "host", "token": "masked"}, nil)
+	if err != nil || !result.IsError || strings.Contains(result.Flatten(), "target body") || !strings.Contains(result.Flatten(), "未接入任务处置") {
+		t.Fatalf("unreported high-confidence signal must be withheld without claiming avoidance: result=%+v err=%v", result, err)
 	}
 }
 

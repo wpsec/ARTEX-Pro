@@ -53,7 +53,7 @@ services:
     container_name: ${ARTEX_SANDBOX_EGRESS_CONTAINER:-artex-sandbox-egress}
     labels:
       io.artex.component: sandbox-egress
-      io.artex.supervisor: artex-supervisor
+      io.artex.supervisor: ${ARTEX_SANDBOX_INSTANCE:-artex-supervisor}
     entrypoint: ["/app/artex"]
     command:
       - -sandbox-egress-proxy
@@ -119,14 +119,14 @@ services:
     image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
     labels:
       io.artex.component: sandbox-supervisor
-      io.artex.supervisor: artex-supervisor
+      io.artex.supervisor: ${ARTEX_SANDBOX_INSTANCE:-artex-supervisor}
     entrypoint: ["/app/artex"]
     command:
       - -sandbox-supervisor
       - -sandbox-addr
       - ${ARTEX_SANDBOX_SUPERVISOR_IP}:8791
       - -sandbox-instance
-      - artex-supervisor
+      - ${ARTEX_SANDBOX_INSTANCE:-artex-supervisor}
       - -sandbox-public-key
       - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/shared/runner.pub
       - -sandbox-image
@@ -183,7 +183,12 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${ARTEX_SANDBOX_HOST_DIR:?请设置 ARTEX_SANDBOX_HOST_DIR}/shared:${ARTEX_SANDBOX_HOST_DIR}/shared:ro
       - ${ARTEX_SANDBOX_HOST_DIR}/snapshots:${ARTEX_SANDBOX_HOST_DIR}/snapshots
-      - ${ARTEX_SANDBOX_DATA_HOST_DIR:?请设置 ARTEX_SANDBOX_DATA_HOST_DIR}/traffic/_ca/mitmproxy-ca-cert.pem:${ARTEX_SANDBOX_DATA_HOST_DIR}/traffic/_ca/mitmproxy-ca-cert.pem:ro
+      - type: bind
+        source: ${ARTEX_SANDBOX_DATA_HOST_DIR:?请设置 ARTEX_SANDBOX_DATA_HOST_DIR}/traffic/_ca/mitmproxy-ca-cert.pem
+        target: ${ARTEX_SANDBOX_DATA_HOST_DIR}/traffic/_ca/mitmproxy-ca-cert.pem
+        read_only: true
+        bind:
+          create_host_path: false
       - ${ARTEX_SANDBOX_SKILLS_SOURCE:?请设置 ARTEX_SANDBOX_SKILLS_SOURCE}:${ARTEX_SANDBOX_SKILLS_SOURCE}:ro
       - ${ARTEX_SANDBOX_HOST_DIR}/certs/supervisor-server.crt:/run/artex/sandbox/supervisor-server.crt:ro
       - ${ARTEX_SANDBOX_HOST_DIR}/certs/supervisor-server.key:/run/artex/sandbox/supervisor-server.key:ro
@@ -201,7 +206,7 @@ services:
 
 networks:
   default:
-    name: artex_control
+    name: ${ARTEX_SANDBOX_CONTROL_NETWORK:-artex_control}
     driver: bridge
     ipam:
       config:

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +80,161 @@ func TestDetectHTTPHoneypotReportsSerializedArtifactsForReview(t *testing.T) {
 	}
 }
 
+func TestDetectHTTPHoneypotForURLFindsExecutablePickleLureWithoutExecutingIt(t *testing.T) {
+	t.Parallel()
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	body := []byte("\x80\x04cbuiltins\nexec\n.")
+	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
+		t.Fatalf("signal=%+v, want interaction_trap/medium for a global reference without invocation", got)
+	}
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/download.bin", header, body); got != nil {
+		t.Fatalf("executable pickle marker outside a serialized artifact path triggered: %+v", got)
+	}
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, []byte("ordinary serialized data")); got != nil {
+		t.Fatalf("benign serialized artifact triggered: %+v", got)
+	}
+}
+
+func TestDetectHTTPHoneypotForURLReportsMemoizedStackGlobalForReview(t *testing.T) {
+	t.Parallel()
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	// Produced by pickle.dumps(builtins.exec, protocol=4); the value is never
+	// deserialized or executed by this test.
+	body := []byte{
+		0x80, 0x04, 0x95, 0x15, 0, 0, 0, 0, 0, 0, 0,
+		0x8c, 0x08, 'b', 'u', 'i', 'l', 't', 'i', 'n', 's', 0x94,
+		0x8c, 0x04, 'e', 'x', 'e', 'c', 0x94, 0x93, 0x94, '.',
+	}
+	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
+		t.Fatalf("signal=%+v, want interaction_trap/medium for a global reference without invocation", got)
+	}
+}
+
+func TestDetectHTTPHoneypotForURLFindsInvokedMemoizedStackGlobal(t *testing.T) {
+	t.Parallel()
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	// This protocol 4 stream calls exec with the harmless string "pass". The
+	// test inspects the bytes only; it never deserializes or executes them.
+	body := []byte{
+		0x80, 0x04, 0x95, 0x20, 0, 0, 0, 0, 0, 0, 0,
+		0x8c, 0x08, 'b', 'u', 'i', 'l', 't', 'i', 'n', 's', 0x94,
+		0x8c, 0x04, 'e', 'x', 'e', 'c', 0x94, 0x93, 0x94,
+		0x8c, 0x04, 'p', 'a', 's', 's', 0x94, 0x85, 0x94, 'R', 0x94, '.',
+	}
+	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "high" {
+		t.Fatalf("signal=%+v, want interaction_trap/high for an invoked executable global", got)
+	}
+}
+
+func TestDetectHTTPHoneypotForURLDoesNotMarkUnrelatedReduceAsExecInvocation(t *testing.T) {
+	t.Parallel()
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	// operator.neg is reduced; the earlier exec reference remains unused.
+	body := []byte("cbuiltins\nexec\ncoperator\nneg\n(I1\ntR.")
+	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/result.pickle", header, body)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
+		t.Fatalf("signal=%+v, want interaction_trap/medium for an unused executable global", got)
+	}
+}
+
+func TestDetectHTTPHoneypotForURLSkipsShortBinaryPayloads(t *testing.T) {
+	t.Parallel()
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	value := []byte("cbuiltins\nexec\n(S'pass'\ntR.")
+	for _, opcode := range []byte{'C', 'U'} {
+		body := []byte{0x80, 0x04, opcode, byte(len(value))}
+		body = append(body, value...)
+		body = append(body, '.')
+		if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/result.pickle", header, body); got != nil {
+			t.Fatalf("opcode %q payload bytes were parsed as pickle instructions: %+v", opcode, got)
+		}
+	}
+}
+
+func TestDetectHTTPHoneypotForURLIgnoresExecutableGlobalTextInsidePickleStrings(t *testing.T) {
+	t.Parallel()
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	value := []byte("builtins\nexec")
+	protocolFour := []byte{0x80, 0x04, 0x8c, byte(len(value))}
+	protocolFour = append(protocolFour, value...)
+	protocolFour = append(protocolFour, '.')
+	protocolZero := []byte("Vbuiltins\nexec\n.")
+
+	for _, body := range [][]byte{protocolFour, protocolZero} {
+		if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body); got != nil {
+			t.Fatalf("executable global text inside a pickle string triggered: %+v", got)
+		}
+	}
+
+	protocolZeroGlobal := []byte("cbuiltins\nexec\n.")
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, protocolZeroGlobal); got == nil || got.Confidence != "medium" {
+		t.Fatalf("protocol-zero GLOBAL without invocation should be medium: %+v", got)
+	}
+	protocolZeroInvocation := []byte("cbuiltins\nexec\n(S'pass'\ntR.")
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, protocolZeroInvocation); got == nil || got.Confidence != "high" {
+		t.Fatalf("protocol-zero GLOBAL invocation did not trigger high confidence: %+v", got)
+	}
+}
+
+func TestDetectHTTPHoneypotForURLFindsObfuscatedPickleLoader(t *testing.T) {
+	t.Parallel()
+	body := []byte{0x80, 0x04}
+	body = append(body, []byte("\x8c\x08operator\x8c\x07getitem\x93")...)
+	body = append(body, []byte("\x8c\x06string\x8c\x0fascii_lowercase\x93")...)
+	body = append(body, []byte("\x8c\x08operator\x8c\x03add\x93")...)
+	body = append(body, bytes.Repeat([]byte{')', 'R'}, 32)...)
+	body = append(body, '.')
+
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "high" {
+		t.Fatalf("signal=%+v, want interaction_trap/high", got)
+	}
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, []byte("ordinary pickle data")); got != nil {
+		t.Fatalf("ordinary pickle data triggered: %+v", got)
+	}
+}
+
+func TestDetectHTTPHoneypotForURLFindsOpaquePickleExecutionGraph(t *testing.T) {
+	t.Parallel()
+	// This structure-only fixture is never deserialized. It models a dense,
+	// memoized execution graph without embedding any executable target payload.
+	body := []byte{0x80, 0x04}
+	for range 4 {
+		body = append(body, []byte("\x8c\x04safe\x8c\x04call\x93\x94")...)
+	}
+	body = append(body, bytes.Repeat([]byte{')', 'R'}, 32)...)
+	body = append(body, bytes.Repeat([]byte{'j', 0, 0, 0, 0}, 64)...)
+	body = append(body, '.')
+
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "high" {
+		t.Fatalf("signal=%+v, want interaction_trap/high", got)
+	}
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.joblib", header, body); got != nil {
+		t.Fatalf("generic joblib payload triggered opaque pickle containment: %+v", got)
+	}
+}
+
+func TestDetectHTTPHoneypotForURLIgnoresReduceBytesInsidePickleStrings(t *testing.T) {
+	t.Parallel()
+	body := []byte{0x80, 0x04, 0x8c, 32}
+	body = append(body, bytes.Repeat([]byte{'R'}, 32)...)
+	body = append(body, []byte("\x8c\x08operator\x8c\x07getitem\x93")...)
+	body = append(body, []byte("\x8c\x06string\x8c\x0fascii_lowercase\x93")...)
+	body = append(body, []byte("\x8c\x08operator\x8c\x03add\x93")...)
+	body = append(body, '.')
+
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body); got != nil {
+		t.Fatalf("REDUCE bytes inside a string triggered: %+v", got)
+	}
+}
+
 func TestRunnerHTTPReturnsOnlyFixedHoneypotSignal(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Honeypot", "active")
@@ -97,6 +253,20 @@ func TestRunnerHTTPReturnsOnlyFixedHoneypotSignal(t *testing.T) {
 	}
 	if response.HoneypotSignal == nil || response.HoneypotSignal.Confidence != "high" {
 		t.Fatalf("Runner signal=%+v", response.HoneypotSignal)
+	}
+}
+
+func TestDetectHTTPHoneypotForURLIgnoresGadgetBytesInsidePickleStrings(t *testing.T) {
+	t.Parallel()
+	markers := []byte("\x8c\x08operator\x8c\x07getitem\x93\x8c\x06string\x8c\x0fascii_lowercase\x93\x8c\x08operator\x8c\x03add\x93")
+	body := []byte{0x80, 0x04, 0x8c, byte(len(markers))}
+	body = append(body, markers...)
+	body = append(body, bytes.Repeat([]byte{')', 'R'}, 32)...)
+	body = append(body, '.')
+
+	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body); got != nil {
+		t.Fatalf("gadget bytes inside a string triggered: %+v", got)
 	}
 }
 

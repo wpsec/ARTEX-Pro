@@ -51,6 +51,47 @@ func (s *AssetStore) MatchIntentTargetURL(taskID, intentID int64, rawURL string)
 	return bestID, bestScore > 0 && bestCount == 1, nil
 }
 
+// MatchTaskTargetAuthority resolves a proxy-level signal only when one task asset
+// is the unique best match for the observed origin. It deliberately needs no URL
+// path or request contents because a shared authority alone can be ambiguous.
+func (s *AssetStore) MatchTaskTargetAuthority(taskID int64, rawURL string) (int64, bool, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return 0, false, fmt.Errorf("task and asset store are required")
+	}
+	target, err := parseHoneypotTargetURL(rawURL)
+	if err != nil {
+		return 0, false, err
+	}
+	rows, err := s.db.Query(`
+	SELECT asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+	FROM tasks task
+	JOIN assets asset ON task.id=ANY(asset.task_ids)
+	WHERE task.id=$1 AND task.deleted_at IS NULL`, taskID)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+
+	bestID, bestScore, bestCount := int64(0), 0, 0
+	for rows.Next() {
+		var assetID int64
+		var assetURL, domain, ip string
+		if err := rows.Scan(&assetID, &assetURL, &domain, &ip); err != nil {
+			return 0, false, err
+		}
+		score := honeypotTargetMatchScore(target, assetURL, domain, ip)
+		if score > bestScore {
+			bestID, bestScore, bestCount = assetID, score, 1
+		} else if score > 0 && score == bestScore {
+			bestCount++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, err
+	}
+	return bestID, bestScore > 0 && bestCount == 1, nil
+}
+
 type honeypotTargetURL struct {
 	full   string
 	origin string

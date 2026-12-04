@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"testing"
 	"time"
+
+	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 
 func TestValidateProxyURL(t *testing.T) {
@@ -108,6 +110,32 @@ func TestSandboxUpstreamProxyRequiresCapabilityAndFailsClosed(t *testing.T) {
 	request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("artex-sandbox:capability.token")))
 	if _, err := tr.upstreamProxyForRequest(request); err == nil {
 		t.Fatal("Sandbox capability without a configured upstream must fail closed")
+	}
+}
+
+func TestSinkRequestheadersCorrelatesMarkedPlainHTTP(t *testing.T) {
+	const capability = "task-capability"
+	flow := &mproxy.Flow{
+		Request: &mproxy.Request{
+			Method: http.MethodGet,
+			Header: http.Header{
+				"Proxy-Authorization":             []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("artex-sandbox:" + capability))},
+				"X-Sandbox-Honeypot-Detection": []string{"enabled"},
+			},
+		},
+		ConnContext: &mproxy.ConnContext{ClientConn: &mproxy.ClientConn{}},
+	}
+	s := &sink{t: &Traffic{}}
+	s.Requestheaders(flow)
+
+	if got := s.sandboxHoneypotToken(flow); got != capability {
+		t.Fatalf("plain HTTP honeypot capability = %q", got)
+	}
+	if got := flow.Request.Header.Get("Proxy-Authorization"); got != "" {
+		t.Fatalf("Proxy-Authorization leaked after capture: %q", got)
+	}
+	if got := flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"); got != "" {
+		t.Fatalf("honeypot marker leaked after capture: %q", got)
 	}
 }
 
