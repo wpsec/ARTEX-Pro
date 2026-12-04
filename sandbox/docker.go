@@ -1121,6 +1121,7 @@ func (s *DockerSupervisor) startArgsForNetwork(name string, taskID int64, skillS
 		"-runner-public-key", publicKeyMount,
 		"-runner-workspace", "/workspace",
 		"-runner-proxy", proxyURL,
+		"-runner-egress-capability-proxy",
 	)
 	if socksURL != "" {
 		args = append(args, "-runner-socks-proxy", socksURL)

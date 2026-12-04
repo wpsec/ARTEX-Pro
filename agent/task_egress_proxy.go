@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -168,87 +167,23 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 }
 
 func taskServiceAllowlist(intent *db.Node) (map[string]approvedTaskService, bool) {
-	if intent == nil {
+	profiles, restricted := db.TaskCyberspaceApprovedServices(intent)
+	if !restricted {
 		return nil, false
 	}
-	var payload struct {
-		Source        string                         `json:"source"`
-		ExecutionMode string                         `json:"execution_mode"`
-		ScopeHost     string                         `json:"scope_host"`
-		ServiceHints  []db.TaskCyberspaceServiceHint `json:"service_hints"`
-	}
-	if err := json.Unmarshal(intent.Payload, &payload); err != nil {
-		return map[string]approvedTaskService{}, true
-	}
-	if payload.Source != "cyberspace_search" || payload.ExecutionMode != db.TaskCyberspaceExecutionApprovedServices {
-		return nil, false
-	}
-	services := make(map[string]approvedTaskService, len(payload.ServiceHints))
-	scopeHost := normalizeServiceHost(payload.ScopeHost)
-	if len(payload.ServiceHints) == 0 {
-		return services, true
-	}
-	for _, hint := range payload.ServiceHints {
-		host := normalizeServiceHost(hint.Host)
-		if host == "" {
-			host = scopeHost
-		}
-		port, err := strconv.Atoi(strings.TrimSpace(hint.Port))
-		if host == "" || err != nil || port < 1 || port > 65535 {
-			return map[string]approvedTaskService{}, true
-		}
+	services := make(map[string]approvedTaskService, len(profiles))
+	for _, profile := range profiles {
 		service := approvedTaskService{
-			Host:             host,
-			Port:             port,
-			HTTPHost:         normalizeServiceHost(hint.HTTPHost),
-			TLSMode:          strings.ToLower(strings.TrimSpace(hint.TLSMode)),
-			TLSServerName:    normalizeServiceHost(hint.TLSServerName),
-			AllowInsecureTLS: hint.AllowInsecureTLS,
+			Host:             profile.Host,
+			Port:             profile.Port,
+			Scheme:           profile.Scheme,
+			ConnectAddress:   profile.ConnectAddress,
+			HTTPHost:         profile.HTTPHost,
+			TLSMode:          profile.TLSMode,
+			TLSServerName:    profile.TLSServerName,
+			AllowInsecureTLS: profile.AllowInsecureTLS,
 		}
-		if service.TLSMode == "" {
-			service.TLSMode = "auto"
-		}
-		if service.TLSMode != "auto" && service.TLSMode != "none" && service.TLSMode != "explicit" {
-			return map[string]approvedTaskService{}, true
-		}
-		if service.TLSMode == "explicit" && service.TLSServerName == "" {
-			return map[string]approvedTaskService{}, true
-		}
-		if service.TLSMode != "explicit" {
-			service.TLSServerName = ""
-		}
-		if strings.TrimSpace(hint.ConnectAddress) != "" {
-			ip := net.ParseIP(strings.TrimSpace(hint.ConnectAddress))
-			if ip == nil {
-				return map[string]approvedTaskService{}, true
-			}
-			service.ConnectAddress = ip.String()
-		}
-		protocol := strings.ToLower(strings.TrimSpace(hint.Protocol))
-		if strings.Contains(protocol, "http") {
-			if strings.Contains(protocol, "https") {
-				service.Scheme = "https"
-				if !addTaskServiceEndpoint(services, serviceScopeKey(host, port, "https"), service) {
-					return map[string]approvedTaskService{}, true
-				}
-			}
-			if strings.Contains(protocol, "http") && !strings.HasPrefix(protocol, "https") {
-				service.Scheme = "http"
-				if !addTaskServiceEndpoint(services, serviceScopeKey(host, port, "http"), service) {
-					return map[string]approvedTaskService{}, true
-				}
-			}
-			continue
-		}
-		if protocol != "" {
-			continue
-		}
-		if scheme, ok := cyberspaceHTTPHintScheme(port); ok {
-			service.Scheme = scheme
-			if !addTaskServiceEndpoint(services, serviceScopeKey(host, port, scheme), service) {
-				return map[string]approvedTaskService{}, true
-			}
-		}
+		services[serviceScopeKey(service.Host, service.Port, service.Scheme)] = service
 	}
 	return services, true
 }

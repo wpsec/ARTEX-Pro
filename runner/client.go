@@ -175,6 +175,17 @@ func (c *Client) HTTP(ctx context.Context, taskID, intentID int64, request HTTPR
 	if request.TimeoutMS > 0 {
 		lifetime = time.Duration(request.TimeoutMS)*time.Millisecond + 30*time.Second
 	}
+	if intentID > 0 && strings.TrimSpace(request.Proxy) == "" {
+		egressRequest, err := EgressRequestForURL(request.URL)
+		if err != nil {
+			return HTTPResponse{}, err
+		}
+		egressCapability, err := c.signer.IssueEgress(taskID, intentID, egressRequest, lifetime)
+		if err != nil {
+			return HTTPResponse{}, err
+		}
+		request.EgressCapability = egressCapability
+	}
 	capability, err := c.signer.IssueHTTP(taskID, intentID, request, lifetime)
 	if err != nil {
 		return HTTPResponse{}, err

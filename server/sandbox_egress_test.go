@@ -41,7 +41,7 @@ func TestSandboxEgressTunnelCannotBypassBlockedURL(t *testing.T) {
 		{"tcp", "other.example.test", 443, true},
 	} {
 		request := sandbox.EgressPolicyRequest{TaskID: 1, Host: test.host, Port: test.port, Scheme: test.scheme}
-		decision := sandboxEgressAssetGate(block, nil, []string{test.host}, nil, "", request)
+		decision := sandboxEgressAssetGate(block, nil, []string{test.host}, nil, nil, request)
 		if decision.Allowed != test.allowed {
 			t.Errorf("%s %s:%d allowed=%v", test.scheme, test.host, test.port, decision.Allowed)
 		}

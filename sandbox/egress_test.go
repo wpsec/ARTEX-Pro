@@ -10,11 +10,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 type fakeEgressPolicy struct {
@@ -385,7 +388,7 @@ func TestEgressProxyRejectsUnregisteredAndProtectedDestinationsBeforePolicy(t *t
 	if len(policy.requests) != 0 {
 		t.Fatalf("protected destination reached policy: %#v", policy.requests)
 	}
-	if !reflect.DeepEqual(policy.reports, []EgressDenyReport{{TaskID: 42, Category: "protected_destination"}}) {
+	if !reflect.DeepEqual(policy.reports, []EgressDenyReport{{TaskID: 42, Category: "protected_destination", Host: "protected.example.test", Port: 80}}) {
 		t.Fatalf("protected destination reports = %#v", policy.reports)
 	}
 }
@@ -411,6 +414,64 @@ func TestEgressProxyUsesTaskPolicyForEveryAllowedDestination(t *testing.T) {
 	}
 	if got := policy.requests[0]; got.TaskID != 42 || got.Host != "allowed.example.test" || got.Port != 8080 || got.Scheme != "http" {
 		t.Fatalf("policy request = %#v", got)
+	}
+}
+
+func TestEgressProxyForwardsOnlySignedIntentCapability(t *testing.T) {
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
+	proxy := newTestEgressProxy(t, policy)
+	base := t.TempDir()
+	signer, err := runner.LoadOrCreateSigner(filepath.Join(base, "private", "runner.key"), filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.egressVerifier, err = runner.LoadVerifier(filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.mu.Lock()
+	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	proxy.mu.Unlock()
+	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) {
+		request, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		if got := request.Header.Get(runner.EgressCapabilityHeader); got != "" {
+			t.Errorf("egress capability reached upstream: %q", got)
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+	}}
+	destination, err := runner.NewEgressRequest("allowed.example.test", 80, "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability, err := signer.IssueEgress(42, 77, destination, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "http://allowed.example.test/", nil)
+	request.RemoteAddr = "192.0.2.10:12345"
+	request.Header.Set(runner.EgressCapabilityHeader, capability)
+	response := httptest.NewRecorder()
+	proxy.DataHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("first capability request status = %d", response.Code)
+	}
+	policy.mu.Lock()
+	requests := append([]EgressPolicyRequest(nil), policy.requests...)
+	policy.mu.Unlock()
+	if len(requests) != 1 || requests[0].IntentID != 77 {
+		t.Fatalf("policy requests = %#v", requests)
+	}
+
+	replay := httptest.NewRequest(http.MethodGet, "http://allowed.example.test/", nil)
+	replay.RemoteAddr = "192.0.2.10:12345"
+	replay.Header.Set(runner.EgressCapabilityHeader, capability)
+	response = httptest.NewRecorder()
+	proxy.DataHandler().ServeHTTP(response, replay)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("replayed capability request status = %d", response.Code)
 	}
 }
 

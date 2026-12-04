@@ -11,8 +11,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,23 +23,29 @@ import (
 const (
 	// ProtocolVersion prevents control-plane and Runner binaries with incompatible
 	// capability claims from being paired during a rolling deployment.
-	ProtocolVersion = 3
-	commandAudience = "artex-worker-command/v3"
+	ProtocolVersion = 4
+	commandAudience = "artex-worker-command/v4"
 )
 
 const (
 	OperationCommand    = "command"
 	OperationFile       = "file"
 	OperationHTTP       = "http"
+	OperationEgress     = "egress"
 	OperationRevokeTask = "revoke_task"
 	OperationCloseTask  = "close_task"
 
 	operationCommand    = OperationCommand
 	operationFile       = OperationFile
 	operationHTTP       = OperationHTTP
+	operationEgress     = OperationEgress
 	operationRevokeTask = OperationRevokeTask
 	operationCloseTask  = OperationCloseTask
 )
+
+// EgressCapabilityHeader is accepted only by the Sandbox egress proxy and is
+// stripped before traffic reaches the recording proxy or target service.
+const EgressCapabilityHeader = "X-Artex-Egress-Capability"
 
 // Capability is a short-lived, single-command authorization. The Runner sees
 // only a public-key-verifiable claim; issuing it requires the private key that
@@ -51,6 +60,14 @@ type Capability struct {
 	RequestHash string `json:"req_hash,omitempty"`
 	IssuedAt    int64  `json:"iat"`
 	ExpiresAt   int64  `json:"exp"`
+}
+
+// EgressRequest is the connection identity bound to a capability used at the
+// Sandbox egress boundary. It never carries command text or HTTP content.
+type EgressRequest struct {
+	Host   string
+	Port   int
+	Scheme string
 }
 
 // Signer issues command capabilities for a configured remote Runner.
@@ -79,6 +96,19 @@ func (v *Verifier) Verify(raw string) (Capability, error) {
 		return Capability{}, fmt.Errorf("runner verifier is unavailable")
 	}
 	return verifyCapability(v.public, raw, time.Now())
+}
+
+// VerifyEgress checks that raw authorizes exactly one HTTP(S) destination.
+func (v *Verifier) VerifyEgress(raw string, request EgressRequest) (Capability, error) {
+	claim, err := v.Verify(raw)
+	if err != nil || claim.Operation != operationEgress {
+		return Capability{}, fmt.Errorf("invalid runner egress capability")
+	}
+	requestHash, err := egressRequestHash(request)
+	if err != nil || !capabilityBindsRequest(claim, requestHash) {
+		return Capability{}, fmt.Errorf("runner egress capability does not match destination")
+	}
+	return claim, nil
 }
 
 // LoadOrCreateSigner keeps its private key under control-plane storage and
@@ -217,6 +247,19 @@ func (s *Signer) IssueHTTP(taskID, intentID int64, request HTTPRequest, lifetime
 	return s.issue(Capability{TaskID: taskID, IntentID: intentID, Operation: operationHTTP, RequestHash: requestHash}, lifetime)
 }
 
+// IssueEgress authorizes one intent-bound HTTP(S) destination at the Sandbox
+// boundary. The Runner can forward it but cannot mint or retarget it.
+func (s *Signer) IssueEgress(taskID, intentID int64, request EgressRequest, lifetime time.Duration) (string, error) {
+	if taskID <= 0 || intentID <= 0 {
+		return "", fmt.Errorf("task and intent ids must be positive")
+	}
+	requestHash, err := egressRequestHash(request)
+	if err != nil {
+		return "", err
+	}
+	return s.issue(Capability{TaskID: taskID, IntentID: intentID, Operation: operationEgress, RequestHash: requestHash}, lifetime)
+}
+
 // IssueTaskRevocation authorizes invalidating all previously issued capabilities
 // for one task and stopping its currently running commands.
 func (s *Signer) IssueTaskRevocation(taskID int64, lifetime time.Duration) (string, error) {
@@ -300,6 +343,10 @@ func verifyCapability(public ed25519.PublicKey, raw string, now time.Time) (Capa
 		if claim.IntentID < 0 || claim.RequestHash == "" {
 			return Capability{}, fmt.Errorf("runner operation capability is invalid")
 		}
+	case operationEgress:
+		if claim.IntentID <= 0 || claim.RequestHash == "" {
+			return Capability{}, fmt.Errorf("runner egress capability is invalid")
+		}
 	case operationRevokeTask, operationCloseTask:
 		if claim.IntentID != 0 || claim.RequestHash != "" {
 			return Capability{}, fmt.Errorf("runner revocation capability is invalid")
@@ -341,16 +388,71 @@ func fileRequestHash(request FileRequest) (string, error) {
 
 func httpRequestHash(request HTTPRequest) (string, error) {
 	return requestHash(struct {
-		Method    string            `json:"method"`
-		URL       string            `json:"url"`
-		Headers   map[string]string `json:"headers"`
-		Body      string            `json:"body"`
-		TimeoutMS int               `json:"timeout_ms"`
-		Proxy     string            `json:"proxy"`
+		EgressCapability string            `json:"egress_capability"`
+		Method           string            `json:"method"`
+		URL              string            `json:"url"`
+		Headers          map[string]string `json:"headers"`
+		Body             string            `json:"body"`
+		TimeoutMS        int               `json:"timeout_ms"`
+		Proxy            string            `json:"proxy"`
 	}{
-		Method: request.Method, URL: request.URL, Headers: request.Headers, Body: request.Body,
-		TimeoutMS: request.TimeoutMS, Proxy: request.Proxy,
+		EgressCapability: request.EgressCapability, Method: request.Method, URL: request.URL, Headers: request.Headers,
+		Body: request.Body, TimeoutMS: request.TimeoutMS, Proxy: request.Proxy,
 	})
+}
+
+// EgressRequestForURL canonicalizes a custom HTTP URL into the facts an HTTP
+// proxy can observe for direct requests and CONNECT tunnels alike.
+func EgressRequestForURL(rawURL string) (EgressRequest, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return EgressRequest{}, fmt.Errorf("invalid egress URL")
+	}
+	port := 0
+	if rawPort := u.Port(); rawPort != "" {
+		port, err = strconv.Atoi(rawPort)
+		if err != nil {
+			return EgressRequest{}, fmt.Errorf("invalid egress URL port")
+		}
+	}
+	return NewEgressRequest(u.Hostname(), port, u.Scheme)
+}
+
+// NewEgressRequest validates and normalizes the exact destination seen by the
+// Sandbox egress proxy.
+func NewEgressRequest(host string, port int, scheme string) (EgressRequest, error) {
+	host = strings.Trim(strings.TrimSpace(strings.ToLower(host)), "[]")
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	if scheme != "http" && scheme != "https" {
+		return EgressRequest{}, fmt.Errorf("egress scheme must be http or https")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	} else {
+		host = strings.TrimSuffix(host, ".")
+		if host == "" || strings.ContainsAny(host, "/@ ") {
+			return EgressRequest{}, fmt.Errorf("egress host is invalid")
+		}
+	}
+	if port == 0 {
+		if scheme == "https" {
+			port = 443
+		} else {
+			port = 80
+		}
+	}
+	if port < 1 || port > 65535 {
+		return EgressRequest{}, fmt.Errorf("egress port is invalid")
+	}
+	return EgressRequest{Host: host, Port: port, Scheme: scheme}, nil
+}
+
+func egressRequestHash(request EgressRequest) (string, error) {
+	normalized, err := NewEgressRequest(request.Host, request.Port, request.Scheme)
+	if err != nil {
+		return "", err
+	}
+	return requestHash(normalized)
 }
 
 func requestHash(value any) (string, error) {

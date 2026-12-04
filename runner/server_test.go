@@ -120,12 +120,17 @@ func TestRunnerHTTPExecutesSignedRequestAndRejectsPayloadChanges(t *testing.T) {
 	t.Cleanup(target.Close)
 
 	signer, _, httpServer := newRunnerTestServer(t)
-	request := HTTPRequest{Method: http.MethodPost, URL: target.URL, Headers: map[string]string{"X-Task": "approved"}, Body: "approved"}
+	request := HTTPRequest{Method: http.MethodPost, URL: target.URL, Headers: map[string]string{"X-Task": "approved"}, Body: "approved", EgressCapability: "bound-egress-capability"}
 	capability, err := signer.IssueHTTP(12, 34, request, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.Capability = capability
+	request.EgressCapability = "modified-egress-capability"
+	if got := runnerHTTPStatus(httpServer.URL, request); got != http.StatusUnauthorized {
+		t.Fatalf("modified egress capability status=%d, want %d", got, http.StatusUnauthorized)
+	}
+	request.EgressCapability = "bound-egress-capability"
 	request.Body = "modified"
 	if got := runnerHTTPStatus(httpServer.URL, request); got != http.StatusUnauthorized {
 		t.Fatalf("modified HTTP request status=%d, want %d", got, http.StatusUnauthorized)

@@ -88,15 +88,42 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	host, err := normalizeSandboxEgressHost(request.Host)
-	if err != nil || request.TaskID <= 0 || request.Port < 1 || request.Port > 65535 || (request.Scheme != "http" && request.Scheme != "https" && request.Scheme != "tcp") {
+	if err != nil || request.TaskID <= 0 || request.IntentID < 0 || request.Port < 1 || request.Port > 65535 || (request.Scheme != "http" && request.Scheme != "https" && request.Scheme != "tcp") {
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "请求目标无效"})
 		return
 	}
 	request.Host = host
-	allowed, reason, err := s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, request.Host)
+	service, serviceScoped, err := s.sandboxEgressApprovedService(request)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "已批准服务画像读取失败")
+		return
+	}
+	if request.IntentID > 0 && !serviceScoped {
+		s.writeSandboxEgressDenied(request.TaskID, "service_profile", request.Host, request.Port)
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "未命中当前意图的已批准服务画像"})
+		return
+	}
+	matchHost := request.Host
+	if serviceScoped {
+		matchHost = service.Host
+	}
+	var allowed bool
+	var reason string
+	if serviceScoped {
+		allowed, reason, err = s.m.Assets().TaskCyberspaceExecutionTargetMatch(r.Context(), request.TaskID, matchHost)
+	} else {
+		allowed, reason, err = s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, matchHost)
+	}
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "任务授权范围检查失败")
 		return
+	}
+	if !allowed && serviceScoped && service.ConnectAddress != "" {
+		allowed, reason, err = s.m.Assets().TaskCyberspaceExecutionTargetMatch(r.Context(), request.TaskID, service.ConnectAddress)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "服务连接地址授权范围检查失败")
+			return
+		}
 	}
 	if !allowed {
 		s.writeSandboxEgressDenied(request.TaskID, "scope", request.Host, request.Port)
@@ -115,13 +142,24 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	}
 	blockRules := append(globalBlock, taskBlock...)
 	var domains, ips []string
-	if ip := net.ParseIP(request.Host); ip != nil {
-		ips = []string{ip.String()}
-	} else {
-		domains = []string{db.DomainKey(request.Host)}
+	serviceURLs := []string{}
+	addEndpoint := func(host string) {
+		if ip := net.ParseIP(host); ip != nil {
+			ips = append(ips, ip.String())
+		} else {
+			domains = append(domains, db.DomainKey(host))
+		}
+		serviceURLs = append(serviceURLs, request.Scheme+"://"+net.JoinHostPort(host, strconv.Itoa(request.Port)))
 	}
-	serviceURL := request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port))
-	if decision := sandboxEgressAssetGate(blockRules, taskAllow, domains, ips, serviceURL, request); !decision.Allowed {
+	if serviceScoped {
+		addEndpoint(service.Host)
+		if service.ConnectAddress != "" {
+			addEndpoint(service.ConnectAddress)
+		}
+	} else {
+		addEndpoint(request.Host)
+	}
+	if decision := sandboxEgressAssetGate(blockRules, taskAllow, domains, ips, serviceURLs, request); !decision.Allowed {
 		s.writeSandboxEgressDenied(request.TaskID, "intercept", request.Host, request.Port)
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
 		return
@@ -131,6 +169,46 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		Allowed: true, Reason: reason,
 		DetectHoneypot: taskFound && task.AntiHoneypotEnabled,
 	})
+}
+
+// sandboxEgressApprovedService resolves a capability-bound intent locally. It
+// never accepts a profile selected by the Runner; only the persisted intent may
+// widen a connection address to its approved virtual-host identity.
+func (s *Server) sandboxEgressApprovedService(request sandbox.EgressPolicyRequest) (db.TaskCyberspaceApprovedService, bool, error) {
+	if request.IntentID == 0 {
+		return db.TaskCyberspaceApprovedService{}, false, nil
+	}
+	if s == nil || s.m == nil || s.m.PG() == nil {
+		return db.TaskCyberspaceApprovedService{}, false, errors.New("task store is unavailable")
+	}
+	task, ok := s.m.Task(strconv.FormatInt(request.TaskID, 10))
+	if !ok || task == nil || task.ExpID <= 0 {
+		return db.TaskCyberspaceApprovedService{}, false, nil
+	}
+	store := task.Store
+	if store == nil {
+		store = s.m.PG().Exploration(task.ExpID)
+	}
+	intent, err := store.GetNode(request.IntentID)
+	if err != nil {
+		return db.TaskCyberspaceApprovedService{}, false, err
+	}
+	if intent == nil || intent.Kind != "intent" {
+		return db.TaskCyberspaceApprovedService{}, false, nil
+	}
+	profiles, restricted := db.TaskCyberspaceApprovedServices(intent)
+	if !restricted {
+		return db.TaskCyberspaceApprovedService{}, false, nil
+	}
+	for _, profile := range profiles {
+		if profile.Scheme != request.Scheme || profile.Port != request.Port {
+			continue
+		}
+		if request.Host == profile.Host || request.Host == profile.ConnectAddress || request.Host == profile.HTTPHost {
+			return profile, true, nil
+		}
+	}
+	return db.TaskCyberspaceApprovedService{}, false, nil
 }
 
 func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Request) {
@@ -290,7 +368,10 @@ func (s *Server) writeSandboxEgressDenied(taskID int64, category, host string, p
 
 // A TCP or TLS tunnel has no path. Reject it when an exact URL block shares its
 // authority, otherwise opening a socket could bypass asset containment.
-func sandboxEgressAssetGate(block, allow []db.AssetInterceptRule, domains, ips []string, serviceURL string, request sandbox.EgressPolicyRequest) db.AssetGateDecision {
+func sandboxEgressAssetGate(block, allow []db.AssetInterceptRule, domains, ips, serviceURLs []string, request sandbox.EgressPolicyRequest) db.AssetGateDecision {
+	if len(serviceURLs) == 0 {
+		serviceURLs = []string{request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port))}
+	}
 	if request.Scheme == "tcp" || request.Scheme == "https" {
 		for _, rule := range block {
 			if !rule.Enabled || rule.Kind != "exact_url" {
@@ -300,21 +381,28 @@ func sandboxEgressAssetGate(block, allow []db.AssetInterceptRule, domains, ips [
 			if err != nil || u.Hostname() == "" {
 				continue
 			}
-			host, err := normalizeSandboxEgressHost(u.Hostname())
-			if err != nil || host != request.Host {
-				continue
-			}
-			port := u.Port()
-			if port == "" && u.Scheme == "http" {
-				port = "80"
-			}
-			if port == "" && u.Scheme == "https" {
-				port = "443"
-			}
-			if port == strconv.Itoa(request.Port) {
-				return db.AssetGateDecision{Allowed: false, Reason: rule.Reason()}
+			for _, serviceURL := range serviceURLs {
+				service, parseErr := url.Parse(serviceURL)
+				if parseErr != nil {
+					continue
+				}
+				host, hostErr := normalizeSandboxEgressHost(u.Hostname())
+				serviceHost, serviceErr := normalizeSandboxEgressHost(service.Hostname())
+				if hostErr != nil || serviceErr != nil || host != serviceHost {
+					continue
+				}
+				port := u.Port()
+				if port == "" && u.Scheme == "http" {
+					port = "80"
+				}
+				if port == "" && u.Scheme == "https" {
+					port = "443"
+				}
+				if port == service.Port() || (service.Port() == "" && port == strconv.Itoa(request.Port)) {
+					return db.AssetGateDecision{Allowed: false, Reason: rule.Reason()}
+				}
 			}
 		}
 	}
-	return db.EvaluateAssetGate(block, allow, domains, ips, []string{serviceURL})
+	return db.EvaluateAssetGate(block, allow, domains, ips, serviceURLs)
 }

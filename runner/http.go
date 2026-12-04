@@ -24,13 +24,14 @@ type activeHTTPRequest struct{ cancel context.CancelFunc }
 // HTTPRequest is an already-rendered custom HTTP tool request. The capability
 // binds every field that can affect the Runner's network behavior.
 type HTTPRequest struct {
-	Capability string            `json:"capability"`
-	Method     string            `json:"method"`
-	URL        string            `json:"url"`
-	Headers    map[string]string `json:"headers"`
-	Body       string            `json:"body"`
-	TimeoutMS  int               `json:"timeout_ms"`
-	Proxy      string            `json:"proxy,omitempty"`
+	Capability       string            `json:"capability"`
+	EgressCapability string            `json:"egress_capability,omitempty"`
+	Method           string            `json:"method"`
+	URL              string            `json:"url"`
+	Headers          map[string]string `json:"headers"`
+	Body             string            `json:"body"`
+	TimeoutMS        int               `json:"timeout_ms"`
+	Proxy            string            `json:"proxy,omitempty"`
 }
 
 // HTTPResponse returns the same status and body shape as the existing custom
@@ -134,13 +135,23 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	for key, value := range request.Headers {
 		req.Header.Set(key, value)
 	}
+	// This header is reserved for the internal Sandbox boundary. A custom tool
+	// must never be able to relay a caller-supplied value to an upstream service.
+	req.Header.Del(EgressCapabilityHeader)
 	proxyAddr := strings.TrimSpace(request.Proxy)
 	proxyCA := ""
+	egressCapability := ""
 	if proxyAddr == "" {
 		proxyAddr = s.proxyAddr
 		proxyCA = s.proxyCA
+		if s.egressCapabilityProxy {
+			egressCapability = strings.TrimSpace(request.EgressCapability)
+		}
 	}
-	transport, err := runnerHTTPTransport(proxyAddr, proxyCA)
+	if egressCapability != "" && proxyAddr != "" {
+		req.Header.Set(EgressCapabilityHeader, egressCapability)
+	}
+	transport, err := runnerHTTPTransport(proxyAddr, proxyCA, egressCapability)
 	if err != nil {
 		return HTTPResponse{IsError: true, Error: "Runner HTTP 代理不可用"}
 	}
@@ -186,7 +197,7 @@ func runnerProxyServerName(host string) string {
 	return "ip-" + hex.EncodeToString(sum[:]) + ".invalid"
 }
 
-func runnerHTTPTransport(proxyAddr, proxyCA string) (*http.Transport, error) {
+func runnerHTTPTransport(proxyAddr, proxyCA, egressCapability string) (*http.Transport, error) {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return nil, fmt.Errorf("default HTTP transport is unavailable")
@@ -199,6 +210,10 @@ func runnerHTTPTransport(proxyAddr, proxyCA string) (*http.Transport, error) {
 			return nil, fmt.Errorf("invalid Runner HTTP proxy")
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
+		if strings.TrimSpace(egressCapability) != "" {
+			transport.ProxyConnectHeader = make(http.Header)
+			transport.ProxyConnectHeader.Set(EgressCapabilityHeader, egressCapability)
+		}
 	}
 	if strings.TrimSpace(proxyCA) == "" {
 		return transport, nil

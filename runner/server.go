@@ -27,14 +27,15 @@ const (
 // ServerConfig defines an isolated Runner process. The public key is the only
 // trust material it consumes from the control plane.
 type ServerConfig struct {
-	PublicKeyPath       string
-	Workspace           string
-	ProxyAddr           string
-	SocksProxyAddr      string
-	ProxyCACert         string
-	SkillsDir           string
-	RequireNonRoot      bool
-	RequireReadOnlyRoot bool
+	PublicKeyPath               string
+	Workspace                   string
+	ProxyAddr                   string
+	SocksProxyAddr              string
+	ProxyCACert                 string
+	EnableEgressCapabilityProxy bool
+	SkillsDir                   string
+	RequireNonRoot              bool
+	RequireReadOnlyRoot         bool
 }
 
 // CommandRequest contains an already-authorized command. It has no filesystem
@@ -85,14 +86,15 @@ type revokeRequest struct {
 // scratch paths. A capability is consumed before execution so transport replay
 // cannot launch the same command twice while this Runner remains alive.
 type Server struct {
-	publicKey           ed25519.PublicKey
-	workspace           string
-	proxyAddr           string
-	socksProxyAddr      string
-	proxyCA             string
-	skillsDir           string
-	requireNonRoot      bool
-	requireReadOnlyRoot bool
+	publicKey             ed25519.PublicKey
+	workspace             string
+	proxyAddr             string
+	socksProxyAddr        string
+	proxyCA               string
+	egressCapabilityProxy bool
+	skillsDir             string
+	requireNonRoot        bool
+	requireReadOnlyRoot   bool
 
 	mu   sync.Mutex
 	used map[string]int64
@@ -176,7 +178,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load runner public key: %w", err)
 	}
-	return &Server{publicKey: publicKey, workspace: workspace, proxyAddr: proxyAddr, socksProxyAddr: socksProxy, proxyCA: proxyCA, skillsDir: skillsDir, requireNonRoot: cfg.RequireNonRoot, requireReadOnlyRoot: cfg.RequireReadOnlyRoot,
+	return &Server{publicKey: publicKey, workspace: workspace, proxyAddr: proxyAddr, socksProxyAddr: socksProxy, proxyCA: proxyCA, egressCapabilityProxy: cfg.EnableEgressCapabilityProxy, skillsDir: skillsDir, requireNonRoot: cfg.RequireNonRoot, requireReadOnlyRoot: cfg.RequireReadOnlyRoot,
 		used: make(map[string]int64), revoked: make(map[int64]int64), active: make(map[int64]map[*exec.Cmd]struct{}), activeHTTP: make(map[int64]map[*activeHTTPRequest]struct{}), scratchTTL: defaultScratchTTL}, nil
 }
 

@@ -94,6 +94,8 @@ services:
       - /run/artex/sandbox/egress-policy-client.key
       - -sandbox-egress-policy-tls-server-name
       - artex
+      - -sandbox-egress-runner-public-key
+      - /run/artex/sandbox/runner.pub
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -113,6 +115,7 @@ services:
       - ${ARTEX_SANDBOX_HOST_DIR}/certs/egress-policy-client.key:/run/artex/sandbox/egress-policy-client.key:ro
       - ${ARTEX_SANDBOX_HOST_DIR}/secrets/egress-admin.token:/run/artex/sandbox/egress-admin.token:ro
       - ${ARTEX_SANDBOX_HOST_DIR}/secrets/policy.token:/run/artex/sandbox/policy.token:ro
+      - ${ARTEX_SANDBOX_HOST_DIR}/shared/runner.pub:/run/artex/sandbox/runner.pub:ro
     depends_on:
       artex:
         condition: service_started

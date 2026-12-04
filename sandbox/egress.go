@@ -58,10 +58,11 @@ type sandboxProxyTokenClaims struct {
 // gateway intentionally never forwards command text, request bodies, or Runner
 // capabilities to the control-plane policy endpoint.
 type EgressPolicyRequest struct {
-	TaskID int64  `json:"task_id"`
-	Host   string `json:"host"`
-	Port   int    `json:"port"`
-	Scheme string `json:"scheme"`
+	TaskID   int64  `json:"task_id"`
+	IntentID int64  `json:"intent_id,omitempty"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Scheme   string `json:"scheme"`
 }
 
 // EgressPolicyResponse is deliberately narrow so a denied connection cannot
@@ -312,17 +313,18 @@ func (a *HTTPPolicyAuthorizer) ReportTargetHoneypot(ctx context.Context, input E
 // internal Sandbox network; AdminAddr belongs on a separate control network or
 // loopback listener which task containers cannot reach.
 type EgressProxyConfig struct {
-	ListenAddr      string
-	SocksAddr       string
-	AdminAddr       string
-	UpstreamAddr    string
-	AdminToken      string
-	PolicyEndpoint  string
-	PolicyToken     string
-	TrafficProxyURL string
-	ProtectedCIDRs  []string
-	PolicyTLS       *tls.Config
-	AdminTLS        *tls.Config
+	ListenAddr          string
+	SocksAddr           string
+	AdminAddr           string
+	UpstreamAddr        string
+	AdminToken          string
+	PolicyEndpoint      string
+	PolicyToken         string
+	TrafficProxyURL     string
+	ProtectedCIDRs      []string
+	PolicyTLS           *tls.Config
+	AdminTLS            *tls.Config
+	RunnerPublicKeyPath string
 }
 
 type egressRegistration struct {
@@ -344,6 +346,7 @@ type EgressProxy struct {
 	adminToken          string
 	trafficProxyAddress string
 	protected           []netip.Prefix
+	egressVerifier      *runner.Verifier
 
 	mu               sync.RWMutex
 	registrations    map[netip.Addr]egressRegistration
@@ -354,6 +357,8 @@ type EgressProxy struct {
 	deniedMu         sync.Mutex
 	denied           map[string]struct{}
 	deniedCount      map[int64]int
+	capabilityMu     sync.Mutex
+	usedCapabilities map[string]int64
 
 	resolver func(context.Context, string) ([]netip.Addr, error)
 	dialer   egressDialer
@@ -393,6 +398,14 @@ func newEgressProxy(cfg EgressProxyConfig, policy EgressPolicyAuthorizer) (*Egre
 	if len(protected) == 0 {
 		return nil, errors.New("at least one sandbox protected CIDR is required")
 	}
+	var egressVerifier *runner.Verifier
+	if path := strings.TrimSpace(cfg.RunnerPublicKeyPath); path != "" {
+		var err error
+		egressVerifier, err = runner.LoadVerifier(path)
+		if err != nil {
+			return nil, fmt.Errorf("load Sandbox egress capability verifier: %w", err)
+		}
+	}
 	p := &EgressProxy{
 		policy:              policy,
 		adminToken:          strings.TrimSpace(cfg.AdminToken),
@@ -403,6 +416,8 @@ func newEgressProxy(cfg EgressProxyConfig, policy EgressPolicyAuthorizer) (*Egre
 		activeRequests:      make(map[uint64]egressRequest),
 		denied:              make(map[string]struct{}),
 		deniedCount:         make(map[int64]int),
+		egressVerifier:      egressVerifier,
+		usedCapabilities:    make(map[string]int64),
 		resolver: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
@@ -825,7 +840,12 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "HTTPS proxy requests must use CONNECT", http.StatusBadRequest)
 		return
 	}
-	_, decision, err := p.checkDestinationWithPolicy(r.Context(), taskID, host, port, scheme)
+	intentID, err := p.egressIntentID(r, taskID, host, port, scheme)
+	if err != nil {
+		http.Error(w, "sandbox egress denied", http.StatusForbidden)
+		return
+	}
+	_, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), taskID, intentID, host, port, scheme)
 	if err != nil {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
 		return
@@ -839,7 +859,7 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		p.serveConnect(w, r, host, port, token, decision.DetectHoneypot)
 		return
 	}
-	hostDetection, err := p.authorizeHTTPHost(r.Context(), taskID, r, host, port, scheme)
+	hostDetection, err := p.authorizeHTTPHostWithIntent(r.Context(), taskID, intentID, r, host, port, scheme)
 	if err != nil {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
 		return
@@ -917,6 +937,54 @@ func egressDestination(r *http.Request) (host string, port int, scheme string, e
 	return host, port, r.URL.Scheme, err
 }
 
+// egressIntentID accepts an intent only when it arrives in a control-plane
+// signed, destination-bound capability. The header is removed even on denial so
+// it can never escape through the recording proxy.
+func (p *EgressProxy) egressIntentID(r *http.Request, taskID int64, host string, port int, scheme string) (int64, error) {
+	if r == nil {
+		return 0, errors.New("egress request is unavailable")
+	}
+	raw := strings.TrimSpace(r.Header.Get(runner.EgressCapabilityHeader))
+	r.Header.Del(runner.EgressCapabilityHeader)
+	if raw == "" {
+		return 0, nil
+	}
+	if p == nil || p.egressVerifier == nil {
+		return 0, errors.New("egress capability verifier is unavailable")
+	}
+	request, err := runner.NewEgressRequest(host, port, scheme)
+	if err != nil {
+		return 0, err
+	}
+	claim, err := p.egressVerifier.VerifyEgress(raw, request)
+	if err != nil || claim.TaskID != taskID {
+		return 0, errors.New("egress capability is invalid")
+	}
+	if !p.consumeEgressCapability(claim) {
+		return 0, errors.New("egress capability was already used")
+	}
+	return claim.IntentID, nil
+}
+
+func (p *EgressProxy) consumeEgressCapability(claim runner.Capability) bool {
+	if p == nil || claim.ID == "" || claim.ExpiresAt <= time.Now().UnixNano() {
+		return false
+	}
+	now := time.Now().UnixNano()
+	p.capabilityMu.Lock()
+	defer p.capabilityMu.Unlock()
+	for id, expiresAt := range p.usedCapabilities {
+		if expiresAt <= now {
+			delete(p.usedCapabilities, id)
+		}
+	}
+	if _, used := p.usedCapabilities[claim.ID]; used {
+		return false
+	}
+	p.usedCapabilities[claim.ID] = claim.ExpiresAt
+	return true
+}
+
 func splitEgressHostPort(value string, defaultPort int) (string, int, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -960,6 +1028,10 @@ func (p *EgressProxy) checkDestination(ctx context.Context, taskID int64, host s
 }
 
 func (p *EgressProxy) checkDestinationWithPolicy(ctx context.Context, taskID int64, host string, port int, scheme string) (netip.Addr, EgressPolicyResponse, error) {
+	return p.checkDestinationWithIntentPolicy(ctx, taskID, 0, host, port, scheme)
+}
+
+func (p *EgressProxy) checkDestinationWithIntentPolicy(ctx context.Context, taskID, intentID int64, host string, port int, scheme string) (netip.Addr, EgressPolicyResponse, error) {
 	addresses, err := p.resolveAddresses(ctx, host)
 	if err != nil {
 		return netip.Addr{}, EgressPolicyResponse{}, err
@@ -979,7 +1051,7 @@ func (p *EgressProxy) checkDestinationWithPolicy(ctx context.Context, taskID int
 	}
 	policyCtx, cancel := context.WithTimeout(ctx, egressPolicyTimeout)
 	defer cancel()
-	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, Host: host, Port: port, Scheme: scheme})
+	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme})
 	if err != nil {
 		return netip.Addr{}, EgressPolicyResponse{}, err
 	}
@@ -990,6 +1062,10 @@ func (p *EgressProxy) checkDestinationWithPolicy(ctx context.Context, taskID int
 }
 
 func (p *EgressProxy) authorizeHTTPHost(ctx context.Context, taskID int64, r *http.Request, targetHost string, targetPort int, scheme string) (bool, error) {
+	return p.authorizeHTTPHostWithIntent(ctx, taskID, 0, r, targetHost, targetPort, scheme)
+}
+
+func (p *EgressProxy) authorizeHTTPHostWithIntent(ctx context.Context, taskID, intentID int64, r *http.Request, targetHost string, targetPort int, scheme string) (bool, error) {
 	requestHost := strings.TrimSpace(r.Host)
 	if requestHost == "" {
 		requestHost = r.URL.Host
@@ -1003,7 +1079,7 @@ func (p *EgressProxy) authorizeHTTPHost(ctx context.Context, taskID int64, r *ht
 	}
 	policyCtx, cancel := context.WithTimeout(ctx, egressPolicyTimeout)
 	defer cancel()
-	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, Host: host, Port: port, Scheme: scheme})
+	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme})
 	if err != nil {
 		return false, err
 	}
@@ -1113,6 +1189,7 @@ func (p *EgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request, token st
 	}
 	request.Header.Del("Proxy-Authorization")
 	request.Header.Del("Proxy-Connection")
+	request.Header.Del(runner.EgressCapabilityHeader)
 	// The Runner controls the original request headers, so only egress may mark a
 	// flow for honeypot correlation after policy authorization.
 	request.Header.Del(sandboxHoneypotHeader)

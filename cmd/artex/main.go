@@ -70,6 +70,7 @@ func run() int {
 		runnerWorkspace                = flag.String("runner-workspace", "/workspace", "isolated Worker Runner scratch root")
 		runnerProxy                    = flag.String("runner-proxy", "", "egress proxy reachable from the Worker Runner")
 		runnerSocksProxy               = flag.String("runner-socks-proxy", "", "task-authorized SOCKS5 TCP proxy reachable from the Worker Runner")
+		runnerEgressCapabilityProxy    = flag.Bool("runner-egress-capability-proxy", false, "enable signed egress capability headers for the Sandbox egress proxy")
 		runnerProxyCA                  = flag.String("runner-proxy-ca", "", "CA certificate path inside the Worker Runner")
 		runnerSkillsDir                = flag.String("runner-skills-dir", "", "read-only skills snapshot path inside the Worker Runner")
 		runnerURL                      = flag.String("runner-url", strings.TrimSpace(os.Getenv("ARTEX_RUNNER_URL")), "dedicated Worker Runner endpoint")
@@ -124,6 +125,7 @@ func run() int {
 		sandboxEgressPolicyCert        = flag.String("sandbox-egress-policy-tls-cert", "", "Sandbox egress policy mTLS client certificate file")
 		sandboxEgressPolicyKey         = flag.String("sandbox-egress-policy-tls-key", "", "Sandbox egress policy mTLS client private-key file")
 		sandboxEgressPolicyServerName  = flag.String("sandbox-egress-policy-tls-server-name", "", "Sandbox egress policy TLS server name")
+		sandboxEgressRunnerPublicKey   = flag.String("sandbox-egress-runner-public-key", "", "Runner capability public-key file shared read-only with Sandbox egress")
 	)
 	flag.Parse()
 	modeCount := 0
@@ -137,7 +139,7 @@ func run() int {
 		return 1
 	}
 	if *runnerMode {
-		return runWorkerRunner(*runnerAddr, *runnerPublicKey, *runnerWorkspace, *runnerProxy, *runnerProxyCA, *runnerSkillsDir, *runnerSocksProxy)
+		return runWorkerRunner(*runnerAddr, *runnerPublicKey, *runnerWorkspace, *runnerProxy, *runnerProxyCA, *runnerSkillsDir, *runnerSocksProxy, *runnerEgressCapabilityProxy)
 	}
 	if *sandboxMode {
 		if strings.TrimSpace(*sandboxTaskNetworkPool) == "" || strings.TrimSpace(*sandboxEgressContainer) == "" {
@@ -199,6 +201,7 @@ func run() int {
 			AdminToken: adminToken, PolicyEndpoint: *sandboxEgressPolicyURL,
 			PolicyToken: policyToken, TrafficProxyURL: *sandboxEgressTrafficProxyURL,
 			ProtectedCIDRs: splitSandboxEgressCIDRs(*sandboxEgressProtectedCIDRs), PolicyTLS: policyTLS, AdminTLS: adminTLS,
+			RunnerPublicKeyPath: *sandboxEgressRunnerPublicKey,
 		})
 	}
 	policyToken, err := readOptionalSandboxSecret(*sandboxEgressPolicyTokenFile, "Sandbox egress 策略令牌")
