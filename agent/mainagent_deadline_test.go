@@ -22,6 +22,27 @@ func TestMainAgentSystemIncludesExecutionDeadline(t *testing.T) {
 	}
 }
 
+func TestPausedMainAgentToolsExcludeExecutionCapabilities(t *testing.T) {
+	tools := pausedMainAgentTools(NewToolSet(nil, "human"))
+	names := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		names[tool.Name()] = true
+	}
+	for _, name := range []string{
+		"graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
+		"get_worker_output", "get_worker_trace", "search_all_worker_traces", "list_assets", "list_untested_assets",
+	} {
+		if !names[name] {
+			t.Fatalf("paused chat is missing read-only tool %q", name)
+		}
+	}
+	for _, name := range []string{"add_intent", "add_hint", "set_goals", "set_constraints", "steer_work", "Bash", "Read", "Write"} {
+		if names[name] {
+			t.Fatalf("paused chat must not expose execution-capable tool %q", name)
+		}
+	}
+}
+
 func TestMainAgentChatSkipsSetupAfterDeadline(t *testing.T) {
 	windowClosed := errors.New("run window closed")
 	ctx, cancel := context.WithDeadlineCause(t.Context(), time.Now().Add(-time.Second), windowClosed)

@@ -184,6 +184,44 @@ func TestTaskRunWindowGuardPausesExpiredTaskAndCancelsInFlight(t *testing.T) {
 	}
 }
 
+func TestTaskChatAcceptsReadOnlyMessageAfterRunWindowCloses(t *testing.T) {
+	if _, _, err := db.DSN(); err != nil {
+		t.Skip("requires a PostgreSQL fixture")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	now := time.Now().UTC()
+	task, err := m.CreateTaskWithOptions("window fixture", "accept paused chat", db.TaskCreateOptions{
+		RunWindow: &db.TaskRunWindow{End: now.Add(time.Hour).Format("15:04"), TimeZone: "UTC"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	task.runWindowMu.Lock()
+	task.runWindow.stopsAt = now.Add(-time.Second)
+	task.runWindowMu.Unlock()
+	s := &Server{
+		m:          m,
+		engine:     NewEngine(m),
+		ctx:        context.Background(),
+		chatBusy:   map[string]bool{},
+		chatCancel: map[string]context.CancelCauseFunc{},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/chat?task="+task.ID, strings.NewReader(`{"message":"当前进展如何？"}`))
+	rec := httptest.NewRecorder()
+	s.chat(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "任务已暂停") {
+		t.Fatalf("paused chat status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if s.chatBusy[task.ID] {
+		t.Fatal("read-only paused chat left task chat busy")
+	}
+}
+
 func TestTaskRunWindowHTTPDoesNotApplyStaleEdit(t *testing.T) {
 	if _, _, err := db.DSN(); err != nil {
 		t.Skip("requires a PostgreSQL fixture")

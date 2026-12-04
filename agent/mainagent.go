@@ -108,6 +108,17 @@ func mainAgentTools(tsx *ToolSet, runner WorkerCommandRunner, run WorkerCommandR
 	return append(base, runner.BashTool(run))
 }
 
+// pausedMainAgentTools intentionally exposes only task evidence readers. A paused
+// task must remain discussable, but an operator message must not revive execution
+// through an intent, a mutable task tool, a shell, an MCP, or a network client.
+func pausedMainAgentTools(tsx *ToolSet) []actool.CoreTool {
+	return []actool.CoreTool{
+		tsx.graphOverview(), tsx.listFindings(), tsx.listFacts(), tsx.nodeDetail(),
+		tsx.expandDigest(), tsx.getWorkerOutput(), tsx.getWorkerTrace(), tsx.searchAllWorkerTraces(),
+		tsx.listAssets(), tsx.listUntestedAssets(),
+	}
+}
+
 // mainAgentDefaultTmpl is the built-in EDITABLE body (段 [A]) of the main agent
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间
 // 产物输出规约 tail is code-owned (artifactSpec), appended after rendering.
@@ -142,26 +153,43 @@ func mainAgentSystem(ctx context.Context, goal, dataDir, workDir string, isolate
 	return system
 }
 
-// Chat handles one human message and returns the assistant reply. emit, if
+// Chat handles one human message while the task is allowed to execute.
+func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, hooks harness.HookRunner, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
+	return m.chat(ctx, taskID, mainSeg, as, ts, goal, message, hooks, emit, notify, resume, notifyGoal, notifyHint, false)
+}
+
+// ChatPaused keeps an operator conversation available after a task is paused
+// without giving that turn any capability to execute or queue target work.
+func (m *MainAgent) ChatPaused(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, hooks harness.HookRunner, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
+	return m.chat(ctx, taskID, mainSeg, as, ts, goal, message, hooks, emit, notify, resume, notifyGoal, notifyHint, true)
+}
+
+// chat handles one human message and returns the assistant reply. emit, if
 // non-nil, receives each execution step (thinking / tool_use / tool_result /
 // text / result) so the main-agent session shows its work — exactly like the
 // worker/planner sessions — not just the final answer.
-func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, hooks harness.HookRunner, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
+func (m *MainAgent) chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, hooks harness.HookRunner, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string), paused bool) (string, error) {
 	if err := context.Cause(ctx); err != nil {
 		return "", err
 	}
 	runProxyAddr := m.proxyAddr
-	scopedEgress, networkRestricted, err := taskScopedEgressForRun(ctx, m.proxyAddr, as, taskID, nil)
-	if err != nil {
-		return "", err
-	}
-	if networkRestricted {
-		defer func() {
-			if err := scopedEgress.Close(); err != nil {
-				log.Printf("[task-egress] task %d main agent: close scoped proxy: %v", taskID, err)
-			}
-		}()
-		runProxyAddr = scopedEgress.URL()
+	networkRestricted := false
+	if paused {
+		runProxyAddr = ""
+	} else {
+		scopedEgress, restricted, err := taskScopedEgressForRun(ctx, m.proxyAddr, as, taskID, nil)
+		if err != nil {
+			return "", err
+		}
+		networkRestricted = restricted
+		if networkRestricted {
+			defer func() {
+				if err := scopedEgress.Close(); err != nil {
+					log.Printf("[task-egress] task %d main agent: close scoped proxy: %v", taskID, err)
+				}
+			}()
+			runProxyAddr = scopedEgress.URL()
+		}
 	}
 
 	tsx := NewToolSet(ts, "human")
@@ -185,16 +213,39 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	isolationEnabled := runnerUsesIsolatedWorkspace(runner)
 	commandRun := WorkerCommandRun{TaskID: taskID, IntentID: mainAgentIntentID, WorkingDir: mainDir, ProxyAddr: runProxyAddr, ProxyCACert: m.proxyCACert}
 	// 领域工具留在控制面；隔离模式只把文件和命令能力替换为 Runner 实现。
-	base := mainAgentTools(tsx, runner, commandRun)
+	var base []actool.CoreTool
+	if paused {
+		base = pausedMainAgentTools(tsx)
+	} else {
+		base = mainAgentTools(tsx, runner, commandRun)
+	}
 	ctx = WithRunInfo(ctx, RunInfo{
 		TaskID: taskID, ExplorationID: explorationID(ts),
 		NetworkRestricted: networkRestricted, IsolatedWorkspace: isolationEnabled,
 		EgressProxy: runProxyAddr, EgressCACert: m.proxyCACert,
 	})
-	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
+	var (
+		tools   []actool.CoreTool
+		def     DeferredInfo
+		cleanup func()
+	)
+	if paused {
+		// Visible MCP and custom tools can have side effects outside the task
+		// runner protocol. Do not even connect them for a paused conversation.
+		tools = make([]actool.CoreTool, len(base))
+		for i, tool := range base {
+			tools[i] = guardPanic(tool)
+		}
+		cleanup = func() {}
+	} else {
+		tools, def, cleanup = AugmentTools(ctx, "mainagent", base)
+	}
 	defer cleanup()
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	sysBody := mainAgentSystem(ctx, goal, m.workDir, mainDir, isolationEnabled)
+	if paused {
+		sysBody += "\n\n【任务已暂停】仅可读取现有任务记录并回答操作员；不得执行、计划、排队或建议立即执行任何目标交互，也不得调用未提供的工具。"
+	}
 	if networkRestricted {
 		sysBody += "\n\n【红队专项对话约束】可使用完整工具链，但只能针对已确认的任务资产执行操作；不得把 CDN/WAF/共享入口 IP 当作独立目标，也不得绕过任务出口、拦截规则或 WAF 暂停状态。"
 	}
@@ -207,12 +258,12 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  allowsLocalWebFetch(networkRestricted, isolationEnabled), // WebFetch 的代理失败回退会直连；隔离任务改由 Runner Bash 发起目标请求
+		EnableWebFetch:  !paused && allowsLocalWebFetch(networkRestricted, isolationEnabled), // WebFetch 的代理失败回退会直连；隔离任务改由 Runner Bash 发起目标请求
 		WebFetchProxy:   runProxyAddr,
 		WebFetchCACert:  m.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       m.webSearch.Enabled && !networkRestricted,
+		EnableWebSearch:       !paused && m.webSearch.Enabled && !networkRestricted,
 		WebSearchBackend:      m.webSearch.Backend,
 		BraveSearchAPIKey:     m.webSearch.BraveKey,
 		TavilySearchAPIKey:    m.webSearch.TavilyKey,

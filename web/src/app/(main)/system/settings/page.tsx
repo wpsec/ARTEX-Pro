@@ -333,8 +333,7 @@ export default function SystemSettingsPage() {
               蜜罐识别与规避
             </CardTitle>
             <CardDescription id="honeypot-avoidance-description">
-              识别高置信度蜜罐后，仅规避当前任务的关联资产并通知操作员；不反制、不绕过目标。
-              仅之后新建的任务生效，且必须使用专用 Sandbox Runner；未部署时不会回退到宿主机执行。
+              对目标响应中的明确蜜罐指纹、交互陷阱等高置信线索自动记录风险。自动识别高置信度蜜罐，自动规避蜜罐资产，任务的命令、文件操作和目标访问放到每任务独立的非 root Runner；目标流量强制经过 Supervisor、egress 策略与流量记录链路，隔离运行。发现蜜罐资产提醒，开启后会给每个并发受保护任务占用独立容器及其 CPU、内存、网络资源，性能将会降低。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">

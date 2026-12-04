@@ -4170,8 +4170,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "任务正在删除，无法发送新消息")
 		return
 	}
-	// The main conversation participates in the window restriction because it
-	// can also ask the task's Agents to perform work.
+	// A task message may schedule or inspect work while execution is allowed.
 	var req struct {
 		Message     string           `json:"message"`
 		Attachments []chatAttachment `json:"attachments,omitempty"` // 方式1 上传的文件(路径相对任务工作目录)
@@ -4201,16 +4200,14 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	window := t.windowSnapshot()
 	now := time.Now()
-	if !window.allowed(now) {
-		s.chatMu.Unlock()
-		if window.waitingToStart(now) {
-			writeErr(w, http.StatusConflict, "任务尚未到自动启动时间，请等待定时启动")
-		} else {
-			writeErr(w, http.StatusConflict, "渗透测试暂停时间已到，请先修改暂停时间")
-		}
-		return
+	// Pausing stops target work, not the operator conversation. Any turn started
+	// while a manual or scheduled pause applies is restricted to read-only task
+	// evidence by MainAgent.ChatPaused and deliberately has no run-window deadline.
+	pausedChat := t.lifecycleSnapshot().Paused || !window.allowed(now)
+	parent, endWindow := s.ctx, func() {}
+	if !pausedChat {
+		parent, endWindow = window.context(s.ctx)
 	}
-	parent, endWindow := window.context(s.ctx)
 	ctx, cancelCause := context.WithCancelCause(parent)
 	cancel := func(cause error) {
 		cancelCause(cause)
@@ -4301,7 +4298,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, hooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			var err error
+			if pausedChat {
+				_, err = ma.ChatPaused(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, hooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			} else {
+				_, err = ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, hooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			}
 			s.engine.EndLLMCall(t.ID)
 			if errorKind, shouldPause := taskLLMPauseKind(err); shouldPause && ctx.Err() == nil {
 				s.pauseTaskForLLM(t, errorKind)
@@ -4315,7 +4317,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 202, map[string]any{"status": "accepted", "mode": "llm"})
 		return
 	}
-	reply := s.fallbackChat(t, req.Message)
+	var reply string
+	if pausedChat {
+		reply = s.pausedFallbackChat(t)
+	} else {
+		reply = s.fallbackChat(t, req.Message)
+	}
 	s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", Summary: reply, MainSeg: segPtr})
 	s.finishTaskChat(t.ID, cancel)
 	writeJSON(w, 200, map[string]any{"reply": reply, "mode": "rule"})
@@ -4393,6 +4400,20 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 		fr, _ := t.Store.Frontier(1000)
 		return fmt.Sprintf("（规则模式，未配置 LLM）当前态势：资产 %d，待领意图 %d，确认发现 %d。\n可用指令：以\"意图 ...\"注入意图，\"提示 ...\"给规划者提示。", assets, len(fr), len(fnd))
 	}
+}
+
+// pausedFallbackChat mirrors the no-LLM status response without interpreting
+// operator text as an intent. A paused task must never regain queued target work
+// merely because no LLM profile is available.
+func (s *Server) pausedFallbackChat(t *Task) string {
+	assetCounts, _ := s.m.Assets().CountsByType()
+	assets := 0
+	for _, count := range assetCounts {
+		assets += count
+	}
+	findings, _ := t.Store.ListByKind(db.KindFinding, 1000)
+	frontier, _ := t.Store.Frontier(1000)
+	return fmt.Sprintf("任务已暂停，当前仅提供只读态势：资产 %d，待领意图 %d，确认发现 %d。恢复任务后可继续下发意图或提示。", assets, len(frontier), len(findings))
 }
 
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {

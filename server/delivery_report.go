@@ -1705,14 +1705,7 @@ func parseDeliveryReportJSONDraft(text string) (deliveryReportDraft, bool) {
 		if err := json.Unmarshal([]byte(candidate), &fields); err != nil {
 			continue
 		}
-		isDraft := false
-		for _, key := range []string{"cvss_vector", "description", "attack_chain", "test_process", "burp_reproduction", "remediation"} {
-			if _, ok := fields[key]; ok {
-				isDraft = true
-				break
-			}
-		}
-		if !isDraft {
+		if fields == nil {
 			continue
 		}
 		var draft deliveryReportDraft

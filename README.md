@@ -25,6 +25,26 @@ chmod 600 .env
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 ```
 
+## 生产部署
+
+生产部署默认启用 Sandbox Supervisor 与受控 egress；它们是反蜜罐任务的执行边界，不是可选附加组件。仅在 Linux x86_64 Docker 主机执行：
+
+```bash
+cp .env.example .env
+cp .env.sandbox.example .env.sandbox
+chmod 600 .env .env.sandbox
+```
+
+在 `.env` 设置数据库密码；在 `.env.sandbox` 填写绝对宿主机路径、受保护网段和带 Digest 的发布镜像。初始化一次 mTLS 证书与令牌后，使用默认部署入口：
+
+```bash
+sudo scripts/generate-sandbox-tls.sh <ARTEX_SANDBOX_HOST_DIR 的绝对路径>
+scripts/deploy.sh config
+scripts/deploy.sh
+```
+
+该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
+
 本地直接运行后端时，需通过 `ARTEX_PG_DSN` 或 `config.json` 指向隔离数据库；不要将数据库凭据、LLM Key 或 Token 写入源码和文档。
 
 ## 本地开发
@@ -79,7 +99,7 @@ git diff --check
 
 ## 架构与开发文档
 
-ARTEX-Pro 由 Go 控制面、Next.js 前端和 PostgreSQL 组成。Planner/Worker 围绕资产图和探索图推进任务，流量记录、范围规则和拦截审批共同约束执行。蜜罐识别与规避启用后，Worker 可在任务级非 root Sandbox 中运行；明确的高置信度目标侧蜜罐线索会立即规避关联资产并停止相关工作，中低置信度线索只上报操作员复核，不会尝试反制或绕过目标防护。
+ARTEX-Pro 由 Go 控制面、Next.js 前端、PostgreSQL、Sandbox Supervisor 与受控 egress 组成。Planner/Worker 围绕资产图和探索图推进任务，流量记录、范围规则和拦截审批共同约束执行。蜜罐识别与规避启用后，Worker 在任务级非 root Sandbox 中运行；明确的高置信度目标侧蜜罐线索会立即规避关联资产并停止相关工作，中低置信度线索只上报操作员复核，不会尝试反制或绕过目标防护。
 
 开发记录按用途存放：
 

@@ -20,7 +20,9 @@ func openSandboxIntegrationDB(t *testing.T) *db.DB {
 		t.Skip("isolated PostgreSQL test DSN is not configured")
 	}
 	u, err := url.Parse(dsn)
-	if err != nil || u.Hostname() != "127.0.0.1" || strings.TrimPrefix(u.Path, "/") != "artex_network_pool_test" {
+	name := strings.TrimPrefix(u.Path, "/")
+	loopback := u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost"
+	if err != nil || !loopback || !strings.Contains(name, "test") {
 		t.Fatal("sandbox integration requires the dedicated loopback test database")
 	}
 	pg, err := db.Open(dsn)

@@ -130,7 +130,7 @@ test("task operation controls remain within the sticky action column", async ({ 
   const actionLinks = actionCell.locator("a, button");
   const tableContainer = row.locator('xpath=ancestor::div[@data-slot="table-container"]');
   await expect(tableContainer).toBeVisible();
-  await expect(actionLinks).toHaveCount(5);
+  await expect(actionLinks).toHaveCount(6);
   await expect(actionCell.getByRole("button", { name: "暂停任务" })).toBeVisible();
 
   const beforeScroll = await actionCell.boundingBox();

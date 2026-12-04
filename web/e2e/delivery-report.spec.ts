@@ -120,7 +120,7 @@ test("task report aggregates only this task's delivery reports across pages", as
             "测试角色：部门成员。",
             "预期行为：仅显示本部门的目录。",
             "实际结果：显示了其他部门的目录。",
-            "未验证范围：现有记录无法确认响应包含用户列表。",
+            "影响范围与限制：现有记录无法确认响应包含用户列表。",
             "仍可查看这条内部台账的处理结果。",
             "## Burp 复现",
             "Burp 不适用：本次证据为本地运行记录。",
@@ -150,7 +150,7 @@ test("task report aggregates only this task's delivery reports across pages", as
     "/function/findings/detail?id=1001&context_task=73#detailed-report",
   );
   await expect(page.getByText(/测试记录有更新，交付前请核对报告/)).toBeVisible();
-  await expect(page.getByText("未验证范围：现有记录无法确认响应包含用户列表。")).toBeVisible();
+  await expect(page.getByText("影响范围与限制：现有记录无法确认响应包含用户列表。")).toBeVisible();
   await expect(page.getByText("已确认影响：其他部门的目录名称可见。")).toBeVisible();
   await expect(page.getByRole("heading", { name: "漏洞目录", level: 3 })).toBeVisible();
   const directory = page.getByRole("table");
@@ -186,8 +186,8 @@ test("task report aggregates only this task's delivery reports across pages", as
   expect(copied).toContain("## #1003 · 目录展示 \\| 范围异常");
   expect(copied).toContain("### 漏洞描述");
   expect(copied).toContain("触发位置：文档中心 → 预览页");
-  expect(copied).toContain("- 校验缺口：预览服务未校验目录可见范围。");
-  expect(copied).toContain("- 未验证范围：现有记录无法确认响应包含用户列表。");
+  expect(copied).toContain("校验缺口：预览服务未校验目录可见范围。");
+  expect(copied).toContain("- 影响范围与限制：现有记录无法确认响应包含用户列表。");
   expect(copied).toContain("- 无权限时应拒绝访问。");
   expect(copied).toContain("测试记录有更新");
   expect(copied).not.toMatch(/旧任务原稿标记|其他任务记录|内部台账的处理结果/);
@@ -309,7 +309,8 @@ test("finding detail previews and copies the same developer report", async ({ co
     "- **漏洞等级**：低危",
     "",
     "## 描述",
-    "列表通过 `GET /api/records/42` 返回了其他用户的记录。",
+    "<!-- artex:developer-report-fields-v1 -->",
+    "漏洞现象：列表通过 `GET /api/records/42` 返回了其他用户的记录。",
     "触发位置：记录中心 → 我的记录，日常操作是打开记录列表。",
     "",
     "## 攻击链路",
@@ -317,11 +318,15 @@ test("finding detail previews and copies the same developer report", async ({ co
     "",
     "## 测试过程",
     "测试时间：未记录",
-    "预期只显示当前账号的记录。测试记录显示，列表里出现了其他账号的记录。首轮上传腿（seq 5–11）。",
+    "<!-- artex:developer-test-facts-v1 -->",
+    "验证步骤：预期只显示当前账号的记录。",
+    "验证结果：测试记录显示，列表里出现了其他账号的记录。首轮上传腿（seq 5–11）。",
     "",
     "## Burp 复现",
     "未在 Burp 中验证。",
     "以下请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已通过 Burp 发送或验证。",
+    "步骤 1：读取其他用户记录。",
+    "目标地址：http://app.example",
     "```http\nGET /api/records/42 HTTP/1.1\nHost: app.example\n```",
     "",
     "## 修复建议",
@@ -348,7 +353,7 @@ test("finding detail previews and copies the same developer report", async ({ co
     "```",
   ].join("\n");
   let reportStale = false;
-  let reportHasAppendix = true;
+  let reportHasReproduction = true;
 
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -372,7 +377,9 @@ test("finding detail previews and copies the same developer report", async ({ co
         report: "# 详细报告\n\n详细报告原文保持不变。",
         report_stale: false,
         traffic_count: 1,
-        delivery_report: reportHasAppendix ? reportText : reportText.split("<!-- artex:bound-traffic-evidence -->")[0],
+        delivery_report: reportHasReproduction
+          ? reportText
+          : reportText.replace(/## Burp 复现[\s\S]*?(?=## 修复建议)/, "## Burp 复现\n\n"),
         delivery_report_cvss_vector: officialVectors[0].vector,
         delivery_report_evidence_version: 1,
         delivery_report_current_evidence_version: reportStale ? 2 : 1,
@@ -398,16 +405,17 @@ test("finding detail previews and copies the same developer report", async ({ co
   await expect(page.getByText("交付报告", { exact: true })).toBeVisible();
   await page.getByRole("tab", { name: "交付报告" }).click();
   await expect(page.getByText("CVSS 4.0：7.3（高危）")).toBeVisible();
-  await expect(page.getByText("列表通过相关接口返回了其他用户的记录。")).toBeVisible();
+  await expect(page.getByText(/列表通过.*GET \/api\/records\/42.*返回了其他用户的记录。/)).toBeVisible();
   await expect(page.getByText("触发位置：记录中心 → 我的记录，日常操作是打开记录列表。")).toBeVisible();
-  await expect(page.getByText("预期只显示当前账号的记录。测试记录显示，列表里出现了其他账号的记录。")).toBeVisible();
-  await expect(page.getByText(/以下请求按证据绑定记录生成/)).toBeVisible();
+  await expect(page.getByText("验证步骤：预期只显示当前账号的记录。")).toBeVisible();
+  await expect(page.getByText("验证结果：测试记录显示，列表里出现了其他账号的记录。")).toBeVisible();
+  await expect(page.getByText(/以下内容按漏洞利用顺序保留/)).toBeVisible();
   await expect(page.getByText(/GET \/api\/records\/42 HTTP\/1\.1\s+Host: app\.example/)).toBeVisible();
   await expect(page.getByText(/TARGET_URL = "http:\/\/app\.example\/api\/records\/42"/)).toBeVisible();
   await expect(page.getByText(/src\/server\/records\.ts:42/)).toBeVisible();
   await expect(page.getByText("修复后验证", { exact: true })).toBeVisible();
   await expect(page.getByText("没有权限的用户应被拒绝。")).toBeVisible();
-  for (const heading of ["漏洞描述", "测试过程", "Burp 复现包", "攻击链路", "PoC 脚本（Python）", "修复建议"]) {
+  for (const heading of ["漏洞描述", "测试过程", "Burp 复现", "攻击链路", "PoC 脚本（Python）", "修复建议"]) {
     await expect(page.getByText(heading, { exact: true })).toBeVisible();
   }
   await expect(page.getByText(/首轮上传腿/)).toHaveCount(0);
@@ -421,18 +429,19 @@ test("finding detail previews and copies the same developer report", async ({ co
   await page.getByRole("button", { name: "复制交付报告" }).click();
   const copied = await page.evaluate(() => navigator.clipboard.readText());
   expect(copied).toContain("CVSS 4.0：7.3（高危）");
-  expect(copied).toContain("列表通过相关接口返回了其他用户的记录。");
+  expect(copied).toContain("列表通过 \\`GET /api/records/42\\` 返回了其他用户的记录。");
   expect(copied).toContain("触发位置：记录中心 → 我的记录，日常操作是打开记录列表。");
   expect(copied).toContain(officialVectors[0].vector);
-  expect(copied).toContain("预期只显示当前账号的记录。测试记录显示，列表里出现了其他账号的记录。");
-  expect(copied).toContain("以下请求按证据绑定记录生成");
+  expect(copied).toContain("验证步骤：预期只显示当前账号的记录。");
+  expect(copied).toContain("验证结果：测试记录显示，列表里出现了其他账号的记录。");
+  expect(copied).toContain("以下内容按漏洞利用顺序保留");
   expect(copied).toContain("GET /api/records/42 HTTP/1.1");
   expect(copied).toContain("Host: app.example");
   expect(copied).toContain('TARGET_URL = "http://app.example/api/records/42"');
   expect(copied).toContain("src/server/records.ts:42");
   expect(copied).toContain("没有权限的用户应被拒绝。");
   expect(copied).toMatch(
-    /### Burp 复现包\n[\s\S]*```http\nGET \/api\/records\/42 HTTP\/1\.1[\s\S]*### 攻击链路\n[\s\S]*### PoC 脚本（Python）\n[\s\S]*TARGET_URL = "http:\/\/app\.example\/api\/records\/42"[\s\S]*## 修复建议/,
+    /## 攻击链路\n[\s\S]*## 测试过程\n[\s\S]*## Burp 复现\n[\s\S]*```http\nGET \/api\/records\/42 HTTP\/1\.1[\s\S]*### PoC 脚本（Python）\n[\s\S]*TARGET_URL = "http:\/\/app\.example\/api\/records\/42"[\s\S]*## 修复建议/,
   );
   expect(copied).not.toMatch(/首轮上传腿|seq/);
   expect(copied).not.toContain("CVSS-B");
@@ -447,12 +456,12 @@ test("finding detail previews and copies the same developer report", async ({ co
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
     .not.toMatch(/^> 报告草稿：/);
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("页面加载时的附件证据版本：2。");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("# 权限校验缺失");
   await page.getByRole("tab", { name: "概览" }).click();
   await expect(page.getByText("详细报告原文保持不变。")).toBeVisible();
 
   reportStale = false;
-  reportHasAppendix = false;
+  reportHasReproduction = false;
   await page.reload();
   await page.getByRole("tab", { name: "交付报告" }).click();
   await expect(page.getByText("交付检查提示：Burp 复现章节缺少完整原始 HTTP 请求报文。")).toBeVisible();
