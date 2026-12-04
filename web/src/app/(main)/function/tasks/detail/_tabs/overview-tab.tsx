@@ -250,6 +250,7 @@ function TaskTargetHoneypotsCard({ risks }: { risks: TaskTargetHoneypot[] }) {
                 <div key={risk.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm">
                   <span className={status.className}>{status.label}</span>
                   <span className="text-xs">{risk.asset_label || "资产信息不可用"}</span>
+                  <span className="text-muted-foreground text-xs">{risk.port != null ? `端口：${risk.port}` : "端口未记录"}</span>
                   <span className="text-muted-foreground text-xs">{TARGET_HONEYPOT_SOURCE_LABELS[risk.source]}</span>
                   <span className="text-muted-foreground text-xs">{TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]}</span>
                   <span className="text-muted-foreground text-xs">置信度：{risk.confidence}</span>

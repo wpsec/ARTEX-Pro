@@ -18,6 +18,7 @@ type TargetHoneypotSignal struct {
 	TaskID     int64
 	IntentID   int64
 	AssetID    int64
+	Port       int
 	Signal     string
 	Confidence string
 }

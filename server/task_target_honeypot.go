@@ -4,7 +4,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
@@ -12,6 +14,7 @@ import (
 
 type taskTargetHoneypotReq struct {
 	AssetID    int64  `json:"asset_id"`
+	Port       int    `json:"port,omitempty"`
 	IntentID   int64  `json:"intent_id,omitempty"`
 	Signal     string `json:"signal"`
 	Confidence string `json:"confidence"`
@@ -50,6 +53,7 @@ func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotRe
 		}
 		input := db.TaskTargetHoneypotInput{
 			TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
+			Port:   signal.Port,
 			Source: "detector", Signal: signal.Signal, Confidence: signal.Confidence,
 		}
 		if !agent.AutomaticTargetHoneypotAvoidanceApplies(input.Confidence) {
@@ -85,11 +89,39 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 		if !matched {
 			return errors.New("Runner HTTP 蜜罐信号未匹配到当前 Intent 已锚定资产")
 		}
+		port, err := targetHoneypotPort(detection.TargetURL)
+		if err != nil {
+			return err
+		}
 		return reportSignal(agent.TargetHoneypotSignal{
 			TaskID: taskID, IntentID: detection.IntentID, AssetID: assetID,
+			Port:   port,
 			Signal: detection.Signal, Confidence: detection.Confidence,
 		})
 	}
+}
+
+func targetHoneypotPort(rawURL string) (int, error) {
+	target, err := url.Parse(rawURL)
+	if err != nil {
+		return 0, err
+	}
+	port := target.Port()
+	if port == "" {
+		switch strings.ToLower(target.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		default:
+			return 0, errors.New("Runner HTTP 蜜罐检测协议无效")
+		}
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil || value < 1 || value > 65535 {
+		return 0, errors.New("Runner HTTP 蜜罐检测端口无效")
+	}
+	return value, nil
 }
 
 // avoidTaskTargetHoneypot makes a durable asset-local stop-loss before asking
@@ -179,11 +211,16 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	assetLabels := make(map[int64]string, len(assets))
+	assetPorts := make(map[int64]*int, len(assets))
 	for _, asset := range assets {
 		assetLabels[asset.ID] = assetLabel(asset)
+		assetPorts[asset.ID] = asset.Port
 	}
 	items := make([]taskTargetHoneypotDTO, 0, len(risks))
 	for _, risk := range risks {
+		if risk.Port == nil {
+			risk.Port = assetPorts[risk.AssetID]
+		}
 		items = append(items, taskTargetHoneypotDTO{
 			TaskTargetHoneypot: risk,
 			AssetLabel:         assetLabels[risk.AssetID],
@@ -216,6 +253,7 @@ func (s *Server) reportTaskTargetHoneypot(w http.ResponseWriter, r *http.Request
 	result, err := s.avoidTaskTargetHoneypot(task, taskID, pg, db.TaskTargetHoneypotInput{
 		TaskID:     taskID,
 		AssetID:    req.AssetID,
+		Port:       req.Port,
 		IntentID:   req.IntentID,
 		Source:     "operator",
 		Signal:     req.Signal,

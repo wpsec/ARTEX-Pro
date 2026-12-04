@@ -55,6 +55,32 @@ func TestTripHoneypotLeavesDisabledTaskRunning(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotPortUsesObservedOrProtocolDefaultPort(t *testing.T) {
+	tests := []struct {
+		name    string
+		target  string
+		want    int
+		wantErr bool
+	}{
+		{name: "http default", target: "http://192.0.2.10/", want: 80},
+		{name: "https default", target: "https://192.0.2.10/", want: 443},
+		{name: "explicit port", target: "https://192.0.2.10:8443/path", want: 8443},
+		{name: "invalid protocol", target: "ftp://192.0.2.10/", wantErr: true},
+		{name: "invalid port", target: "https://192.0.2.10:99999/", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := targetHoneypotPort(tt.target)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("targetHoneypotPort(%q) error=%v, wantErr=%v", tt.target, err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Fatalf("targetHoneypotPort(%q)=%d, want %d", tt.target, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestTripHoneypotPersistsTaskLocalPausePostgresIntegration(t *testing.T) {
 	pg := openSandboxIntegrationDB(t)
 	createTask := func() (*db.Task, *Task) {

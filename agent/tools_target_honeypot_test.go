@@ -6,6 +6,9 @@ import (
 )
 
 func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
+	port := 8443
+	invalidPort := 65536
+	zeroPort := 0
 	tests := []struct {
 		name    string
 		input   targetHoneypotSignalInput
@@ -14,6 +17,20 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 		{
 			name:  "允许固定自动线索",
 			input: targetHoneypotSignalInput{AssetID: 7, Signal: " interaction_trap ", Confidence: " high "},
+		},
+		{
+			name:  "允许已确认的服务端口",
+			input: targetHoneypotSignalInput{AssetID: 7, Port: &port, Signal: "interaction_trap", Confidence: "high"},
+		},
+		{
+			name:    "拒绝超范围端口",
+			input:   targetHoneypotSignalInput{AssetID: 7, Port: &invalidPort, Signal: "interaction_trap", Confidence: "high"},
+			wantErr: true,
+		},
+		{
+			name:    "拒绝零端口",
+			input:   targetHoneypotSignalInput{AssetID: 7, Port: &zeroPort, Signal: "interaction_trap", Confidence: "high"},
+			wantErr: true,
 		},
 		{
 			name:    "拒绝操作员专用分类",
@@ -37,8 +54,13 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("normalizeTargetHoneypotSignalInput(%+v) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
-			if !tt.wantErr && (got.Signal != "interaction_trap" || got.Confidence != "high") {
-				t.Fatalf("normalized input = %+v", got)
+			if !tt.wantErr {
+				if got.Signal != "interaction_trap" || got.Confidence != "high" {
+					t.Fatalf("normalized input = %+v", got)
+				}
+				if tt.input.Port != nil && (got.Port == nil || *got.Port != *tt.input.Port) {
+					t.Fatalf("normalized port = %v, want %d", got.Port, *tt.input.Port)
+				}
 			}
 		})
 	}

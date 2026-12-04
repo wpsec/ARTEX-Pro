@@ -1540,12 +1540,13 @@ CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rule
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- 目标侧疑似蜜罐是任务私有评估，绝不写入共享 assets 或全局拦截规则。该表仅
--- 保存固定分类，不保存目标响应、命令输出或操作员自由文本，避免成为敏感数据副本。
+-- 保存固定分类和可确认的服务端口，不保存目标响应、命令输出或操作员自由文本。
 CREATE TABLE IF NOT EXISTS task_target_honeypots (
     id            BIGSERIAL PRIMARY KEY,
     task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     asset_id      BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
     intent_id     BIGINT,
+    target_port   INTEGER CHECK (target_port IS NULL OR target_port BETWEEN 1 AND 65535),
     source        TEXT NOT NULL CHECK (source IN ('operator','detector')),
     signal        TEXT NOT NULL CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service')),
     confidence    TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
@@ -1559,6 +1560,10 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
     UNIQUE(task_id, asset_id)
 );
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS avoided_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_port INTEGER;
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_port_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_port_check
+    CHECK (target_port IS NULL OR target_port BETWEEN 1 AND 65535);
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_status_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_status_check
     CHECK (status IN ('suspected','avoided','isolated','resolved'));

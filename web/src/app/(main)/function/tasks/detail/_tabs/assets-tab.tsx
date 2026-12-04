@@ -470,6 +470,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     try {
       const result = await api.reportTaskTargetHoneypot(taskId, {
         asset_id: riskTarget.id,
+        port: riskTarget.port,
         signal: riskSignal,
         confidence: riskConfidence,
       });

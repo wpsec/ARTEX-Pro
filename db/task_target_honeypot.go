@@ -29,6 +29,7 @@ type TaskTargetHoneypot struct {
 	ID          int64      `json:"id"`
 	TaskID      int64      `json:"task_id"`
 	AssetID     int64      `json:"asset_id"`
+	Port        *int       `json:"port,omitempty"`
 	IntentID    *int64     `json:"intent_id,omitempty"`
 	Source      string     `json:"source"`
 	Signal      string     `json:"signal"`
@@ -42,11 +43,12 @@ type TaskTargetHoneypot struct {
 	ResolvedAt  *time.Time `json:"resolved_at,omitempty"`
 }
 
-// TaskTargetHoneypotInput accepts classifier labels only. The caller must not pass
-// raw target content because this record is exposed in normal task-detail reads.
+// TaskTargetHoneypotInput accepts fixed labels and an optional target port. The
+// caller must not pass raw target content because this record appears in task details.
 type TaskTargetHoneypotInput struct {
 	TaskID     int64
 	AssetID    int64
+	Port       int
 	IntentID   int64
 	Source     string
 	Signal     string
@@ -90,22 +92,29 @@ func normalizeTaskTargetHoneypotInput(input TaskTargetHoneypotInput) (TaskTarget
 	if !validTargetHoneypotSource(input.Source) || !validTargetHoneypotSignal(input.Signal) || !validTargetHoneypotConfidence(input.Confidence) {
 		return TaskTargetHoneypotInput{}, fmt.Errorf("%w: unsupported source, signal or confidence", ErrTaskTargetHoneypotInvalid)
 	}
+	if input.Port < 0 || input.Port > 65535 {
+		return TaskTargetHoneypotInput{}, fmt.Errorf("%w: port must be omitted or between 1 and 65535", ErrTaskTargetHoneypotInvalid)
+	}
 	return input, nil
 }
 
 func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHoneypot, error) {
 	var risk TaskTargetHoneypot
-	var intentID, blockRuleID sql.NullInt64
+	var intentID, blockRuleID, port sql.NullInt64
 	var avoidedAt, isolatedAt, resolvedAt sql.NullTime
 	if err := row.Scan(
 		&risk.ID, &risk.TaskID, &risk.AssetID, &intentID, &risk.Source, &risk.Signal,
 		&risk.Confidence, &risk.Status, &blockRuleID, &risk.CreatedAt, &risk.UpdatedAt,
-		&avoidedAt, &isolatedAt, &resolvedAt,
+		&avoidedAt, &isolatedAt, &resolvedAt, &port,
 	); err != nil {
 		return nil, err
 	}
 	if intentID.Valid {
 		risk.IntentID = &intentID.Int64
+	}
+	if port.Valid {
+		value := int(port.Int64)
+		risk.Port = &value
 	}
 	if blockRuleID.Valid {
 		risk.BlockRuleID = &blockRuleID.Int64
@@ -122,9 +131,9 @@ func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHon
 	return &risk, nil
 }
 
-const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, avoided_at, isolated_at, resolved_at`
+const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, avoided_at, isolated_at, resolved_at, target_port`
 
-const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.avoided_at, risk.isolated_at, risk.resolved_at`
+const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port`
 
 // ListTaskTargetHoneypots returns task-local risk assessments. Shared assets are
 // intentionally not queried outside the task because an assessment is contextual.
@@ -168,8 +177,8 @@ func (d *DB) RecordTaskTargetHoneypot(input TaskTargetHoneypotInput) (*TaskTarge
 
 func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
 	risk, err := scanTaskTargetHoneypot(queryer.QueryRow(`
-	INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence)
-	SELECT task.id, asset.id, NULLIF($3, 0), $4, $5, $6
+	INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence, target_port)
+	SELECT task.id, asset.id, NULLIF($3, 0), $4, $5, $6, NULLIF($7, 0)
 	FROM tasks task
 	JOIN assets asset ON asset.id=$2 AND task.id=ANY(asset.task_ids)
 	WHERE task.id=$1 AND task.deleted_at IS NULL
@@ -189,12 +198,15 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 	                  THEN task_target_honeypots.signal ELSE EXCLUDED.signal END,
 	    confidence=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
 	                      THEN task_target_honeypots.confidence ELSE EXCLUDED.confidence END,
+	    target_port=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
+	                       THEN task_target_honeypots.target_port
+	                       ELSE EXCLUDED.target_port END,
 	    status=CASE WHEN task_target_honeypots.status='resolved' THEN 'suspected' ELSE task_target_honeypots.status END,
 	    block_rule_id=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.block_rule_id END,
 	    avoided_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.avoided_at END,
 	    resolved_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.resolved_at END
 	RETURNING `+taskTargetHoneypotCols,
-		input.TaskID, input.AssetID, input.IntentID, input.Source, input.Signal, input.Confidence))
+		input.TaskID, input.AssetID, input.IntentID, input.Source, input.Signal, input.Confidence, input.Port))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: task or task asset does not exist", ErrTaskTargetHoneypotNotFound)
 	}

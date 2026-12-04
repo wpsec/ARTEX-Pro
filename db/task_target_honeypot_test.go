@@ -14,6 +14,11 @@ func TestNormalizeTaskTargetHoneypotInput(t *testing.T) {
 		t.Fatalf("unexpected normalized input: %#v", valid)
 	}
 	if _, err := normalizeTaskTargetHoneypotInput(TaskTargetHoneypotInput{
+		TaskID: 1, AssetID: 2, Port: 65536, Source: "operator", Signal: "interaction_trap", Confidence: "high",
+	}); err == nil {
+		t.Fatal("port outside the valid range must be rejected")
+	}
+	if _, err := normalizeTaskTargetHoneypotInput(TaskTargetHoneypotInput{
 		TaskID: 1, AssetID: 2, Source: "operator", Signal: "waf", Confidence: "high",
 	}); err == nil {
 		t.Fatal("WAF must not be accepted as a target honeypot signal")
