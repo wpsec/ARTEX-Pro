@@ -1,4 +1,4 @@
-# Optional Linux x86_64 deployment overlay for the "蜜罐识别与规避" mode.
+# Linux amd64/arm64 deployment overlay for the "蜜罐识别与规避" mode.
 # It reuses the release image for the control plane, Supervisor, egress gateway,
 # and disposable task Runners; it never builds or pulls a separate Runner image.
 #

@@ -27,7 +27,7 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 
 ## 生产部署
 
-生产部署默认启用 Sandbox Supervisor 与受控 egress；它们是反蜜罐任务的执行边界，不是可选附加组件。仅在 Linux x86_64 Docker 主机执行：
+生产部署默认启用 Sandbox Supervisor 与受控 egress；它们是反蜜罐任务的执行边界，不是可选附加组件。支持 Linux amd64/arm64 Docker daemon；macOS 或 Windows 上的 Docker Desktop 使用其 Linux daemon 自动选择匹配镜像：
 
 ```bash
 cp .env.example .env

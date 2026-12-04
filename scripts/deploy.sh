@@ -10,7 +10,7 @@ usage() {
 用法: scripts/deploy.sh [up|config]
 
 生产部署默认同时启动 ARTEX、PostgreSQL、Sandbox Supervisor 和 Sandbox egress。
-仅支持已完成 TLS/令牌初始化的 Linux x86_64 Docker 主机。
+支持 Linux amd64/arm64 Docker daemon；Docker Desktop 使用其 Linux daemon 自动选择匹配镜像。
 EOF
 }
 
@@ -19,11 +19,6 @@ case "${1:-up}" in
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
-
-if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
-  echo "生产隔离部署仅支持 Linux x86_64 Docker 主机；本机开发请使用 docker-compose.local.yml。" >&2
-  exit 1
-fi
 
 for required in docker; do
   command -v "$required" >/dev/null 2>&1 || {
@@ -36,6 +31,17 @@ docker compose version >/dev/null 2>&1 || {
   echo "缺少 Docker Compose v2。" >&2
   exit 1
 }
+
+# 宿主机可以是 macOS/Windows 的 Docker Desktop；真正运行 Supervisor、egress
+# 和 Runner 的是 Docker daemon。因此以 daemon 平台而不是 uname 判断架构。
+docker_platform="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null || true)"
+case "$docker_platform" in
+  linux/amd64|linux/x86_64|linux/arm64|linux/aarch64) ;;
+  *)
+    echo "Sandbox 隔离部署需要 Linux amd64 或 arm64 Docker daemon；当前 daemon 为 ${docker_platform:-未知}。" >&2
+    exit 1
+    ;;
+esac
 
 for required in "$base_env" "$sandbox_env"; do
   if [[ ! -f "$required" ]]; then
