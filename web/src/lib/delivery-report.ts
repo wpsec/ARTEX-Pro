@@ -664,6 +664,28 @@ function takeProse(lines: string[], mode: ReportSection, structured = false): st
   return [...sentences];
 }
 
+function reproductionStepObservations(lines: string[]) {
+  const observations = new Map<number, string[]>();
+  let step: number | undefined;
+  for (const line of lines) {
+    const value = line.trim();
+    const stepMatch = /^(?:[-*+]\s*)?(?:复现)?步骤\s*(\d+)[：:]\s*/.exec(value);
+    if (stepMatch) {
+      step = Number(stepMatch[1]);
+      continue;
+    }
+    if (step === undefined) continue;
+    const observation = /^(?:[-*+]\s*)?(?:观察结果|实际结果|响应要点|结果)[：:]\s*(.+)$/.exec(value);
+    if (!observation) continue;
+    const text = observation[1].trim();
+    if (!text) continue;
+    const existing = observations.get(step) ?? [];
+    if (!existing.includes(text)) existing.push(text);
+    observations.set(step, existing);
+  }
+  return observations;
+}
+
 function readReportFields(lines: string[]) {
   const fields = new Map<string, string[]>();
   let label = "";
@@ -903,6 +925,7 @@ export function prepareDeveloperDeliveryReport(
     pythonUnavailableCount,
     placeholderCount,
   } = boundHTTPRequestsForReplay(content);
+  const replayObservations = reproductionStepObservations(sections.reproduction);
   const embeddedPoC = embeddedDeliveryPoCScript(content);
   let reproduction = "原报告未注明复现记录。";
   if (burpPackets.length) {
@@ -921,6 +944,7 @@ export function prepareDeveloperDeliveryReport(
               ]
             : []),
           markdownHTTPPacket(request.packet),
+          ...(replayObservations.get(request.step) ?? []).map((observation) => `观察结果：${observation}`),
         ].join("\n\n"),
       ),
     ].join("\n\n");

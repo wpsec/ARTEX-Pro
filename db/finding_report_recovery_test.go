@@ -31,7 +31,11 @@ func TestFindingReportRecoveryClaimLeaseAndCompletion(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close report recovery database: %v", err)
+		}
+	})
 
 	task, err := d.CreateTask("报告恢复测试", "验证恢复租约", nil, 0, 0)
 	if err != nil {
@@ -42,6 +46,9 @@ func TestFindingReportRecoveryClaimLeaseAndCompletion(t *testing.T) {
 			t.Errorf("delete report recovery task: %v", err)
 		}
 	})
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
 
 	nodeID, err := d.Exploration(task.ExplorationID).AddNode(KindFinding, map[string]any{"summary": "恢复测试"}, 5, "confirmed", "worker", nil)
 	if err != nil {
@@ -115,11 +122,14 @@ func TestFindingReportRecoveryClaimLeaseAndCompletion(t *testing.T) {
 		},
 		{
 			name:   "detailed report stale",
-			mutate: `UPDATE findings SET report_evidence_version=0 WHERE id=$1`,
+			mutate: `UPDATE findings SET report_evidence_version=evidence_version+1 WHERE id=$1`,
 		},
 		{
 			name:   "delivery report stale",
-			mutate: `UPDATE finding_delivery_reports SET evidence_version=0 WHERE finding_id=$1`,
+			mutate: `UPDATE finding_delivery_reports report
+				SET evidence_version=finding.evidence_version+1
+				FROM findings finding
+				WHERE report.finding_id=finding.id AND report.finding_id=$1`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

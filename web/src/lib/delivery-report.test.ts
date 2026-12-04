@@ -698,6 +698,37 @@ test("renders report-owned reproduction requests and builds their Python replay 
   assert.doesNotMatch(report, /captured-fixture-token.*\*/);
 });
 
+test("keeps the observed business outcome with its Burp replay step", () => {
+  const report = formatDeveloperDeliveryReport(
+    [
+      "# 人才信息查询接口未授权访问",
+      "## Burp 复现",
+      "步骤 1：匿名查询人才列表",
+      "目标地址：https://audit.example.test/api/talent/list?page=1&size=1",
+      "```http",
+      "GET /api/talent/list?page=1&size=1 HTTP/1.1",
+      "Host: audit.example.test",
+      "",
+      "```",
+      "观察结果：未登录状态仍返回人才列表，记录包含人员标识和联系方式字段。",
+      "步骤 2：匿名查询人才详情",
+      "目标地址：https://audit.example.test/api/talent/detail?id=fixture",
+      "```http",
+      "GET /api/talent/detail?id=fixture HTTP/1.1",
+      "Host: audit.example.test",
+      "",
+      "```",
+      "响应要点：详情仍返回人员资料字段，确认接口未执行身份认证。",
+    ].join("\n"),
+  );
+
+  assert.match(
+    report,
+    /步骤 1：匿名查询人才列表[\s\S]*观察结果：未登录状态仍返回人才列表，记录包含人员标识和联系方式字段。/,
+  );
+  assert.match(report, /步骤 2：匿名查询人才详情[\s\S]*观察结果：详情仍返回人员资料字段，确认接口未执行身份认证。/);
+});
+
 test("does not build a PoC from Burp requests that still contain replacement placeholders", () => {
   const result = prepareDeveloperDeliveryReport(
     [

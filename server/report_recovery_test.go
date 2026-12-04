@@ -21,7 +21,8 @@ func TestManualReportRecoveryAllowed(t *testing.T) {
 		},
 		{name: "terminal task", task: Task{ID: "24", Paused: true, Status: "done"}, want: false},
 	}
-	for _, tc := range cases {
+	for index := range cases {
+		tc := &cases[index]
 		t.Run(tc.name, func(t *testing.T) {
 			err := manualReportRecoveryAllowed(&tc.task)
 			if (err == nil) != tc.want {
