@@ -6,20 +6,23 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 const maxBatchControlIDs = 100
 
 type taskControlResult struct {
-	ID     string `json:"id"`
-	Paused bool   `json:"paused"`
-	Queued bool   `json:"queued"`
-	Status string `json:"status"`
+	ID             string `json:"id"`
+	Paused         bool   `json:"paused"`
+	Queued         bool   `json:"queued"`
+	Status         string `json:"status"`
+	RunnerReleased bool   `json:"runner_released,omitempty"`
 }
 
 type intentControlResult struct {
@@ -100,7 +103,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	}
 	out := taskControlResult{ID: t.ID}
 	switch action {
-	case "pause":
+	case "pause", "stop":
 		s.concMu.Lock()
 		defer s.concMu.Unlock()
 		current, exists := s.m.Task(t.ID)
@@ -113,29 +116,41 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
 		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf("终态任务不能执行暂停")
+			return out, fmt.Errorf("终态任务不能执行%s", map[string]string{"pause": "暂停", "stop": "停止"}[action])
 		}
-		if lifecycle.Paused {
+		if lifecycle.Paused && action == "pause" {
 			return out, fmt.Errorf("任务已经暂停")
 		}
-		wasQueued := lifecycle.Queued
-		wasEnginePaused := s.engine.IsPaused(t.ID)
-		if pauseCause == nil {
-			pauseCause = agent.AbortPausedByUser
-		}
-		s.engine.Pause(t.ID, pauseCause)
-		if err := s.m.ApplyTaskPause(t.ID); err != nil {
-			if !wasEnginePaused && !wasQueued {
-				s.engine.Resume(t)
+		if !lifecycle.Paused {
+			wasQueued := lifecycle.Queued
+			wasEnginePaused := s.engine.IsPaused(t.ID)
+			if pauseCause == nil {
+				pauseCause = agent.AbortPausedByUser
 			}
-			return out, err
+			s.engine.Pause(t.ID, pauseCause)
+			if err := s.m.ApplyTaskPause(t.ID); err != nil {
+				if !wasEnginePaused && !wasQueued {
+					s.engine.Resume(t)
+				}
+				return out, err
+			}
+			// Main Agent is independently cancellable. Only cancel its current turn
+			// after the persistent pause commits, so a failed control request is fully
+			// compensated and does not lose an otherwise valid conversation turn.
+			s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
+			s.goBackground(s.reconcileConcurrency)
 		}
-		// Main Agent is independently cancellable. Only cancel its current turn
-		// after the persistent pause commits, so a failed control request is fully
-		// compensated and does not lose an otherwise valid conversation turn.
-		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
-		s.goBackground(s.reconcileConcurrency)
+		if action == "stop" {
+			taskID, err := strconv.ParseInt(t.ID, 10, 64)
+			if err != nil || taskID <= 0 {
+				return out, fmt.Errorf("任务标识无效")
+			}
+			if err := s.closeTaskRunner(context.Background(), taskID, runner.TaskDestructionCauseStoppedByUser); err != nil {
+				return out, fmt.Errorf("释放执行环境失败: %w", err)
+			}
+			out.RunnerReleased = true
+		}
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
@@ -149,9 +164,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			out.Status = "created"
 		}
 	default:
-		return out, fmt.Errorf("action must be pause|resume")
+		return out, fmt.Errorf("action must be pause|resume|stop")
 	}
-	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "已暂停", "resume": "已继续"}[action])
+	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "已暂停", "resume": "已继续", "stop": "已停止并释放执行环境"}[action])
 	return out, nil
 }
 
@@ -259,8 +274,8 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if req.Action != "pause" && req.Action != "resume" {
-		writeErr(w, 400, "action must be pause|resume")
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "stop" {
+		writeErr(w, 400, "action must be pause|resume|stop")
 		return
 	}
 	taskIDs := normalizeBatchTaskIDs(req.TaskIDs)

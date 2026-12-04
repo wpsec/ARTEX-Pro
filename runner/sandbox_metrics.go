@@ -12,6 +12,7 @@ const (
 	TaskDestructionCauseHoneypotDetected   = "honeypot_detected"
 	TaskDestructionCauseTimeout            = "task_timeout"
 	TaskDestructionCauseCompleted          = "task_completed"
+	TaskDestructionCauseStoppedByUser      = "task_stopped_by_user"
 	TaskDestructionCauseSupervisorShutdown = "supervisor_shutdown"
 )
 
@@ -28,6 +29,7 @@ func NormalizeTaskDestructionCause(cause string) (string, error) {
 		TaskDestructionCauseHoneypotDetected,
 		TaskDestructionCauseTimeout,
 		TaskDestructionCauseCompleted,
+		TaskDestructionCauseStoppedByUser,
 		TaskDestructionCauseSupervisorShutdown:
 		return cause, nil
 	default:

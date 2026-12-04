@@ -270,19 +270,15 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 			}
 		})
 	}
-	if closer, ok := options.WorkerCommandRunner.(agent.TaskCommandCloserWithCause); ok {
+	if _, ok := options.WorkerCommandRunner.(agent.TaskCommandCloserWithCause); ok {
 		s.engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := closer.CloseTaskWithCause(ctx, taskID, cause); err != nil {
+			if err := s.closeTaskRunner(context.Background(), taskID, cause); err != nil {
 				log.Printf("[runner] 销毁任务 %d 的 scratch 失败: %v", taskID, err)
 			}
 		})
-	} else if closer, ok := options.WorkerCommandRunner.(agent.TaskCommandCloser); ok {
+	} else if _, ok := options.WorkerCommandRunner.(agent.TaskCommandCloser); ok {
 		s.engine.SetRunnerTaskCloser(func(taskID int64) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := closer.CloseTask(ctx, taskID); err != nil {
+			if err := s.closeTaskRunner(context.Background(), taskID, ""); err != nil {
 				log.Printf("[runner] 销毁任务 %d 的 scratch 失败: %v", taskID, err)
 			}
 		})
@@ -1361,8 +1357,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Action != "pause" && req.Action != "resume" {
-		writeErr(w, 400, "action must be pause|resume")
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "stop" {
+		writeErr(w, 400, "action must be pause|resume|stop")
 		return
 	}
 	result, err := s.applyTaskControlWithCause(t, req.Action, agent.AbortPausedByUser)
