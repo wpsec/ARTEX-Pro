@@ -3,7 +3,7 @@ package agent
 // The order is shared with save validation so generated and accepted reports agree.
 const DeliveryReportSectionOrder = "描述、攻击链路、测试过程、Burp 复现、修复建议"
 
-const DeliveryReportSaveGuidance = "以下结构和写作要求只适用于交付报告字段；详细报告仍保留原有章节和完整台账。交付报告须包含一个漏洞名称标题、一行含完整向量、分数和等级的 CVSS 4.0 评分，并按顺序使用二级标题：" + DeliveryReportSectionOrder + "。仅保留这五个章节；定级理由写入描述，失败尝试和未验证边界写入测试过程，不另设子标题或证据说明。正文以 800 字为参考预算，输出前合并重复内容；复杂案例可超过，不得删掉必要证据或原始请求来凑长度。测试时间按记录换算为北京时间，缺失时写“未记录”。HTTP 报告的 Burp 复现章节必须给出完整利用链中的每个原始请求；每步先写“步骤 N：用途”，再写与 Host 一致的带协议“目标地址”，随后放置完整 http 请求代码块。一个 http 代码块只能包含一条 HTTP 请求，不能将多个请求首尾拼接。攻击链按相同顺序逐条保留这些 METHOD/path。对后续请求使用的关键路径、对象标识、文件名或业务参数，须说明它由哪一步、哪项页面/接口结果、命令输出或人工输入获得；有转换时说明转换方式。来源没有记录时明确写“来源未记录，发现过程未验证”，只描述已知值可复现的操作，不暗示完整发现链已复现。这样平台才能为整条链生成 PoC 脚本。请求供渗透测试工程师在授权目标中复制到 Burp Repeater 复现或复测；请求本身不代表已在 Burp 中发送或验证。交付报告不读取、不关联 HTTP 流量、证据绑定或内部编号。" + DeliveryReportEvidenceGuidance
+const DeliveryReportSaveGuidance = "以下结构和写作要求只适用于交付报告字段；详细报告仍保留原有章节和完整台账。交付报告须包含一个漏洞名称标题、一行含完整向量、分数和等级的 CVSS 4.0 评分，并按顺序使用二级标题：" + DeliveryReportSectionOrder + "。仅保留这五个章节；定级理由写入描述，失败尝试和未验证边界写入测试过程，不另设子标题或证据说明。优先完整说明发现依据、匿名或越权验证、实际影响和修复验收；合并重复内容，但不得为凑篇幅删掉必要的发现步骤、观察结果或原始请求。测试时间按记录换算为北京时间，缺失时写“未记录”。HTTP 报告的 Burp 复现章节必须给出完整利用链中的每个原始请求；每步先写“步骤 N：用途”，再写与 Host 一致的带协议“目标地址”，随后放置完整 http 请求代码块，并紧接“观察结果：”概括该请求实际返回的业务结果。一个 http 代码块只能包含一条 HTTP 请求，不能将多个请求首尾拼接。攻击链按相同顺序逐条保留这些 METHOD/path。对后续请求使用的关键路径、对象标识、文件名或业务参数，须说明它由哪一步、哪项页面/接口结果、命令输出或人工输入获得；有转换时说明转换方式。来源没有记录时明确写“来源未记录，发现过程未验证”，只描述已知值可复现的操作，不暗示完整发现链已复现。这样平台才能为整条链生成 PoC 脚本。请求供渗透测试工程师在授权目标中复制到 Burp Repeater 复现或复测；请求本身不代表已在 Burp 中发送或验证。交付报告不读取、不关联 HTTP 流量、证据绑定或内部编号。" + DeliveryReportEvidenceGuidance + DeliveryReportNarrativeQualityGuidance
 
 // Injected for every agent that has permission to save reports, including
 // agents with user-edited prompts. The tool schema and report write flow stay stable.
@@ -26,8 +26,28 @@ const DeliveryReportEvidenceGuidance = `
 
 逐项区分观察到的行为、已确认的安全影响和已确认的根因。状态码、响应头、字段变化或 CVSS 向量只能证明其显示的信息，不能单独证明跨账号访问成功、文件正文已返回、预期功能遭违反或真实数据已泄露。缺少响应正文、身份/权限证明或前后状态时，明确写“未验证”；安全缺陷尚未确认时，修复建议只列需要补齐的证据，不给代码改动结论。
 材料标记为合成、演示或占位时，相关身份、结果和内容只能称为样本观察，并明确未测试真实目标；不得称为真实用户资料、敏感数据或实际泄露。即使文件名、路径或权限位看起来敏感，也不能把合成文件称为“敏感备份”或“敏感文件”；只说明实际读取到的合成内容。合成身份标记或 Cookie 不能证明身份认证有效。对合成材料，禁止声称发生任何真实数据泄露或机密性影响，也不得把样本内容本身称为“合成样本泄露”“轻微泄露”或“读取敏感数据”；只写“读取到合成记录，未验证真实数据影响”。即使样本被成功读取，也不得把 VC:L 描述成已确认、已证实、已观察到或局部发生的机密性影响，也不得写“机密性受损”；如需说明定级，只能写“VC:L 为待复核的潜在影响假设，真实数据影响未验证”。CVSS 向量含 VC:L、但材料只有合成内容时，必须明确 VC:L 仅是潜在影响假设；本次只观察到合成样本，未验证真实数据泄露，真实影响和评分前提待复核。不得写成“已确认机密性影响”“低危机密性影响”或“低机密性影响”。
-根因只在源码、配置或服务端日志直接支持时填写。观察到重复结果只能确认重复结果，不能据此断言缺少特定实现。业务约定和已观察结果可以定义修复目标，但不能反推出当前代码的具体实现缺陷。行为已确认且有直接针对该行为的措施时，可建议一项措施，并说明源码位置或现有实现尚未核实；业务约定一个编号只能登记一次而观察到重复记录时，描述为违反业务约定，修复建议写为阻止相同编号重复登记，不得说现有数据库唯一约束已失效，也不推断具体实现；已确认 SQL 参数能改变查询逻辑时，只建议参数化查询。建议中只能出现一项措施，禁止用“或”“也可”“之一”等词引入替代方案。缺陷行为未确认时只列补证步骤，不给条件式代码修复建议。不得把建议写成已查明根因。对复现链使用的动态路径、对象 ID、文件名和业务参数，区分授权范围/测试人员提供、页面或接口发现、前序响应提取、命令输出或手工构造；已知值但未记录来源时写“来源未记录，发现过程未验证”，不得推断来源。
+根因只在源码、配置或服务端日志直接支持时填写。观察到重复结果只能确认重复结果，不能据此断言缺少特定实现。业务约定和已观察结果可以定义修复目标，但不能反推出当前代码的具体实现缺陷。行为已确认且有直接针对该行为的措施时，可列出彼此独立、均能对应已确认行为的修复要求，并说明源码位置或现有实现尚未核实；业务约定一个编号只能登记一次而观察到重复记录时，描述为违反业务约定，修复建议写为阻止相同编号重复登记，不得说现有数据库唯一约束已失效，也不推断具体实现；已确认 SQL 参数能改变查询逻辑时，只建议参数化查询。每项建议都应写成明确动作，禁止用“或”“也可”“之一”等词把不确定的替代方案混在同一项内。缺陷行为未确认时只列补证步骤，不给条件式代码修复建议。不得把建议写成已查明根因。对复现链使用的动态路径、对象 ID、文件名和业务参数，区分授权范围/测试人员提供、页面或接口发现、前序响应提取、命令输出或手工构造；已知值但未记录来源时写“来源未记录，发现过程未验证”，不得推断来源。
 复现步骤和攻击链只使用记录中的身份条件、工具、命令、请求行、次数与结果；命令及路径逐字引用，不以功能相同的命令替换。未记录时明确写未记录，不添加命令、工具、认证动作或测试结果。`
+
+const DeliveryReportNarrativeQualityGuidance = `
+
+交付报告不是只列结论的摘要，应让未参与测试的开发人员完整看懂“接口如何被定位 → 什么无权限操作成立 → 系统实际返回了什么 → 应如何修复”。当前端页面、运行时脚本、静态资源或接口调用代码是后续路径、参数或对象 ID 的已记录来源时，在攻击链和验证步骤中简洁说明“首页→脚本/资源→接口定义”的发现路径、接口用途和关键参数。如果这些操作有 HTTP 请求，它们也必须进入 Burp 复现链；若仅记录了结论而没有来源，明确说明发现过程未验证。
+
+每个 Burp 步骤的请求之后写“观察结果：”，用一两句说明实际状态、业务结果和所读取或更改的关键字段类别。交付正文不粘贴完整响应包，也不写入真实身份信息、密码、Token 或个人信息取值；它们只留在受控证据与详细报告。但“返回了人员联系方式字段”、“列表包含他部门对象”这类能证明影响的小结必须留在交付正文。
+
+修复建议可以列出多项相互补充的实施要求，例如入口认证、对象/数据范围授权、非必要字段最小化和同类接口排查。每项都要能对应已确认的行为，不要在没有源码或配置证据时猜测具体文件、模块或实现。本段优先级高于其他规则中“只列一项措施”的旧限制。修复后验收要分别写明未登录、已登录但无权、已授权用户的预期结果。
+`
+
+// The draft endpoint returns section bodies rather than a complete Markdown
+// document. Its instructions deliberately favor prose over the field-oriented
+// format accepted by the report-writing tool, so an operator sees an
+// immediately reviewable handoff instead of prompt plumbing.
+const DeliveryReportDraftNarrativeGuidance = `
+
+description、test_process 和 remediation 都写成研发同事能直接接手的自然中文，不输出任何 <!-- artex:developer-... --> 标记，也不要机械罗列“漏洞现象”“受影响功能”等字段名。描述先交代功能、权限条件和已确认结果，再用一句写清实际影响；最后单独写“触发位置：…”。测试过程按时间顺序写已执行操作、实际响应或状态变化，以及未覆盖范围；只写记录能支撑的事实。修复建议按实施顺序写相互补充的措施和验收结果，避免“建议立即修复”“可能造成严重影响”等套话。
+
+用具体主语表达已发生的事，例如“未登录请求该下载接口后，服务端返回了部署手册正文”，不要写“经测试发现存在未授权访问风险”。结论尚未闭合时直接说明“本次只确认文档可下载，目录枚举未验证”。攻击链与 Burp 原始请求仍保留技术事实和既定格式，不做口语化改写。
+`
 
 const DeliveryReportTestFactsMarker = "<!-- artex:developer-test-facts-v1 -->"
 const DeliveryReportFieldsMarker = "<!-- artex:developer-report-fields-v1 -->"
@@ -68,13 +88,13 @@ const DeliveryReportTraceabilityGuidance = `
 
 const DeliveryReportFinalCheckGuidance = `
 
-修复建议只保留一个措施，用具体动作和预期结果写成一句。业务约定一个编号只能登记一次时，只建议阻止相同编号重复登记，不推断数据库约束或其他实现；SQL 参数改变查询逻辑时只写“使用参数化查询”，不得把预编译语句等同义实现并列为选项；文件权限过宽时建议收紧到业务所需的授权账号范围；退出后旧会话仍有效时只写“在退出接口中使当前会话立即失效”，不得把删除服务端会话记录列为另一种措施。第二种措施与不同权限值均不得出现。缺陷行为未确认时只列待补证据。输出前逐项核对复现链中关键路径、对象标识和参数的来源与后续用法；来源未记录时注明发现过程未验证。若修复建议有多个动作、同义选项或权限值，改写成一个措施或补证步骤。`
+修复建议按实施顺序列出必要的措施，每项都有对应的已确认行为和可验证结果。业务约定一个编号只能登记一次时，写“阻止相同编号重复登记”，不推断数据库约束或其他实现；SQL 参数改变查询逻辑时写“使用参数化查询”，不得把预编译语句等同义实现并列为选项；文件权限过宽时建议收紧到业务所需的授权账号范围；退出后旧会话仍有效时写“在退出接口中使当前会话立即失效”，不得把删除服务端会话记录列为替代方案。缺陷行为未确认时只列待补证据。输出前逐项核对复现链中关键路径、对象标识和参数的来源与后续用法；来源未记录时注明发现过程未验证。`
 
 const DeliveryReportOccurrenceGuidance = `
 
 测试过程可以概括同类请求的重复次数；攻击链不可以省略重复请求。只要 request_occurrence_index 中同一 METHOD/path 出现多次，就在攻击链为每一次保留独立节点和对应结果。输出前逐一比较索引和攻击链节点，数量不一致时补齐，不能用“重复两次”替代节点。`
 
-const DeliveryReportWritingRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportStyleGuidance + DeliveryReportToneGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
+const DeliveryReportWritingRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportNarrativeQualityGuidance + DeliveryReportStyleGuidance + DeliveryReportToneGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
 
 报告头只保留一个一级标题和一行 CVSS 4.0 信息：
 # 系统或模块 功能或接口 缺陷：实际后果
@@ -99,9 +119,9 @@ HTTP 报告提供完整利用链中的每个原始请求。每个请求先写“
 // Structured draft generation has a JSON contract, while Reporter writes a
 // complete Markdown report. Keeping those formats separate avoids competing
 // output instructions in the same system prompt.
-const DeliveryReportDraftRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportStyleGuidance + DeliveryReportToneGuidance + deliveryReportFieldContinuationGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
+const DeliveryReportDraftRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportNarrativeQualityGuidance + DeliveryReportDraftNarrativeGuidance + DeliveryReportToneGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
 
-本次只生成交付报告内容，不调用工具。平台生成标题、含完整向量、分数和等级的 CVSS 4.0 评分行和五节标题；Burp 原始请求只从 burp_reproduction 原文生成，不附加或关联 HTTP 流量。五个正文标题固定按“描述、攻击链路、测试过程、Burp 复现、修复建议”排序。只返回这个 JSON 对象，不加 Markdown 围栏或解释；字段值均为非空字符串：
+本次只生成交付报告内容，不调用工具。平台生成标题、含完整向量、分数和等级的 CVSS 4.0 评分行和五节标题；Burp 原始请求只从 burp_reproduction 原文生成，不附加或关联 HTTP 流量。五个正文标题固定按“描述、攻击链路、测试过程、Burp 复现、修复建议”排序。回复必须是单个可由标准 JSON 解析器直接解析的对象：不要添加 Markdown 围栏、解释、前言、推理过程或尾注；字段值均为非空字符串，换行使用 JSON 字符串中的 \\n 转义：
 {"cvss_vector":"","description":"","attack_chain":"","test_process":"","burp_reproduction":"","remediation":""}
 description 用短句写问题、受影响功能、权限条件、实际结果和已确认的影响，按上述描述写法组织，不另加定级子标题。attack_chain 以完整复现链为准，逐条保留请求、来源步骤和短结果；合并重复表述，但不得为满足字数预算删除关键来源步骤。test_process 第一行必须为“测试时间：<test_time_hint>”，下一行必须为 ` + DeliveryReportTestFactsMarker + `，随后写“验证步骤：”“验证结果：”，只在会影响结论时再写“影响范围与限制：”；不写内部调试过程、测试角色待核实、通用预期行为或是否人工使用 Repeater。test_time_hint 为“测试时间未记录”时写“测试时间：未记录”。burp_reproduction 对 HTTP 场景为每个请求先写“步骤 N：用途”和“目标地址：https://主机”或“目标地址：http://主机”，再附完整原始请求；若前序请求或页面操作发现了后续使用的参数值，相关发现步骤也属于复现链，须如实说明并保留其原始 HTTP 请求；协议只能从同一请求的绝对 URI、同 Host 的 Origin/Referer 或明确记录的目标地址取得。一个 http 代码块只能有一条请求，不能将多个请求首尾拼接；请求以完整 HTTP 请求行和 Host 开始，逐字复制原始请求，禁止 Markdown 转义。该字段是 Python 自动复现的唯一来源，不写或引用 HTTP 流量、证据绑定或内部编号。请求参数经过加密、签名或编码且已有完整测试记录时，在原始请求后依次添加三级标题“加密过程”和“PoC 脚本（Python）”。加密过程按行写“算法与模式：”“密钥材料来源或派生：”“填充：”“编码顺序：”；PoC 放在 python 代码块，必须自行调用 encrypt 函数生成密文，默认使用 BURP_PROXY 的 http://127.0.0.1:8080，捕获 Burp 不可用或配置无效后直连继续运行。加密细节缺失时写未验证并重新捕获，不能用 <...>、{{...}}、${...}、REPLACE_WITH_*、PLACEHOLDER、TODO 或 REDACTED 占位符；所有原始请求中的凭据、ID、密文和业务参数同样不得占位或脱敏。说明请求可供渗透测试工程师在授权目标中复制到 Burp Repeater 复现或复测，不得声称已通过 Burp 发送或验证；只有本地命令或终端证据时写“Burp 不适用”，不编造接口或请求。原始请求不完整时明确提示重新捕获，不能猜造；保存前必须补齐为完整请求。合成材料不能直接发往真实目标。remediation 写清应改的校验点和修改后预期，通常不超过 70 字。上述篇幅是生成前的编辑预算，不是保存截断上限；若逐次请求和最小请求本身使报告更长，保留必要材料并简短说明。
 cvss_vector 优先使用输入提供的有效向量；若没有有效向量，则按已验证条件和影响填写。影响项与实际证据不符时，在描述中说明评分前提需复核，不声称潜在影响已经发生。

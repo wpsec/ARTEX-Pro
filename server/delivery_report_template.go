@@ -14,6 +14,7 @@ import (
 var (
 	deliveryNarrativeAnnotation  = regexp.MustCompile(`[（(]\s*(?:(?i:seq)\s*[:：]?\s*[0-9]+(?:\s*[-–—]\s*[0-9]+)?|[1-9][0-9]*\s*字节)\s*[）)]`)
 	deliveryEmptyContentNote     = regexp.MustCompile(`[（(]\s*0\s*字节\s*[）)]`)
+	deliveryDeveloperMarker      = regexp.MustCompile(`(?m)^[ \t]*<!--\s*artex:developer-[^>]*-->[ \t]*(?:\r?\n)?`)
 	deliveryNarrativeTerms       = strings.NewReplacer("逐字节完全相同", "完全相同", "逐字节相同", "完全相同", "上传腿", "上传步骤", "证据显示", "")
 	deliveryNarrativeBoilerplate = regexp.MustCompile(`(?:经|通过)(?:本次)?(?:渗透)?测试(?:发现|验证|确认)[，,:：]\s*|(?:证据|测试记录|测试结果|测试|验证结果)(?:显示|表明)[，,:：]\s*|(?:需要注意的是|综上(?:所述)?)[，,:：]\s*`)
 	deliveryFieldLine            = regexp.MustCompile(`^(?:[-*+]\s+)?(?:\*\*)?([^：:*]+)(?:\*\*)?[：:](?:\*\*)?\s*(.*)$`)
@@ -164,6 +165,9 @@ func normalizeDeliveryNarrative(report string, inNarrative bool) string {
 		report = normalizeGeneratedDeliverySection(report, "描述", normalizeStructuredDeliveryDescription)
 		report = normalizeGeneratedDeliverySection(report, "修复建议", normalizeStructuredDeliveryRemediation)
 	}
+	// Markers help the model keep structured fields stable, but they are prompt
+	// plumbing rather than report content and must never reach a delivery.
+	report = deliveryDeveloperMarker.ReplaceAllString(report, "")
 	var normalized strings.Builder
 	nextOffset := 0
 	inAppendix := false

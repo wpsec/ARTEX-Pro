@@ -73,7 +73,7 @@ func TestReportTemplateContractReachesCustomToolsWithBindingDisabled(t *testing.
 	t.Cleanup(func() { FindingTrafficBindingEnabled = old })
 	tool := actool.Build(actool.Spec{Name: "update_finding_report", Description: "USER CUSTOM DESCRIPTION", Schema: map[string]any{"type": "object"}})
 	tools, guidance := findingWorkflowTools("custom-agent", []actool.CoreTool{tool})
-	if len(tools) != 1 || !strings.HasPrefix(tools[0].Description(), tool.Description()) || !strings.Contains(tools[0].Description(), DeliveryReportSectionOrder) || !strings.Contains(tools[0].Description(), DeliveryReportEvidenceGuidance) {
+	if len(tools) != 1 || !strings.HasPrefix(tools[0].Description(), tool.Description()) || !strings.Contains(tools[0].Description(), DeliveryReportSectionOrder) || !strings.Contains(tools[0].Description(), DeliveryReportEvidenceGuidance) || !strings.Contains(tools[0].Description(), DeliveryReportNarrativeQualityGuidance) {
 		t.Fatal("report save contract was lost with custom descriptions or disabled binding")
 	}
 	if tool.Description() != "USER CUSTOM DESCRIPTION" {
@@ -160,15 +160,15 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 		"输入标记 synthetic=true 或证据来源标为离线合成时，描述第一句必须写",
 		"不得把样本内容本身称为“合成样本泄露”",
 		"Burp 复现章节必须写“Burp 不适用”，不得编造 HTTP 接口、请求行或请求包",
-		"不要列出第二种措施",
+		"每项建议都应写成明确动作",
 		"观察到重复结果只能确认重复结果",
 		"身份/权限证明",
-		"行为已确认且有直接针对该行为的措施时，可建议一项措施",
+		"行为已确认且有直接针对该行为的措施时，可列出彼此独立、均能对应已确认行为的修复要求",
 		"确认 SQL 参数可改变查询逻辑时，只建议参数化查询",
 		"缺陷行为未确认时只列待补证据，不给条件式代码建议",
 		"业务约定一个编号只能登记一次而观察到重复记录时，描述为违反业务约定",
-		"业务约定一个编号只能登记一次时，只建议阻止相同编号重复登记",
-		"SQL 参数改变查询逻辑时只写“使用参数化查询”",
+		"修复建议写为阻止相同编号重复登记",
+		"已确认 SQL 参数能改变查询逻辑时，只建议参数化查询",
 		"攻击链不可以省略重复请求",
 		"布尔注入的真、假条件各自成并列分支",
 		"非 HTTP 攻击链以“本地终端记录”为根",
@@ -176,7 +176,7 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 		"所有 HTTP 报告都必须有独立的 Burp 复现章节，并完整保留利用链中的每一段原始 HTTP 请求",
 		"首条证据请求采集时间",
 		"没有可靠记录时写“测试时间：未记录”",
-		"修复建议只写一项与已确认行为相符的主要措施",
+		"修复建议按实施顺序列出必要的措施",
 		"失败尝试只写实际做过且失败的操作",
 		"Repeater 串行重放不能证明并发",
 		"攻击链只画一棵树。单一流程从记录中最早且与漏洞成立有关的入口或数据发现操作开始",
@@ -214,7 +214,9 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 		"只有记录确认没有前台入口时，才称为隐藏接口",
 		"把评分向量放在报告头",
 		"业务约定和已观察结果可以定义修复目标，但不能反推出当前代码的具体实现缺陷",
-		"建议中只能出现一项措施",
+		"交付报告不是只列结论的摘要",
+		"观察结果：",
+		"修复建议可以列出多项相互补充的实施要求",
 	} {
 		if !strings.Contains(DeliveryReportWritingRules, required) {
 			t.Fatalf("delivery report guidance is missing %q", required)
@@ -228,7 +230,7 @@ func TestDeliveryReportKeepsExecutionLedgerOutOfDeliveryBody(t *testing.T) {
 	if !strings.Contains(DeliveryReportDraftRules, "随后写“验证步骤：”“验证结果：”") {
 		t.Fatal("JSON drafts must lead with what the developer needs to compare")
 	}
-	if !strings.Contains(DeliveryReportDraftRules, "描述最后另起一行写“触发位置：…”") {
+	if !strings.Contains(DeliveryReportDraftRules, "最后单独写“触发位置：…”。") {
 		t.Fatal("JSON drafts must include the same location guidance as Markdown reports")
 	}
 	if !strings.Contains(DeliveryReportDraftRules, "<!-- artex:developer-test-facts-v1 -->") {

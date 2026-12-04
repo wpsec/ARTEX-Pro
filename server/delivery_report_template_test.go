@@ -50,6 +50,10 @@ func TestNormalizeDeliveryNarrativePreservesFactsAndOriginalRecords(t *testing.T
 	if got, want := normalizeDeliveryNarrative(boilerplate, true), "漏洞现象：普通账号提交他人编号后，状态被修改。\n详情读取未验证。\n需由研发复核。"; got != want {
 		t.Fatalf("delivery narrative retained boilerplate:\n%s", got)
 	}
+	withMarker := "<!-- artex:developer-report-fields-v1 -->\n未登录请求下载接口后返回了文档正文。"
+	if got := normalizeDeliveryNarrative(withMarker, true); strings.Contains(got, "artex:developer-") {
+		t.Fatalf("delivery narrative leaked developer marker: %q", got)
+	}
 }
 
 func TestNormalizeStructuredDeliveryTestProcess(t *testing.T) {

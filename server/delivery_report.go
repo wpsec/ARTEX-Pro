@@ -1604,15 +1604,14 @@ func parseDeliveryReportDraft(
 	evidenceVersion int64,
 ) (deliveryReportDraft, error) {
 	text := strings.TrimSpace(message.Text())
-	text = strings.TrimPrefix(text, "```json")
-	text = strings.TrimPrefix(text, "```")
-	text = strings.TrimSuffix(strings.TrimSpace(text), "```")
 	contentBlockTypes := make([]string, 0, len(message.Content))
 	for _, block := range message.Content {
 		contentBlockTypes = append(contentBlockTypes, string(block.Type))
 	}
 	var draft deliveryReportDraft
-	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &draft); err != nil {
+	if jsonDraft, ok := parseDeliveryReportJSONDraft(text); ok {
+		draft = jsonDraft
+	} else {
 		if markdownDraft, ok := parseDeliveryReportMarkdownDraft(text); ok {
 			draft = markdownDraft
 		} else {
@@ -1620,6 +1619,11 @@ func parseDeliveryReportDraft(
 				cause: errDeliveryReportInvalidJSON, raw: text, stopReason: stopReason,
 				contentBlockType: contentBlockTypes, outputTokens: usage.OutputTokens,
 			}
+		}
+	}
+	if strings.TrimSpace(draft.CVSSVector) == "" {
+		if vector, ok := deliveryReportCVSSVectorFromText(text); ok {
+			draft.CVSSVector = vector
 		}
 	}
 	if hint := strings.TrimSpace(input["cvss_vector_hint"]); hint != "" {
@@ -1665,6 +1669,9 @@ func parseDeliveryReportDraft(
 	draft.TestProcess = normalizeDeliveryNarrative(normalizeStructuredDeliveryTestProcess(draft.TestProcess), true)
 	draft.AttackChain = stripDeliveryDraftSectionHeading(draft.AttackChain, "攻击链路")
 	draft.AttackChain = stripRedundantDeliveryDraftSubheading(draft.AttackChain, "攻击链路")
+	if strings.TrimSpace(draft.AttackChain) == "" {
+		draft.AttackChain = deliveryFallbackAttackChain(input["request_line_index"])
+	}
 	draft.AttackChain = ensureDeliveryAttackChainTextFenceWithEvidence(
 		draft.AttackChain,
 		input["request_packet"],
@@ -1686,6 +1693,125 @@ func parseDeliveryReportDraft(
 	}
 	draft.EvidenceVersion = evidenceVersion
 	return draft, nil
+}
+
+// parseDeliveryReportJSONDraft accepts the JSON object even when a provider
+// adds a short preface or wraps it in a fenced block. Providers occasionally do
+// that despite the system instruction; refusing an otherwise complete draft
+// leaves the operator with a generic 502 and no report to review.
+func parseDeliveryReportJSONDraft(text string) (deliveryReportDraft, bool) {
+	for _, candidate := range deliveryReportJSONCandidates(text) {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(candidate), &fields); err != nil {
+			continue
+		}
+		isDraft := false
+		for _, key := range []string{"cvss_vector", "description", "attack_chain", "test_process", "burp_reproduction", "remediation"} {
+			if _, ok := fields[key]; ok {
+				isDraft = true
+				break
+			}
+		}
+		if !isDraft {
+			continue
+		}
+		var draft deliveryReportDraft
+		if err := json.Unmarshal([]byte(candidate), &draft); err == nil {
+			return draft, true
+		}
+	}
+	return deliveryReportDraft{}, false
+}
+
+func deliveryReportJSONCandidates(text string) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	candidates := []string{text}
+	stack := make([]int, 0, 2)
+	inString, escaped := false, false
+	for index := 0; index < len(text); index++ {
+		char := text[index]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if char == '\\' {
+				escaped = true
+			} else if char == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch char {
+		case '"':
+			inString = true
+		case '{':
+			stack = append(stack, index)
+		case '}':
+			if len(stack) == 0 {
+				continue
+			}
+			start := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			candidates = append(candidates, text[start:index+1])
+		}
+	}
+	return candidates
+}
+
+func deliveryReportCVSSVectorFromText(text string) (string, bool) {
+	const prefix = "CVSS:4.0/"
+	for offset := 0; offset < len(text); {
+		relative := strings.Index(text[offset:], prefix)
+		if relative < 0 {
+			break
+		}
+		start := offset + relative
+		remaining := text[start:]
+		candidate := remaining
+		if fields := strings.Fields(remaining); len(fields) > 0 {
+			candidate = fields[0]
+		}
+		candidate = strings.Trim(candidate, "`'\"，,。；;*_)\\]}")
+		if vector, ok := normalizeCVSS4BaseVector(candidate); ok {
+			return vector, true
+		}
+		offset = start + len(prefix)
+	}
+	return "", false
+}
+
+// deliveryFallbackAttackChain never invents discovery steps. It keeps the
+// report structurally complete while making the missing history explicit.
+func deliveryFallbackAttackChain(requestLineIndex string) string {
+	requests := make([]string, 0)
+	for _, line := range strings.Split(requestLineIndex, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		for index := 0; index+1 < len(fields); index++ {
+			if deliveryHTTPMethod(fields[index]+" "+fields[index+1]) == "" {
+				continue
+			}
+			requests = append(requests, fields[index]+" "+fields[index+1])
+			break
+		}
+	}
+	if len(requests) == 0 {
+		return "已记录的验证过程\n└─ 发现过程未完整记录；已确认结论和未验证范围见测试过程。"
+	}
+	var chain strings.Builder
+	chain.WriteString("已记录的验证请求")
+	for index, request := range requests {
+		last := index == len(requests)-1
+		branch, childIndent := "├─", "│  "
+		if last {
+			branch, childIndent = "└─", "   "
+		}
+		fmt.Fprintf(&chain, "\n%s %s\n%s└─ 结果：请求对应的验证结果见测试过程。", branch, request, childIndent)
+	}
+	return chain.String()
 }
 
 func parseDeliveryReportMarkdownDraft(raw string) (deliveryReportDraft, bool) {
@@ -1736,10 +1862,14 @@ func parseDeliveryReportMarkdownDraft(raw string) (deliveryReportDraft, bool) {
 		}
 		sections = append(sections, section{name: name, start: start, headingAt: offset})
 	})
-	if !valid || !closed || len(sections) != 5 {
+	if !valid || !closed || (len(sections) != 4 && len(sections) != 5) {
 		return deliveryReportDraft{}, false
 	}
-	expected := []string{"描述", "攻击链路", "测试过程", "Burp 复现", "修复建议"}
+	expected := []string{"描述", "攻击链路", "测试过程"}
+	if len(sections) == 5 {
+		expected = append(expected, "Burp 复现")
+	}
+	expected = append(expected, "修复建议")
 	for index, section := range sections {
 		if section.name != expected[index] || (index > 0 && section.headingAt <= sections[index-1].headingAt) {
 			return deliveryReportDraft{}, false
@@ -1753,11 +1883,13 @@ func parseDeliveryReportMarkdownDraft(raw string) (deliveryReportDraft, bool) {
 		return strings.TrimSpace(text[sections[index].start:end])
 	}
 	draft := deliveryReportDraft{
-		Description:      body(0),
-		AttackChain:      body(1),
-		TestProcess:      body(2),
-		BurpReproduction: body(3),
-		Remediation:      body(4),
+		Description: body(0),
+		AttackChain: body(1),
+		TestProcess: body(2),
+		Remediation: body(len(sections) - 1),
+	}
+	if len(sections) == 5 {
+		draft.BurpReproduction = body(3)
 	}
 	for _, line := range strings.Split(text, "\n") {
 		if index := strings.Index(line, "CVSS:4.0/"); index >= 0 {

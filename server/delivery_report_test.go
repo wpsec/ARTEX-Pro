@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/evidence"
 )
@@ -37,6 +38,67 @@ func TestNormalizeCVSS4BaseVector(t *testing.T) {
 		if got, ok := normalizeCVSS4BaseVector(vector); ok {
 			t.Errorf("normalizeCVSS4BaseVector(%q) = (%q, true), want rejection", vector, got)
 		}
+	}
+}
+
+func TestParseDeliveryReportDraftRecoversEmbeddedJSONAndBuildsMissingSections(t *testing.T) {
+	const vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
+	raw, err := json.Marshal(deliveryReportDraft{
+		CVSSVector:  vector,
+		Description: "<!-- artex:developer-report-fields-v1 -->\n未登录访问文档下载接口后，服务端直接返回了部署手册正文。该接口可被匿名读取，内部部署信息因此暴露。\n触发位置：知识库文档下载功能。",
+		TestProcess: "未携带登录凭据请求下载接口，服务端返回 HTTP 200 和文档正文。目录枚举及其他文件范围未验证。",
+		Remediation: "在下载接口校验登录态，并按知识库归属限制下载范围；修复后匿名请求应返回 401，无权限用户应返回 403。",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := parseDeliveryReportDraft(
+		llm.Message{Content: []llm.ContentBlock{llm.TextBlock("以下是草稿：\n```json\n" + string(raw) + "\n```\n")}},
+		"end_turn",
+		llm.Usage{},
+		map[string]string{
+			"evidence_transport": "non-http",
+			"request_line_index": "1. GET /knowledge/download",
+			"test_time_hint":     "测试时间未记录",
+		},
+		7,
+	)
+	if err != nil {
+		t.Fatalf("parse wrapped JSON draft: %v", err)
+	}
+	if draft.CVSSVector != vector || draft.EvidenceVersion != 7 {
+		t.Fatalf("draft lost CVSS or evidence version: %+v", draft)
+	}
+	if !strings.Contains(draft.AttackChain, "GET /knowledge/download") || !strings.Contains(draft.AttackChain, "结果：请求对应的验证结果见测试过程。") {
+		t.Fatalf("fallback attack chain did not retain the recorded request: %s", draft.AttackChain)
+	}
+	if !strings.Contains(draft.BurpReproduction, "Burp 不适用") {
+		t.Fatalf("missing non-HTTP Burp section: %s", draft.BurpReproduction)
+	}
+	if strings.Contains(draft.Description, "artex:developer-") {
+		t.Fatalf("draft leaked developer marker: %s", draft.Description)
+	}
+}
+
+func TestParseDeliveryReportMarkdownDraftAllowsMissingBurpSection(t *testing.T) {
+	const vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
+	raw := "# 文档下载缺失认证\n\nCVSS 4.0：" + vector + " 评分 6.9（中危）\n\n" +
+		"## 描述\n\n未登录用户可直接下载知识库文档。\n\n" +
+		"## 攻击链路\n\n下载接口\n└─ 返回文档正文\n\n" +
+		"## 测试过程\n\n匿名请求下载接口后返回文档正文。\n\n" +
+		"## 修复建议\n\n下载前校验登录态和知识库访问权限。"
+	draft, err := parseDeliveryReportDraft(
+		llm.Message{Content: []llm.ContentBlock{llm.TextBlock(raw)}},
+		"end_turn",
+		llm.Usage{},
+		map[string]string{"evidence_transport": "non-http", "test_time_hint": "测试时间未记录"},
+		0,
+	)
+	if err != nil {
+		t.Fatalf("parse markdown draft without Burp section: %v", err)
+	}
+	if draft.CVSSVector != vector || !strings.Contains(draft.BurpReproduction, "Burp 不适用") {
+		t.Fatalf("markdown fallback lost CVSS or Burp handling: %+v", draft)
 	}
 }
 
@@ -446,8 +508,16 @@ VALUES(?,?,?,?,?)`, id, requestHead, responseHead, []byte(requestBody), []byte(r
 	if err := validateDeliveryReportTemplate(current.Content, vector); err != nil {
 		t.Fatalf("saved evidence broke the report template: %v", err)
 	}
-	if strings.Count(current.Content, deliveryEvidenceAppendixMarker) != 1 || !strings.Contains(current.Content, "baseline response") || !strings.Contains(current.Content, "proof response") {
-		t.Fatalf("saved report did not include all bound evidence once: %s", current.Content)
+	if strings.Contains(current.Content, deliveryEvidenceAppendixMarker) {
+		t.Fatalf("saved report retained the deprecated traffic appendix: %s", current.Content)
+	}
+	for _, forbidden := range []string{
+		"baseline response", "proof response", "query-secret", "header-secret",
+		"request-cookie", "body-secret", "response-cookie", "response-secret",
+	} {
+		if strings.Contains(current.Content, forbidden) {
+			t.Fatalf("saved report retained bound traffic content %q: %s", forbidden, current.Content)
+		}
 	}
 	if code := put(ownerID, current.Content, vector, traffic.Version); code != http.StatusOK {
 		t.Fatalf("resave generated evidence: status=%d", code)
@@ -481,9 +551,27 @@ func TestGeneratedDeliveryReportStoresReadableNarrative(t *testing.T) {
 		t.Fatalf("unexpected detailed report state: %v", err)
 	}
 	saved, err := s.m.pg.GetFindingDeliveryReport(*record.TaskID, finding.FindingID)
-	want := withFields("普通账号看到其他部门的目录。", "")
-	if err != nil || saved == nil || !saved.Exists || !saved.HasDetailedReport || stripDeliveryTrafficEvidence(saved.Content) != want {
-		t.Fatalf("generated report did not save its readable narrative: %v", err)
+	if err != nil || saved == nil || !saved.Exists || !saved.HasDetailedReport {
+		t.Fatalf("generated report did not save its readable narrative: err=%v saved=%+v", err, saved)
+	}
+	if err := validateDeliveryReportTemplate(saved.Content, vector); err != nil {
+		t.Fatalf("saved report broke the delivery template: %v", err)
+	}
+	for _, want := range []string{
+		"漏洞现象：普通账号看到其他部门的目录。",
+		"已确认影响：其他部门的目录名称可见。",
+		"触发位置：文档中心的预览页，日常操作是打开文档预览。",
+		"影响范围与限制：现有记录无法确认响应包含用户列表。",
+		"修复措施：服务端按当前用户权限限制可见目录。",
+	} {
+		if !strings.Contains(saved.Content, want) {
+			t.Fatalf("saved report omitted readable narrative %q: %s", want, saved.Content)
+		}
+	}
+	for _, forbidden := range []string{ledgerNote, "seq 5–11"} {
+		if strings.Contains(saved.Content, forbidden) {
+			t.Fatalf("saved report retained internal note %q: %s", forbidden, saved.Content)
+		}
 	}
 }
 
