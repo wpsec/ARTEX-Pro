@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import { useSearchParams } from "next/navigation";
+
 import {
   ArrowUpIcon,
   BrainIcon,
@@ -499,10 +501,23 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
   );
 }
 
-export function SessionsTab({ taskId, onTaskWindowSaved }: { taskId: string; onTaskWindowSaved: (task: Task) => void }) {
+export function SessionsTab({
+  taskId,
+  onTaskWindowSaved,
+}: {
+  taskId: string;
+  onTaskWindowSaved: (task: Task) => void;
+}) {
   const approvalFocus = useApprovalFocus({ taskId });
   const windowDialog = useTaskRunWindowDialog(taskId, onTaskWindowSaved);
-  const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
+  const searchParams = useSearchParams();
+  const requestedIntentID = searchParams.get("intent") ?? "";
+  const requestedIntentIDRef = React.useRef(requestedIntentID);
+  const [selectedSessionId, setActiveId] = React.useState(() => requestedIntentID || MAIN_ID);
+  React.useEffect(() => {
+    requestedIntentIDRef.current = requestedIntentID;
+    if (requestedIntentID) setActiveId(requestedIntentID);
+  }, [requestedIntentID]);
   const focusSession = React.useMemo<Session | undefined>(() => {
     const source = approvalFocus.state?.source;
     if (!source) return undefined;
@@ -909,7 +924,7 @@ export function SessionsTab({ taskId, onTaskWindowSaved }: { taskId: string; onT
     setSessionTokens({});
     setLLMResolutions(null);
     setSseStatus("connecting");
-    setActiveId(MAIN_ID); // a stale worker id from the previous task must not leak in
+    setActiveId(requestedIntentIDRef.current || MAIN_ID); // a stale worker id from the previous task must not leak in
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
     snapshotRef.current = 0;
@@ -972,7 +987,7 @@ export function SessionsTab({ taskId, onTaskWindowSaved }: { taskId: string; onT
         bootKey = mainSessionKey(ms.current);
         if (bootKey !== mainSessionKey(0)) loadingKeysRef.current.delete(mainSessionKey(0));
         loadingKeysRef.current.add(bootKey);
-        setActiveId(mainSessionId(ms.current));
+        setActiveId(requestedIntentIDRef.current || mainSessionId(ms.current));
         patchStore(bootKey, (s) => ({ ...s, loading: true }));
         return api.activityHistory(taskId, bootKey, 0, PAGE);
       })

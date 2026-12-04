@@ -78,6 +78,7 @@ export interface TaskTargetHoneypot {
   asset_id: number;
   asset_label?: string;
   port?: number;
+  scheme: "http" | "https" | "tcp" | "unknown";
   intent_id?: number;
   source: "operator" | "detector";
   signal: "operator_review" | "deception_fingerprint" | "interaction_trap" | "inconsistent_service";

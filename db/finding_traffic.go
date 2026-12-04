@@ -350,6 +350,7 @@ type RecordFindingInput struct {
 	Counterevidence, EvidenceCheckStatus, EvidenceCheckNote string
 	AssetIDs                                                []int64
 	EvidenceQuotes                                          []FindingEvidenceQuote
+	TargetEndpoint                                          *FindingTargetEndpoint
 }
 
 type RecordedFinding struct {
@@ -364,6 +365,19 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 		return nil, err
 	}
+	endpoint, err := normalizeFindingTargetEndpoint(in.TargetEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	if !findingEndpointInAssets(endpoint, in.AssetIDs) {
+		return nil, fmt.Errorf("%w: target_endpoint.asset_id 必须包含在 asset_ids 中", ErrFindingTargetEndpointInvalid)
+	}
+	if avoided, err := findingTargetEndpointAvoided(tx, in.TaskID, endpoint); err != nil {
+		return nil, err
+	} else if avoided {
+		return nil, ErrFindingTargetHoneypotAvoided
+	}
+	in.TargetEndpoint = endpoint
 	if in.TaskID > 0 {
 		var expID int64
 		if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, in.TaskID).Scan(&expID); err != nil {
@@ -397,6 +411,7 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		"evidence":        map[string]any{"by": in.Worker, "poc": in.Evidence},
 		"counterevidence": in.Counterevidence, "evidence_quotes": in.EvidenceQuotes,
 		"evidence_check_status": in.EvidenceCheckStatus, "evidence_check_note": in.EvidenceCheckNote,
+		"target_endpoint": in.TargetEndpoint,
 	})
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
@@ -502,6 +517,11 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		}
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
+		}
+		if avoided, err := findingTargetHoneypotAvoided(tx, id); err != nil {
+			return err
+		} else if avoided {
+			return ErrFindingTargetHoneypotAvoided
 		}
 		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
 		if err != nil {

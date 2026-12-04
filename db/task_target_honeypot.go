@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -14,6 +17,7 @@ const (
 	TaskTargetHoneypotStatusIsolated  = "isolated"
 	TaskTargetHoneypotStatusResolved  = "resolved"
 
+	// IntentBlockedTargetHoneypot is retained for persisted legacy cancellation causes.
 	IntentBlockedTargetHoneypot = "target_honeypot_avoided"
 )
 
@@ -22,7 +26,7 @@ var (
 	ErrTaskTargetHoneypotNotFound = errors.New("task target honeypot not found")
 )
 
-// TaskTargetHoneypot is a task-private assessment for one asset. It deliberately
+// TaskTargetHoneypot is a task-private assessment for one service endpoint. It deliberately
 // stores only fixed classifications; target responses and command output belong in
 // the existing evidence flow and must not become an execution-control side channel.
 type TaskTargetHoneypot struct {
@@ -30,6 +34,7 @@ type TaskTargetHoneypot struct {
 	TaskID      int64      `json:"task_id"`
 	AssetID     int64      `json:"asset_id"`
 	Port        *int       `json:"port,omitempty"`
+	Scheme      string     `json:"scheme"`
 	IntentID    *int64     `json:"intent_id,omitempty"`
 	Source      string     `json:"source"`
 	Signal      string     `json:"signal"`
@@ -43,21 +48,20 @@ type TaskTargetHoneypot struct {
 	ResolvedAt  *time.Time `json:"resolved_at,omitempty"`
 }
 
-// TaskTargetHoneypotInput accepts fixed labels and an optional target port. The
+// TaskTargetHoneypotInput accepts fixed labels and an exact service endpoint. The
 // caller must not pass raw target content because this record appears in task details.
 type TaskTargetHoneypotInput struct {
 	TaskID     int64
 	AssetID    int64
 	Port       int
+	Scheme     string
 	IntentID   int64
 	Source     string
 	Signal     string
 	Confidence string
 }
 
-// TaskTargetHoneypotIsolation describes the work affected by an asset-local
-// avoidance or an operator-confirmed isolation. Running intents are settled by
-// Engine after this DB transaction commits.
+// TaskTargetHoneypotIsolation describes a service-local avoidance or isolation.
 type TaskTargetHoneypotIsolation struct {
 	Risk             *TaskTargetHoneypot
 	BlockedIntentIDs []int64
@@ -86,14 +90,20 @@ func normalizeTaskTargetHoneypotInput(input TaskTargetHoneypotInput) (TaskTarget
 	input.Source = strings.TrimSpace(input.Source)
 	input.Signal = strings.TrimSpace(input.Signal)
 	input.Confidence = strings.TrimSpace(input.Confidence)
+	input.Scheme = strings.ToLower(strings.TrimSpace(input.Scheme))
 	if input.TaskID <= 0 || input.AssetID <= 0 || input.IntentID < 0 {
 		return TaskTargetHoneypotInput{}, fmt.Errorf("%w: task, asset and intent ids must be positive", ErrTaskTargetHoneypotInvalid)
 	}
 	if !validTargetHoneypotSource(input.Source) || !validTargetHoneypotSignal(input.Signal) || !validTargetHoneypotConfidence(input.Confidence) {
 		return TaskTargetHoneypotInput{}, fmt.Errorf("%w: unsupported source, signal or confidence", ErrTaskTargetHoneypotInvalid)
 	}
-	if input.Port < 0 || input.Port > 65535 {
-		return TaskTargetHoneypotInput{}, fmt.Errorf("%w: port must be omitted or between 1 and 65535", ErrTaskTargetHoneypotInvalid)
+	if input.Port < 1 || input.Port > 65535 {
+		return TaskTargetHoneypotInput{}, fmt.Errorf("%w: service port must be between 1 and 65535", ErrTaskTargetHoneypotInvalid)
+	}
+	switch input.Scheme {
+	case "http", "https", "tcp":
+	default:
+		return TaskTargetHoneypotInput{}, fmt.Errorf("%w: scheme must be http, https or tcp", ErrTaskTargetHoneypotInvalid)
 	}
 	return input, nil
 }
@@ -105,14 +115,14 @@ func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHon
 	if err := row.Scan(
 		&risk.ID, &risk.TaskID, &risk.AssetID, &intentID, &risk.Source, &risk.Signal,
 		&risk.Confidence, &risk.Status, &blockRuleID, &risk.CreatedAt, &risk.UpdatedAt,
-		&avoidedAt, &isolatedAt, &resolvedAt, &port,
+		&avoidedAt, &isolatedAt, &resolvedAt, &port, &risk.Scheme,
 	); err != nil {
 		return nil, err
 	}
 	if intentID.Valid {
 		risk.IntentID = &intentID.Int64
 	}
-	if port.Valid {
+	if port.Valid && port.Int64 > 0 {
 		value := int(port.Int64)
 		risk.Port = &value
 	}
@@ -131,9 +141,9 @@ func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHon
 	return &risk, nil
 }
 
-const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, avoided_at, isolated_at, resolved_at, target_port`
+const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, avoided_at, isolated_at, resolved_at, target_port, target_scheme`
 
-const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port`
+const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port, risk.target_scheme`
 
 // ListTaskTargetHoneypots returns task-local risk assessments. Shared assets are
 // intentionally not queried outside the task because an assessment is contextual.
@@ -166,7 +176,7 @@ type taskTargetHoneypotQueryer interface {
 // asset belongs to the task in the INSERT itself, avoiding accidental global labels.
 // A completed avoidance or isolation retains its original trigger classification,
 // so lower-confidence follow-up signals cannot downgrade an applied stop-loss.
-// Callers that must stop work should use RecordAndAvoidTaskTargetHoneypot instead.
+// Callers applying an immediate endpoint rule should use RecordAndAvoidTaskTargetHoneypot instead.
 func (d *DB) RecordTaskTargetHoneypot(input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
 	input, err := normalizeTaskTargetHoneypotInput(input)
 	if err != nil {
@@ -177,8 +187,8 @@ func (d *DB) RecordTaskTargetHoneypot(input TaskTargetHoneypotInput) (*TaskTarge
 
 func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
 	risk, err := scanTaskTargetHoneypot(queryer.QueryRow(`
-	INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence, target_port)
-	SELECT task.id, asset.id, NULLIF($3, 0), $4, $5, $6, NULLIF($7, 0)
+		INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence, target_port, target_scheme)
+		SELECT task.id, asset.id, NULLIF($3, 0), $4, $5, $6, $7, $8
 	FROM tasks task
 	JOIN assets asset ON asset.id=$2 AND task.id=ANY(asset.task_ids)
 	WHERE task.id=$1 AND task.deleted_at IS NULL
@@ -188,7 +198,7 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 		JOIN exploration_anchors anchor ON anchor.node_id=intent.id AND anchor.asset_id=asset.id
 		WHERE intent.id=$3 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
 	  ))
-	ON CONFLICT (task_id, asset_id) DO UPDATE
+		ON CONFLICT (task_id, asset_id, target_port, target_scheme) DO UPDATE
 	SET intent_id=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
 	                       THEN task_target_honeypots.intent_id
 	                       ELSE COALESCE(EXCLUDED.intent_id, task_target_honeypots.intent_id) END,
@@ -198,15 +208,12 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 	                  THEN task_target_honeypots.signal ELSE EXCLUDED.signal END,
 	    confidence=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
 	                      THEN task_target_honeypots.confidence ELSE EXCLUDED.confidence END,
-	    target_port=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
-	                       THEN task_target_honeypots.target_port
-	                       ELSE EXCLUDED.target_port END,
 	    status=CASE WHEN task_target_honeypots.status='resolved' THEN 'suspected' ELSE task_target_honeypots.status END,
 	    block_rule_id=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.block_rule_id END,
 	    avoided_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.avoided_at END,
 	    resolved_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.resolved_at END
 	RETURNING `+taskTargetHoneypotCols,
-		input.TaskID, input.AssetID, input.IntentID, input.Source, input.Signal, input.Confidence, input.Port))
+		input.TaskID, input.AssetID, input.IntentID, input.Source, input.Signal, input.Confidence, input.Port, input.Scheme))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: task or task asset does not exist", ErrTaskTargetHoneypotNotFound)
 	}
@@ -240,17 +247,31 @@ func (d *DB) RecordAndAvoidTaskTargetHoneypot(input TaskTargetHoneypotInput) (*T
 	return result, nil
 }
 
-func targetHoneypotExactRule(url, domain, ip string) (kind, pattern string, err error) {
-	if value := strings.TrimSpace(url); value != "" {
-		return "exact_url", value, nil
+func targetHoneypotExactRule(assetURL, domain, ip string, port int, scheme string) (kind, pattern string, err error) {
+	host := ""
+	if parsed, parseErr := url.Parse(strings.TrimSpace(assetURL)); parseErr == nil {
+		host = strings.TrimSpace(parsed.Hostname())
 	}
-	if value := strings.TrimSpace(domain); value != "" {
-		return "exact_domain", value, nil
+	if host == "" {
+		host = strings.TrimSpace(domain)
 	}
-	if value := strings.TrimSpace(ip); value != "" {
-		return "exact_ip", value, nil
+	if host == "" {
+		host = strings.TrimSpace(ip)
 	}
-	return "", "", fmt.Errorf("%w: asset has no exact URL, domain or IP target", ErrTaskTargetHoneypotInvalid)
+	if host == "" || port < 1 || port > 65535 {
+		return "", "", fmt.Errorf("%w: service endpoint has no exact host and port", ErrTaskTargetHoneypotInvalid)
+	}
+	if parsedIP := net.ParseIP(host); parsedIP != nil {
+		host = parsedIP.String()
+	} else {
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+	}
+	switch scheme {
+	case "http", "https", "tcp":
+	default:
+		return "", "", fmt.Errorf("%w: service endpoint scheme is invalid", ErrTaskTargetHoneypotInvalid)
+	}
+	return "exact_url", scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
 type targetHoneypotAsset struct {
@@ -260,21 +281,18 @@ type targetHoneypotAsset struct {
 }
 
 type targetHoneypotContainment struct {
-	status        string
-	blockNote     string
-	blockedReason string
+	status    string
+	blockNote string
 }
 
 var (
 	automaticTargetHoneypotAvoidance = targetHoneypotContainment{
-		status:        TaskTargetHoneypotStatusAvoided,
-		blockNote:     "蜜罐识别与规避：明确蜜罐自动止损",
-		blockedReason: IntentBlockedTargetHoneypot,
+		status:    TaskTargetHoneypotStatusAvoided,
+		blockNote: "蜜罐识别与规避：明确蜜罐自动规避服务端点",
 	}
 	operatorTargetHoneypotIsolation = targetHoneypotContainment{
-		status:        TaskTargetHoneypotStatusIsolated,
-		blockNote:     "蜜罐识别与规避：操作员确认的目标资产隔离",
-		blockedReason: IntentBlockedTargetHoneypot,
+		status:    TaskTargetHoneypotStatusIsolated,
+		blockNote: "蜜罐识别与规避：操作员确认的服务端点隔离",
 	}
 )
 
@@ -291,8 +309,7 @@ func (d *DB) IsolateTaskTargetHoneypot(taskID, riskID int64) (*TaskTargetHoneypo
 	return d.containTaskTargetHoneypot(taskID, riskID, operatorTargetHoneypotIsolation)
 }
 
-// containTaskTargetHoneypot creates one exact task-local block rule and blocks
-// related work. Running work is returned only after the transaction is durable.
+// containTaskTargetHoneypot creates one exact task-local service endpoint rule.
 func (d *DB) containTaskTargetHoneypot(taskID, riskID int64, mode targetHoneypotContainment) (*TaskTargetHoneypotIsolation, error) {
 	if taskID <= 0 || riskID <= 0 {
 		return nil, fmt.Errorf("%w: task and risk ids must be positive", ErrTaskTargetHoneypotInvalid)
@@ -336,6 +353,9 @@ func containTaskTargetHoneypotTx(tx *sql.Tx, taskID, riskID int64, mode targetHo
 	if risk.Status == TaskTargetHoneypotStatusResolved {
 		return nil, fmt.Errorf("%w: resolved risk must be reviewed again before containment", ErrTaskTargetHoneypotInvalid)
 	}
+	if risk.Port == nil || risk.Scheme == "unknown" {
+		return nil, fmt.Errorf("%w: legacy assessment has no exact service endpoint", ErrTaskTargetHoneypotInvalid)
+	}
 	if risk.Status == TaskTargetHoneypotStatusIsolated {
 		return &TaskTargetHoneypotIsolation{Risk: risk}, nil
 	}
@@ -360,7 +380,7 @@ func containTaskTargetHoneypotTx(tx *sql.Tx, taskID, riskID int64, mode targetHo
 		return &TaskTargetHoneypotIsolation{Risk: risk}, nil
 	}
 
-	kind, pattern, err := targetHoneypotExactRule(asset.URL, asset.Domain, asset.IP)
+	kind, pattern, err := targetHoneypotExactRule(asset.URL, asset.Domain, asset.IP, *risk.Port, risk.Scheme)
 	if err != nil {
 		return nil, err
 	}
@@ -388,58 +408,8 @@ func containTaskTargetHoneypotTx(tx *sql.Tx, taskID, riskID int64, mode targetHo
 		return nil, err
 	}
 
-	rows, err := tx.Query(`
-	UPDATE exploration_nodes intent
-	SET state='blocked', blocked_reason=$1, completed_at=now()
-	FROM exploration_anchors anchor
-	JOIN tasks task ON task.id=$2
-	WHERE intent.id=anchor.node_id
-	  AND intent.exploration_id=task.exploration_id
-	  AND intent.kind='intent'
-	  AND anchor.asset_id=$3
-	  AND intent.state IN ('open','paused')
-	RETURNING intent.id`, mode.blockedReason, taskID, risk.AssetID)
-	if err != nil {
-		return nil, err
-	}
-	blocked := make([]int64, 0)
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		blocked = append(blocked, id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-
-	runningRows, err := tx.Query(`
-	SELECT DISTINCT intent.id
-	FROM exploration_nodes intent
-	JOIN exploration_anchors anchor ON anchor.node_id=intent.id
-	JOIN tasks task ON task.id=$1 AND task.exploration_id=intent.exploration_id
-	WHERE intent.kind='intent' AND intent.state='running' AND anchor.asset_id=$2`, taskID, risk.AssetID)
-	if err != nil {
-		return nil, err
-	}
-	running := make([]int64, 0)
-	for runningRows.Next() {
-		var id int64
-		if err := runningRows.Scan(&id); err != nil {
-			runningRows.Close()
-			return nil, err
-		}
-		running = append(running, id)
-	}
-	if err := runningRows.Close(); err != nil {
-		return nil, err
-	}
 	return &TaskTargetHoneypotIsolation{
 		Risk:             risk,
-		BlockedIntentIDs: blocked,
-		RunningIntentIDs: running,
 		AvoidanceApplied: mode.status == TaskTargetHoneypotStatusAvoided,
 	}, nil
 }
@@ -481,25 +451,6 @@ func (d *DB) ResolveTaskTargetHoneypot(taskID, riskID int64) (*TaskTargetHoneypo
 		return nil, err
 	}
 	return risk, nil
-}
-
-// TaskTargetHoneypotIntentAvoided is an execution-time guard against an intent
-// being claimed between automatic stop-loss or operator isolation and startup.
-func (d *DB) TaskTargetHoneypotIntentAvoided(taskID, intentID int64) (bool, error) {
-	if taskID <= 0 || intentID <= 0 {
-		return false, fmt.Errorf("%w: task and intent ids must be positive", ErrTaskTargetHoneypotInvalid)
-	}
-	var isolated bool
-	err := d.QueryRow(`
-	SELECT EXISTS(
-		SELECT 1
-		FROM task_target_honeypots risk
-		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
-		JOIN exploration_nodes intent ON intent.id=$2 AND intent.exploration_id=task.exploration_id
-		JOIN exploration_anchors anchor ON anchor.node_id=intent.id AND anchor.asset_id=risk.asset_id
-		WHERE risk.task_id=$1 AND risk.status IN ('avoided','isolated')
-	)`, taskID, intentID).Scan(&isolated)
-	return isolated, err
 }
 
 // BlockRuleIDValid keeps a containment invariant explicit at the status

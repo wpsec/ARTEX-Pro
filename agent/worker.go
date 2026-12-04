@@ -56,6 +56,7 @@ type Worker struct {
 	findingRecorder            FindingRecorder
 	targetHoneypotReporter     TargetHoneypotReporter
 	targetHoneypotHTTPReporter TargetHoneypotHTTPDetectionReporter
+	requireFindingEndpoint     bool
 	prov                       llm.Provider
 	model                      string
 	workDir                    string
@@ -169,6 +170,12 @@ func (w *Worker) SetCommandRunner(r WorkerCommandRunner) {
 // Worker cannot confirm isolation or control unrelated task work.
 func (w *Worker) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	w.targetHoneypotReporter = fn
+}
+
+// SetRequireFindingEndpoint keeps report_finding endpoint-specific for tasks
+// that use honeypot avoidance.
+func (w *Worker) SetRequireFindingEndpoint(required bool) {
+	w.requireFindingEndpoint = required
 }
 
 // SetTargetHoneypotHTTPDetectionReporter accepts Runner-side fixed
@@ -453,6 +460,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTargetHoneypotReporter(w.targetHoneypotReporter)
+	tsx.SetRequireFindingEndpoint(w.requireFindingEndpoint)
 	tsx.SetTaskID(taskID)
 	runner := w.commandRunner
 	if runner == nil {

@@ -1,0 +1,126 @@
+package db
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+var (
+	ErrFindingTargetEndpointInvalid = errors.New("漏洞目标端点无效")
+	ErrFindingTargetHoneypotAvoided = errors.New("漏洞目标服务已被标记为蜜罐并规避")
+)
+
+// FindingTargetEndpoint preserves the service-level provenance needed to keep a
+// finding independent from other services on the same asset.
+type FindingTargetEndpoint struct {
+	AssetID int64  `json:"asset_id"`
+	Port    int    `json:"port"`
+	Scheme  string `json:"scheme"`
+}
+
+func normalizeFindingTargetEndpoint(endpoint *FindingTargetEndpoint) (*FindingTargetEndpoint, error) {
+	if endpoint == nil {
+		return nil, nil
+	}
+	copy := *endpoint
+	copy.Scheme = strings.ToLower(strings.TrimSpace(copy.Scheme))
+	if copy.AssetID <= 0 || copy.Port < 1 || copy.Port > 65535 {
+		return nil, fmt.Errorf("%w: asset_id 和 port 必须为正数且端口不超过 65535", ErrFindingTargetEndpointInvalid)
+	}
+	switch copy.Scheme {
+	case "http", "https", "tcp":
+	default:
+		return nil, fmt.Errorf("%w: scheme 必须是 http、https 或 tcp", ErrFindingTargetEndpointInvalid)
+	}
+	return &copy, nil
+}
+
+func findingEndpointInAssets(endpoint *FindingTargetEndpoint, assetIDs []int64) bool {
+	if endpoint == nil {
+		return true
+	}
+	for _, assetID := range assetIDs {
+		if assetID == endpoint.AssetID {
+			return true
+		}
+	}
+	return false
+}
+
+type findingTargetHoneypotQueryer interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// findingTargetHoneypotNotAvoidedSQL is used by report recovery and task metrics.
+// It compares JSON text instead of casting payload supplied by older deployments.
+const findingTargetHoneypotNotAvoidedSQL = `NOT EXISTS (
+	SELECT 1
+	FROM task_target_honeypots risk
+	JOIN exploration_nodes node ON node.id=f.node_id
+	WHERE risk.task_id=f.task_id
+	  AND risk.status IN ('avoided','isolated')
+	  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
+	  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
+	  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
+)`
+
+func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
+	if taskID <= 0 || endpoint == nil {
+		return false, nil
+	}
+	var avoided bool
+	err := queryer.QueryRow(`SELECT EXISTS(
+		SELECT 1
+		FROM task_target_honeypots
+		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
+		  AND status IN ('avoided','isolated')
+	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&avoided)
+	return avoided, err
+}
+
+func findingTargetEndpointForFinding(queryer findingTargetHoneypotQueryer, findingID int64) (int64, *FindingTargetEndpoint, error) {
+	var taskID sql.NullInt64
+	var payload []byte
+	err := queryer.QueryRow(`SELECT f.task_id, n.payload
+		FROM findings f
+		LEFT JOIN exploration_nodes n ON n.id=f.node_id
+		WHERE f.id=$1`, findingID).Scan(&taskID, &payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, nil
+	}
+	if err != nil || !taskID.Valid || len(payload) == 0 {
+		return 0, nil, err
+	}
+	var data struct {
+		TargetEndpoint *FindingTargetEndpoint `json:"target_endpoint"`
+	}
+	if err := json.Unmarshal(payload, &data); err != nil {
+		return 0, nil, fmt.Errorf("解析漏洞目标端点: %w", err)
+	}
+	endpoint, err := normalizeFindingTargetEndpoint(data.TargetEndpoint)
+	if err != nil {
+		return 0, nil, err
+	}
+	return taskID.Int64, endpoint, nil
+}
+
+func findingTargetHoneypotAvoided(queryer findingTargetHoneypotQueryer, findingID int64) (bool, error) {
+	taskID, endpoint, err := findingTargetEndpointForFinding(queryer, findingID)
+	if err != nil || endpoint == nil {
+		return false, err
+	}
+	return findingTargetEndpointAvoided(queryer, taskID, endpoint)
+}
+
+// FindingTargetHoneypotAvoided reports whether this finding's recorded endpoint
+// is currently avoided or isolated. Legacy findings without endpoint provenance
+// deliberately remain readable rather than being guessed from asset membership.
+func (d *DB) FindingTargetHoneypotAvoided(findingID int64) (bool, error) {
+	if findingID <= 0 {
+		return false, fmt.Errorf("%w: finding_id 必须为正整数", ErrFindingTargetEndpointInvalid)
+	}
+	return findingTargetHoneypotAvoided(d, findingID)
+}

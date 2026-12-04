@@ -14,7 +14,8 @@ import (
 
 type taskTargetHoneypotReq struct {
 	AssetID    int64  `json:"asset_id"`
-	Port       int    `json:"port,omitempty"`
+	Port       int    `json:"port"`
+	Scheme     string `json:"scheme"`
 	IntentID   int64  `json:"intent_id,omitempty"`
 	Signal     string `json:"signal"`
 	Confidence string `json:"confidence"`
@@ -26,8 +27,8 @@ type taskTargetHoneypotDTO struct {
 }
 
 // targetHoneypotSignalReporter records every Worker signal, but only turns a
-// clear high-confidence signal into a task-local stop-loss. It never pauses the
-// whole task; uncertain signals stay visible for operator review.
+// clear high-confidence signal into a task-local service endpoint stop-loss.
+// It never pauses the whole task; uncertain signals stay visible for review.
 func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotReporter {
 	if task == nil || !task.AntiHoneypotEnabled || s.m.pg == nil {
 		return nil
@@ -54,6 +55,7 @@ func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotRe
 		input := db.TaskTargetHoneypotInput{
 			TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
 			Port:   signal.Port,
+			Scheme: signal.Scheme,
 			Source: "detector", Signal: signal.Signal, Confidence: signal.Confidence,
 		}
 		if !agent.AutomaticTargetHoneypotAvoidanceApplies(input.Confidence) {
@@ -93,9 +95,13 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 		if err != nil {
 			return err
 		}
+		targetURL, err := url.Parse(detection.TargetURL)
+		if err != nil {
+			return err
+		}
 		return reportSignal(agent.TargetHoneypotSignal{
 			TaskID: taskID, IntentID: detection.IntentID, AssetID: assetID,
-			Port:   port,
+			Port: port, Scheme: strings.ToLower(targetURL.Scheme),
 			Signal: detection.Signal, Confidence: detection.Confidence,
 		})
 	}
@@ -124,9 +130,7 @@ func targetHoneypotPort(rawURL string) (int, error) {
 	return value, nil
 }
 
-// avoidTaskTargetHoneypot makes a durable asset-local stop-loss before asking
-// in-flight work to stop. The rule closes the gap if a Worker finishes or a new
-// Worker is claimed while the cancellation request is in flight.
+// avoidTaskTargetHoneypot applies a durable task-local stop-loss to one service endpoint.
 func (s *Server) avoidTaskTargetHoneypot(task *Task, taskID int64, pg *db.DB, input db.TaskTargetHoneypotInput, classification string) (*db.TaskTargetHoneypotIsolation, error) {
 	if task == nil || pg == nil {
 		return nil, errors.New("目标侧蜜罐规避上下文无效")
@@ -137,13 +141,6 @@ func (s *Server) avoidTaskTargetHoneypot(task *Task, taskID int64, pg *db.DB, in
 	}
 	if result == nil || result.Risk == nil {
 		return nil, errors.New("目标侧蜜罐规避未返回风险记录")
-	}
-	if s.engine != nil {
-		for _, intentID := range result.RunningIntentIDs {
-			if err := s.engine.StopWorkForTargetHoneypotAvoidance(intentID); err != nil {
-				log.Printf("[honeypot-avoidance] task %d intent #%d 规避停止请求未送达: %v", taskID, intentID, err)
-			}
-		}
 	}
 	if result.AvoidanceApplied {
 		if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
@@ -185,6 +182,23 @@ func writeTaskTargetHoneypotError(w http.ResponseWriter, err error) {
 	}
 }
 
+func taskTargetHoneypotAssetLabel(asset *db.Asset) string {
+	if asset == nil {
+		return ""
+	}
+	if strings.TrimSpace(asset.URL) != "" {
+		if parsed, err := url.Parse(strings.TrimSpace(asset.URL)); err == nil && parsed.Hostname() != "" {
+			return parsed.Hostname()
+		}
+	}
+	for _, value := range []string{asset.Domain, asset.IP, asset.RootDomain, asset.AppName, asset.BundleID, asset.ServiceName} {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return assetLabel(asset)
+}
+
 // taskTargetHoneypots exposes task-private target-side assessments. It is separate
 // from task security events because a suspicious target is not evidence that the
 // local execution environment has been compromised.
@@ -211,16 +225,11 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	assetLabels := make(map[int64]string, len(assets))
-	assetPorts := make(map[int64]*int, len(assets))
 	for _, asset := range assets {
-		assetLabels[asset.ID] = assetLabel(asset)
-		assetPorts[asset.ID] = asset.Port
+		assetLabels[asset.ID] = taskTargetHoneypotAssetLabel(asset)
 	}
 	items := make([]taskTargetHoneypotDTO, 0, len(risks))
 	for _, risk := range risks {
-		if risk.Port == nil {
-			risk.Port = assetPorts[risk.AssetID]
-		}
 		items = append(items, taskTargetHoneypotDTO{
 			TaskTargetHoneypot: risk,
 			AssetLabel:         assetLabels[risk.AssetID],
@@ -233,9 +242,8 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// reportTaskTargetHoneypot accepts a fixed-category signal and immediately applies
-// a task-local avoidance. The operator may subsequently confirm isolation or lift
-// the avoidance; callers cannot provide raw target data or create arbitrary rules.
+// reportTaskTargetHoneypot accepts a fixed-category signal and requires an exact
+// service endpoint. Callers cannot provide raw target data or arbitrary rules.
 func (s *Server) reportTaskTargetHoneypot(w http.ResponseWriter, r *http.Request) {
 	task, taskID, pg, ok := s.targetHoneypotTask(w, r)
 	if !ok {
@@ -254,6 +262,7 @@ func (s *Server) reportTaskTargetHoneypot(w http.ResponseWriter, r *http.Request
 		TaskID:     taskID,
 		AssetID:    req.AssetID,
 		Port:       req.Port,
+		Scheme:     req.Scheme,
 		IntentID:   req.IntentID,
 		Source:     "operator",
 		Signal:     req.Signal,
@@ -265,21 +274,20 @@ func (s *Server) reportTaskTargetHoneypot(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"risk":             result.Risk,
-		"blocked_intents":  result.BlockedIntentIDs,
-		"stopping_intents": result.RunningIntentIDs,
+		"blocked_intents":  []int64{},
+		"stopping_intents": []int64{},
 	})
 }
 
-// isolateTaskTargetHoneypot confirms the operator review. The database makes the
-// task-only intercept durable first; only then are in-flight matching workers asked
-// to stop, so a retry cannot leave a runner active without a gate.
+// isolateTaskTargetHoneypot confirms the operator review and persists an exact
+// task-local service endpoint rule.
 func (s *Server) isolateTaskTargetHoneypot(w http.ResponseWriter, r *http.Request) {
 	task, taskID, pg, ok := s.targetHoneypotTask(w, r)
 	if !ok {
 		return
 	}
 	if !task.AntiHoneypotEnabled {
-		writeErr(w, http.StatusConflict, "该任务未启用蜜罐识别与规避，不能隔离目标资产")
+		writeErr(w, http.StatusConflict, "该任务未启用蜜罐识别与规避，不能隔离目标服务")
 		return
 	}
 	riskID, ok := pathInt(r, "riskID")
@@ -292,13 +300,6 @@ func (s *Server) isolateTaskTargetHoneypot(w http.ResponseWriter, r *http.Reques
 		writeTaskTargetHoneypotError(w, err)
 		return
 	}
-	for _, intentID := range result.RunningIntentIDs {
-		if err := s.engine.StopWorkForTargetHoneypotIsolation(intentID); err != nil {
-			// The execution-start guard covers a race where this work finished or was
-			// claimed just as the isolation transaction committed.
-			log.Printf("[honeypot-avoidance] task %d intent #%d 隔离停止请求未送达: %v", taskID, intentID, err)
-		}
-	}
 	if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
 		TaskID: taskID, Source: "target_asset", EventType: "target_honeypot_isolated", Severity: "warning", Detail: "classification=operator_confirmed",
 	}); err != nil {
@@ -307,13 +308,12 @@ func (s *Server) isolateTaskTargetHoneypot(w http.ResponseWriter, r *http.Reques
 	task.Notify()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"risk":             result.Risk,
-		"blocked_intents":  result.BlockedIntentIDs,
-		"stopping_intents": result.RunningIntentIDs,
+		"blocked_intents":  []int64{},
+		"stopping_intents": []int64{},
 	})
 }
 
-// resolveTaskTargetHoneypot turns off only the intercept rule linked to this risk.
-// It does not reopen stopped intents; re-execution remains an explicit operator act.
+// resolveTaskTargetHoneypot turns off only the endpoint rule linked to this risk.
 func (s *Server) resolveTaskTargetHoneypot(w http.ResponseWriter, r *http.Request) {
 	_, taskID, pg, ok := s.targetHoneypotTask(w, r)
 	if !ok {

@@ -1540,13 +1540,14 @@ CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rule
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- 目标侧疑似蜜罐是任务私有评估，绝不写入共享 assets 或全局拦截规则。该表仅
--- 保存固定分类和可确认的服务端口，不保存目标响应、命令输出或操作员自由文本。
+-- 保存固定分类和可确认的服务端点（端口、协议），不保存目标响应、命令输出或自由文本。
 CREATE TABLE IF NOT EXISTS task_target_honeypots (
     id            BIGSERIAL PRIMARY KEY,
     task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     asset_id      BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
     intent_id     BIGINT,
-    target_port   INTEGER CHECK (target_port IS NULL OR target_port BETWEEN 1 AND 65535),
+    target_port   INTEGER NOT NULL DEFAULT 0 CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535),
+    target_scheme TEXT NOT NULL DEFAULT 'unknown' CHECK (target_scheme IN ('http','https','tcp','unknown')),
     source        TEXT NOT NULL CHECK (source IN ('operator','detector')),
     signal        TEXT NOT NULL CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service')),
     confidence    TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
@@ -1556,17 +1557,29 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
     isolated_at   TIMESTAMPTZ,
     resolved_at   TIMESTAMPTZ,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(task_id, asset_id)
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS avoided_at TIMESTAMPTZ;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_port INTEGER;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_scheme TEXT;
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_port_check;
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_scheme_check;
+UPDATE task_target_honeypots SET target_port=0 WHERE target_port IS NULL;
+UPDATE task_target_honeypots SET target_scheme='unknown' WHERE target_scheme IS NULL OR btrim(target_scheme)='';
+ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET DEFAULT 0;
+ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET NOT NULL;
+ALTER TABLE task_target_honeypots ALTER COLUMN target_scheme SET DEFAULT 'unknown';
+ALTER TABLE task_target_honeypots ALTER COLUMN target_scheme SET NOT NULL;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_port_check
-    CHECK (target_port IS NULL OR target_port BETWEEN 1 AND 65535);
+    CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535);
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_scheme_check
+    CHECK (target_scheme IN ('http','https','tcp','unknown'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_status_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_status_check
     CHECK (status IN ('suspected','avoided','isolated','resolved'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_task_id_asset_id_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_target_honeypots_endpoint
+    ON task_target_honeypots(task_id, asset_id, target_port, target_scheme);
 CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_task_status
     ON task_target_honeypots(task_id, status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_asset

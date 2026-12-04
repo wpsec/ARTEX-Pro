@@ -47,6 +47,7 @@ WHERE f.node_id IS NOT NULL AND f.created_at < $1
       WHERE c.agent_key='reporter' AND c.created_at < $1 AND ca.kind='user'
         AND position(('finding recorded: ' || f.node_id::text || E'\n') in COALESCE(ca.detail,'')) > 0
   )
+	  AND `+findingTargetHoneypotNotAvoidedSQL+`
 ORDER BY f.created_at, f.id`, before)
 	if err != nil {
 		return nil, err
@@ -66,6 +67,11 @@ ORDER BY f.created_at, f.id`, before)
 }
 
 func (d *DB) GetFindingDeliveryReport(taskID, findingID int64) (*FindingDeliveryReport, error) {
+	if avoided, err := d.FindingTargetHoneypotAvoided(findingID); err != nil {
+		return nil, err
+	} else if avoided {
+		return nil, ErrFindingTargetHoneypotAvoided
+	}
 	out := &FindingDeliveryReport{TaskID: taskID, FindingID: findingID}
 	var updatedAt sql.NullTime
 	err := d.QueryRow(`SELECT f.evidence_version, NULLIF(btrim(COALESCE(f.report,'')), '') IS NOT NULL,
@@ -100,6 +106,11 @@ func (d *DB) SaveFindingDeliveryReport(ctx context.Context, taskID, findingID, e
 	if err := LockFindingEvidenceTx(tx, findingID, &evidenceVersion); err != nil {
 		return err
 	}
+	if avoided, err := findingTargetHoneypotAvoided(tx, findingID); err != nil {
+		return err
+	} else if avoided {
+		return ErrFindingTargetHoneypotAvoided
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO finding_delivery_reports
 (task_id,finding_id,content,cvss_vector,evidence_version)
 VALUES($1,$2,$3,$4,$5)
@@ -127,6 +138,11 @@ func (d *DB) SetFindingReportsByNodeID(ctx context.Context, nodeID int64, report
 		}
 		if err := LockFindingEvidenceTx(tx, findingID, &evidenceVersion); err != nil {
 			return err
+		}
+		if avoided, err := findingTargetHoneypotAvoided(tx, findingID); err != nil {
+			return err
+		} else if avoided {
+			return ErrFindingTargetHoneypotAvoided
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE findings SET report=$2,report_evidence_version=$3 WHERE id=$1`, findingID, report, evidenceVersion)
 		if err != nil {
@@ -156,6 +172,7 @@ FROM findings f
 JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
 LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
 WHERE t.exploration_id=$1
+	  AND `+findingTargetHoneypotNotAvoidedSQL+`
   AND (
       NULLIF(btrim(COALESCE(f.report,'')), '') IS NULL
       OR f.report_evidence_version IS DISTINCT FROM f.evidence_version

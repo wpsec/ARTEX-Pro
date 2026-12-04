@@ -54,6 +54,7 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 type ToolSet struct {
 	findingRecorder        FindingRecorder
 	targetHoneypotReporter TargetHoneypotReporter
+	requireFindingEndpoint bool
 	as                     *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs                     *db.CompanyStore // company store (optional)
 	ts                     *db.ExplorationStore
@@ -134,6 +135,12 @@ func (t *ToolSet) SetNotifyHint(fn func([]string)) { t.notifyHint = fn }
 // choose a broader scope, confirm isolation, or resume work.
 func (t *ToolSet) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	t.targetHoneypotReporter = fn
+}
+
+// SetRequireFindingEndpoint enables service-level provenance for a task whose
+// honeypot policy must distinguish services sharing the same asset.
+func (t *ToolSet) SetRequireFindingEndpoint(required bool) {
+	t.requireFindingEndpoint = required
 }
 
 // SetResumeTask wires the task-revive callback (see ToolSet.resumeTask). Set only by
@@ -1341,9 +1348,18 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	description := "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。"
+	if t.requireFindingEndpoint {
+		description += "此任务启用了蜜罐规避：target_endpoint 必须填写实际受影响服务的资产、端口和协议；已规避或隔离的端点不能登记为漏洞，也不能生成报告。"
+	}
+	return writeTool("report_finding", description, obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
+		"target_endpoint": obj(map[string]any{
+			"asset_id": idp("受影响服务的资产 id，必须包含在 asset_ids 中"),
+			"port":     intp("受影响服务端口"),
+			"scheme":   map[string]any{"type": "string", "enum": []string{"http", "https", "tcp"}, "description": "受影响服务协议"},
+		}, "asset_id", "port", "scheme"),
 		"evidence":         str("证据/PoC 文本"),
 		"counterevidence":  map[string]any{"type": "string", "description": "可选：尝试过但未成立的路径、反例或与结论冲突的观察；缺少时不影响登记"},
 		"evidence_quotes":  EvidenceQuotesSchema(),
@@ -1359,12 +1375,16 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			TrafficRefs                                  []db.TrafficRef           `json:"traffic_refs"`
 			EvidenceQuotes                               []db.FindingEvidenceQuote `json:"evidence_quotes"`
 			EvidenceHintID                               json.RawMessage           `json:"evidence_hint_id"`
+			TargetEndpoint                               *db.FindingTargetEndpoint `json:"target_endpoint"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
+		}
+		if t.requireFindingEndpoint && a.TargetEndpoint == nil {
+			return actool.Errorf("此任务启用了蜜罐规避：report_finding 必须提供实际受影响服务的 target_endpoint（asset_id、port、scheme）"), nil
 		}
 		// Auto-binding off: ignore the evidence params instead of rejecting the call.
 		// stripTrafficParameters already removes them from the advertised schema, but
@@ -1381,7 +1401,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Counterevidence: a.Counterevidence, EvidenceQuotes: a.EvidenceQuotes, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Counterevidence: a.Counterevidence, EvidenceQuotes: a.EvidenceQuotes, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), TargetEndpoint: a.TargetEndpoint}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)

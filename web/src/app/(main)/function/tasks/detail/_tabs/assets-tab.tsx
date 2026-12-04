@@ -96,6 +96,51 @@ function assetLabel(asset: Asset): string {
   }
 }
 
+type HoneypotScheme = "http" | "https" | "tcp";
+
+function inferredPortScheme(service?: string): HoneypotScheme {
+  const normalized = service?.toLowerCase() ?? "";
+  if (normalized.includes("https") || normalized.includes("tls") || normalized.includes("ssl")) return "https";
+  if (normalized.includes("http")) return "http";
+  return "tcp";
+}
+
+function honeypotAssetLabel(asset: Asset): string {
+  if (asset.url) {
+    try {
+      const url = new URL(asset.url);
+      if (url.hostname) return url.hostname;
+    } catch (reason) {
+      if (!(reason instanceof TypeError)) throw reason;
+    }
+  }
+  return firstText([asset.domain, asset.ip, asset.root_domain, asset.app_name, asset.service_name], assetLabel(asset));
+}
+
+function endpointForAsset(asset: Asset): { port: number; scheme: HoneypotScheme } | null {
+  if (asset.url) {
+    let url: URL | null = null;
+    try {
+      url = new URL(asset.url);
+    } catch (reason) {
+      if (!(reason instanceof TypeError)) throw reason;
+    }
+    if (url && (url.protocol === "http:" || url.protocol === "https:")) {
+      const scheme = url.protocol.slice(0, -1) as HoneypotScheme;
+      const port = Number(url.port || (scheme === "https" ? "443" : "80"));
+      if (port >= 1 && port <= 65535) return { port, scheme };
+    }
+  }
+  if (asset.port && asset.port >= 1 && asset.port <= 65535) {
+    return { port: asset.port, scheme: inferredPortScheme(asset.service_type ?? asset.service_name) };
+  }
+  return null;
+}
+
+function honeypotEndpointKey(assetID: number, port: number, scheme: string): string {
+  return `${assetID}:${port}:${scheme}`;
+}
+
 function MethodBadge({ method }: { method: string }) {
   const normalized = method.toUpperCase();
   return (
@@ -368,9 +413,10 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [selectedEvidence, setSelectedEvidence] = React.useState<string[]>([]);
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
-	const [honeypotAvoidanceEnabled, setHoneypotAvoidanceEnabled] = React.useState(false);
+  const [honeypotAvoidanceEnabled, setHoneypotAvoidanceEnabled] = React.useState(false);
   const [targetHoneypots, setTargetHoneypots] = React.useState<TaskTargetHoneypot[]>([]);
-  const [riskTarget, setRiskTarget] = React.useState<Asset | null>(null);
+  const [riskTarget, setRiskTarget] = React.useState<{ asset: Asset; port: number } | null>(null);
+  const [riskScheme, setRiskScheme] = React.useState<HoneypotScheme>("tcp");
   const [riskSignal, setRiskSignal] = React.useState<TaskTargetHoneypot["signal"]>("operator_review");
   const [riskConfidence, setRiskConfidence] = React.useState<TaskTargetHoneypot["confidence"]>("medium");
   const [riskSaving, setRiskSaving] = React.useState(false);
@@ -378,8 +424,10 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [isolating, setIsolating] = React.useState(false);
   const assetsRequestRef = React.useRef(0);
   const dslMode = query.trim() !== "";
-  const targetHoneypotByAsset = React.useMemo(
-    () => new Map(targetHoneypots.map((risk) => [risk.asset_id, risk])),
+  const targetHoneypotByEndpoint = React.useMemo(
+    () => new Map(targetHoneypots.filter((risk) => risk.port != null).map((risk) => [
+      honeypotEndpointKey(risk.asset_id, risk.port as number, risk.scheme), risk,
+    ])),
     [targetHoneypots],
   );
 
@@ -423,7 +471,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         setTotal(current.total);
         setCounts(nextCounts ?? {});
         if (targetHoneypotResp) {
-		  setHoneypotAvoidanceEnabled(targetHoneypotResp.enabled);
+          setHoneypotAvoidanceEnabled(targetHoneypotResp.enabled);
           setTargetHoneypots(targetHoneypotResp.items);
         }
         setDslError("");
@@ -464,21 +512,23 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     setRefreshKey((current) => current + 1);
   }, []);
 
+  const openRiskSheet = (asset: Asset, port: number, scheme: HoneypotScheme) => {
+    setRiskTarget({ asset, port });
+    setRiskScheme(scheme);
+  };
+
   const reportTargetHoneypot = async () => {
     if (!riskTarget) return;
     setRiskSaving(true);
     try {
-      const result = await api.reportTaskTargetHoneypot(taskId, {
-        asset_id: riskTarget.id,
+      await api.reportTaskTargetHoneypot(taskId, {
+        asset_id: riskTarget.asset.id,
         port: riskTarget.port,
+        scheme: riskScheme,
         signal: riskSignal,
         confidence: riskConfidence,
       });
-      const stopped = result.stopping_intents.length;
-      const blocked = result.blocked_intents.length;
-      toast.success(
-        `已登记并规避疑似蜜罐目标${stopped ? `，已停止 ${stopped} 个执行中的意图` : ""}${blocked ? `，已阻断 ${blocked} 个待执行意图` : ""}`,
-      );
+      toast.success(`已登记并规避 ${honeypotAssetLabel(riskTarget.asset)} · ${riskTarget.port}/${riskScheme}`);
       setRiskTarget(null);
       refresh();
     } catch (reason) {
@@ -492,9 +542,8 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     if (!isolateRisk) return;
     setIsolating(true);
     try {
-      const result = await api.isolateTaskTargetHoneypot(taskId, isolateRisk.id);
-      const affected = result.blocked_intents.length + result.stopping_intents.length;
-      toast.success(affected > 0 ? `已隔离目标并停止 ${affected} 个关联意图` : "已隔离目标资产");
+      await api.isolateTaskTargetHoneypot(taskId, isolateRisk.id);
+      toast.success(`已隔离 ${isolateRisk.asset_label || "目标服务"} · ${isolateRisk.port ?? "?"}/${isolateRisk.scheme}`);
       setIsolateRisk(null);
       refresh();
     } catch (reason) {
@@ -507,7 +556,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const resolveTargetHoneypot = async (risk: TaskTargetHoneypot) => {
     try {
       await api.resolveTaskTargetHoneypot(taskId, risk.id);
-      toast.success(`已解除该资产的任务内${risk.status === "avoided" ? "规避" : "隔离"}；关联意图不会自动重跑`);
+      toast.success(`已解除 ${risk.asset_label ?? "目标服务"} · ${risk.port ?? "?"}/${risk.scheme} 的任务内规避`);
       refresh();
     } catch (reason) {
       toast.error(`解除隔离失败：${String((reason as Error)?.message ?? reason)}`);
@@ -552,22 +601,22 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       >
         <SearchIcon />
       </Button>
-      {targetHoneypotActions(asset)}
       {removeButton(asset)}
     </div>
   );
 
-  function targetHoneypotActions(asset: Asset) {
-	if (!honeypotAvoidanceEnabled) return null;
-    const risk = targetHoneypotByAsset.get(asset.id);
+  function targetHoneypotActions(asset: Asset, port: number, scheme: HoneypotScheme) {
+    if (!honeypotAvoidanceEnabled) return null;
+    const risk = targetHoneypotByEndpoint.get(honeypotEndpointKey(asset.id, port, scheme));
+    const endpointLabel = `${honeypotAssetLabel(asset)} · ${port}/${scheme}`;
     if (!risk || risk.status === "resolved") {
       return (
         <Button
           variant="ghost"
           size="icon-sm"
-          onClick={() => setRiskTarget(asset)}
-          aria-label={`将资产 ${assetLabel(asset)} 标记为疑似蜜罐`}
-          title="标记为疑似蜜罐"
+          onClick={() => openRiskSheet(asset, port, scheme)}
+          aria-label={`将服务 ${endpointLabel} 标记为疑似蜜罐`}
+          title="标记该服务端点"
         >
           <ShieldAlertIcon className="text-amber-500" />
         </Button>
@@ -580,7 +629,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           size="sm"
           className="gap-1 px-2 text-red-600 hover:text-red-700 dark:text-red-400"
           onClick={() => void resolveTargetHoneypot(risk)}
-          title="解除任务内隔离"
+          title="解除该服务端点的任务内隔离"
         >
           <ShieldCheckIcon className="size-3.5" /> 已隔离
         </Button>
@@ -593,7 +642,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           {automaticallyAvoided ? (
             <span
               className="inline-flex h-8 items-center gap-1 px-2 text-red-600 text-sm dark:text-red-400"
-              title="明确蜜罐已自动规避，无需人工确认"
+              title="该服务端点已自动规避"
             >
               <ShieldCheckIcon className="size-3.5" /> 已自动规避
             </span>
@@ -603,7 +652,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
               size="sm"
               className="gap-1 px-2 text-amber-700 hover:text-amber-800 dark:text-amber-300"
               onClick={() => setIsolateRisk(risk)}
-              title="确认隔离已规避目标"
+              title="确认隔离该服务端点"
             >
               <ShieldAlertIcon className="size-3.5" /> 已规避
             </Button>
@@ -612,7 +661,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             variant="ghost"
             size="icon-sm"
             onClick={() => void resolveTargetHoneypot(risk)}
-            aria-label={`解除资产 ${assetLabel(asset)} 的自动规避`}
+            aria-label={`解除服务 ${endpointLabel} 的自动规避`}
             title="解除自动规避"
           >
             <ShieldCheckIcon className="text-amber-600 dark:text-amber-400" />
@@ -626,11 +675,16 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         size="sm"
         className="gap-1 px-2 text-amber-700 hover:text-amber-800 dark:text-amber-300"
         onClick={() => setIsolateRisk(risk)}
-        title="确认隔离目标资产"
+        title="确认隔离该服务端点"
       >
         <ShieldAlertIcon className="size-3.5" /> 待复核
       </Button>
     );
+  }
+
+  function assetHoneypotActions(asset: Asset) {
+    const endpoint = endpointForAsset(asset);
+    return endpoint ? targetHoneypotActions(asset, endpoint.port, endpoint.scheme) : null;
   }
 
   function addEvidence(item: CyberspaceTaskEvidence) {
@@ -718,12 +772,24 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                   <Chips items={asset.bound_domains ?? []} mono />
                 </TableCell>
                 <TableCell>
-                  <Chips
-                    items={(asset.open_ports ?? []).map((item) =>
-                      item.service ? `${item.port}/${item.service}` : String(item.port),
-                    )}
-                    mono
-                  />
+                  <div className="flex flex-wrap gap-1">
+                    {(asset.open_ports ?? []).map((item) => {
+                      const scheme = inferredPortScheme(item.service);
+                      const otherSchemes = targetHoneypots.filter(
+                        (risk) => risk.asset_id === asset.id && risk.port === item.port && risk.scheme !== "unknown" && risk.scheme !== scheme && risk.status !== "resolved",
+                      );
+                      return (
+                        <div key={`${item.port}-${item.service ?? ""}`} className="inline-flex items-center rounded-md border px-1">
+                          <span className="px-1 font-mono text-xs">
+                            {item.service ? `${item.port}/${item.service}` : item.port}
+                          </span>
+                          {otherSchemes.map((risk) => targetHoneypotActions(asset, item.port, risk.scheme as HoneypotScheme))}
+                          {targetHoneypotActions(asset, item.port, scheme)}
+                        </div>
+                      );
+                    })}
+                    {(asset.open_ports ?? []).length === 0 && <span className="text-muted-foreground text-xs">—</span>}
+                  </div>
                 </TableCell>
                 <TableCell>
                   <SourceCell asset={asset} />
@@ -771,7 +837,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 </TableCell>
                 <TableCell className="w-28">
                   <div className="flex w-max items-center">
-                    {targetHoneypotActions(asset)}
+                    {assetHoneypotActions(asset)}
                     {removeButton(asset)}
                   </div>
                 </TableCell>
@@ -834,7 +900,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                   </TableCell>
                   <TableCell className="w-28">
                     <div className="flex w-max items-center">
-                      {targetHoneypotActions(asset)}
+                      {assetHoneypotActions(asset)}
                       {removeButton(asset)}
                     </div>
                   </TableCell>
@@ -868,7 +934,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 </TableCell>
                 <TableCell className="w-28">
                   <div className="flex w-max items-center">
-                    {targetHoneypotActions(asset)}
+                    {assetHoneypotActions(asset)}
                     {removeButton(asset)}
                   </div>
                 </TableCell>
@@ -881,14 +947,27 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       <Sheet open={Boolean(riskTarget)} onOpenChange={(open) => !open && !riskSaving && setRiskTarget(null)}>
         <SheetContent className="w-full sm:max-w-lg">
           <SheetHeader>
-            <SheetTitle>登记疑似蜜罐目标</SheetTitle>
+            <SheetTitle>登记疑似蜜罐服务端点</SheetTitle>
             <SheetDescription className="[overflow-wrap:anywhere]">
               {riskTarget
-                ? `为“${assetLabel(riskTarget)}”登记固定分类线索。提交后系统会立即在当前任务内规避该资产、阻断关联意图并停止关联执行，避免继续消耗 Token；你仍可随后确认隔离或解除规避。`
+                ? `为“${honeypotAssetLabel(riskTarget.asset)} · ${riskTarget.port}/${riskScheme}”登记线索。提交后只规避该服务端点；该主机的其他端口和当前任务中的其他目标仍可测试。`
                 : "登记固定分类线索。"}
             </SheetDescription>
           </SheetHeader>
           <div className="flex flex-1 flex-col gap-5 px-4">
+            <div className="flex flex-col gap-2 font-medium text-sm">
+              <span>服务协议</span>
+              <Select value={riskScheme} onValueChange={(value) => setRiskScheme(value as HoneypotScheme)}>
+                <SelectTrigger aria-label="服务协议">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="http">HTTP</SelectItem>
+                  <SelectItem value="https">HTTPS</SelectItem>
+                  <SelectItem value="tcp">TCP</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
             <div className="flex flex-col gap-2 font-medium text-sm">
               <span>信号类别</span>
               <Select
@@ -922,9 +1001,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 </SelectContent>
               </Select>
             </div>
-            <p className="text-muted-foreground text-xs">
-              不在此处录入目标响应、命令输出或自由文本证据；这些信息应继续使用既有证据流程保存。
-            </p>
+            <p className="text-muted-foreground text-xs">端口：{riskTarget?.port ?? "—"}。风险记录会保留协议信息；规避规则只限制此服务端口。</p>
           </div>
           <SheetFooter>
             <Button variant="outline" onClick={() => setRiskTarget(null)} disabled={riskSaving}>
@@ -932,7 +1009,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             </Button>
             <Button onClick={() => void reportTargetHoneypot()} disabled={riskSaving || !riskTarget}>
               {riskSaving ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
-              {riskSaving ? "规避中" : "登记并规避"}
+              {riskSaving ? "登记中" : "登记并规避此端点"}
             </Button>
           </SheetFooter>
         </SheetContent>
@@ -1003,10 +1080,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       <AlertDialog open={Boolean(isolateRisk)} onOpenChange={(open) => !open && !isolating && setIsolateRisk(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>确认隔离疑似蜜罐目标？</AlertDialogTitle>
+            <AlertDialogTitle>确认隔离疑似蜜罐服务端点？</AlertDialogTitle>
             <AlertDialogDescription>
-              该资产已先被任务内规避。确认后会保留精确拦截规则，并停止直接关联该资产的开放或运行中
-              Intent。其他资产与其他任务不会暂停；解除规避或隔离后也不会自动重跑这些 Intent。
+              确认后只会拦截该服务端点，不会停止整条 Intent，也不会影响该主机的其他端口和当前任务中的其他目标。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

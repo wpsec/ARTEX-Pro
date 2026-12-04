@@ -1322,19 +1322,6 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
 	hasChatMessage := message != ""
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	if wTaskID > 0 && e.m != nil && e.m.PG() != nil {
-		avoided, err := e.m.PG().TaskTargetHoneypotIntentAvoided(wTaskID, intent.ID)
-		if err != nil {
-			log.Printf("[honeypot-avoidance] task %s intent #%d 读取资产规避状态失败: %v", t.ID, intent.ID, err)
-		} else if avoided {
-			if err := transitionIntentStateWithReason(t.Store, intent.ID, "running", "blocked", db.IntentBlockedTargetHoneypot); err != nil {
-				log.Printf("[honeypot-avoidance] task %s intent #%d 规避状态落库失败: %v", t.ID, intent.ID, err)
-			}
-			e.touch(t.ID)
-			t.Notify()
-			return true
-		}
-	}
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }

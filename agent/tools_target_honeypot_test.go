@@ -15,36 +15,36 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:  "允许固定自动线索",
-			input: targetHoneypotSignalInput{AssetID: 7, Signal: " interaction_trap ", Confidence: " high "},
+			name:  "接受完整的服务端点线索",
+			input: targetHoneypotSignalInput{AssetID: 7, Port: &port, Scheme: " HTTPS ", Signal: " interaction_trap ", Confidence: " high "},
 		},
 		{
 			name:  "允许已确认的服务端口",
-			input: targetHoneypotSignalInput{AssetID: 7, Port: &port, Signal: "interaction_trap", Confidence: "high"},
+			input: targetHoneypotSignalInput{AssetID: 7, Port: &port, Scheme: "https", Signal: "interaction_trap", Confidence: "high"},
 		},
 		{
 			name:    "拒绝超范围端口",
-			input:   targetHoneypotSignalInput{AssetID: 7, Port: &invalidPort, Signal: "interaction_trap", Confidence: "high"},
+			input:   targetHoneypotSignalInput{AssetID: 7, Port: &invalidPort, Scheme: "https", Signal: "interaction_trap", Confidence: "high"},
 			wantErr: true,
 		},
 		{
 			name:    "拒绝零端口",
-			input:   targetHoneypotSignalInput{AssetID: 7, Port: &zeroPort, Signal: "interaction_trap", Confidence: "high"},
+			input:   targetHoneypotSignalInput{AssetID: 7, Port: &zeroPort, Scheme: "https", Signal: "interaction_trap", Confidence: "high"},
 			wantErr: true,
 		},
 		{
 			name:    "拒绝操作员专用分类",
-			input:   targetHoneypotSignalInput{AssetID: 7, Signal: "operator_review", Confidence: "medium"},
+			input:   targetHoneypotSignalInput{AssetID: 7, Port: &port, Scheme: "https", Signal: "operator_review", Confidence: "medium"},
 			wantErr: true,
 		},
 		{
 			name:    "拒绝WAF分类",
-			input:   targetHoneypotSignalInput{AssetID: 7, Signal: "waf_detected", Confidence: "medium"},
+			input:   targetHoneypotSignalInput{AssetID: 7, Port: &port, Scheme: "https", Signal: "waf_detected", Confidence: "medium"},
 			wantErr: true,
 		},
 		{
 			name:    "拒绝缺少资产",
-			input:   targetHoneypotSignalInput{Signal: "deception_fingerprint", Confidence: "low"},
+			input:   targetHoneypotSignalInput{Port: &port, Scheme: "https", Signal: "deception_fingerprint", Confidence: "low"},
 			wantErr: true,
 		},
 	}
@@ -57,6 +57,9 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 			if !tt.wantErr {
 				if got.Signal != "interaction_trap" || got.Confidence != "high" {
 					t.Fatalf("normalized input = %+v", got)
+				}
+				if got.Port == nil || got.Scheme != "https" {
+					t.Fatalf("normalized endpoint = %v/%q", got.Port, got.Scheme)
 				}
 				if tt.input.Port != nil && (got.Port == nil || *got.Port != *tt.input.Port) {
 					t.Fatalf("normalized port = %v, want %d", got.Port, *tt.input.Port)
@@ -92,7 +95,7 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 		"不足以判定为明确蜜罐",
 		"high 表示有明确、可复核的反制证据",
 		"medium/low 仅上报操作员复核",
-		"同任务其他资产继续测试",
+		"同一主机上的其他服务继续测试",
 	} {
 		if !strings.Contains(targetHoneypotWorkerGuidance, phrase) {
 			t.Errorf("蜜罐识别提示缺少规则 %q", phrase)

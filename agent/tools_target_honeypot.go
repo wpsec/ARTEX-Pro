@@ -11,7 +11,8 @@ import (
 
 type targetHoneypotSignalInput struct {
 	AssetID    int64  `json:"asset_id"`
-	Port       *int   `json:"port,omitempty"`
+	Port       *int   `json:"port"`
+	Scheme     string `json:"scheme"`
 	Signal     string `json:"signal"`
 	Confidence string `json:"confidence"`
 }
@@ -19,11 +20,17 @@ type targetHoneypotSignalInput struct {
 func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (targetHoneypotSignalInput, error) {
 	input.Signal = strings.TrimSpace(input.Signal)
 	input.Confidence = strings.TrimSpace(input.Confidence)
+	input.Scheme = strings.ToLower(strings.TrimSpace(input.Scheme))
 	if input.AssetID <= 0 {
 		return targetHoneypotSignalInput{}, fmt.Errorf("asset_id 必须为正整数")
 	}
-	if input.Port != nil && (*input.Port < 1 || *input.Port > 65535) {
-		return targetHoneypotSignalInput{}, fmt.Errorf("port 必须省略或为 1 到 65535 之间的整数")
+	if input.Port == nil || *input.Port < 1 || *input.Port > 65535 {
+		return targetHoneypotSignalInput{}, fmt.Errorf("port 必须为 1 到 65535 之间的整数")
+	}
+	switch input.Scheme {
+	case "http", "https", "tcp":
+	default:
+		return targetHoneypotSignalInput{}, fmt.Errorf("scheme 必须是 http、https 或 tcp")
 	}
 	switch input.Signal {
 	case "deception_fingerprint", "interaction_trap", "inconsistent_service":
@@ -40,18 +47,19 @@ func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (target
 
 // reportTargetHoneypotSignal lets a worker submit a bounded, reviewable clue.
 // It deliberately excludes free text so a target cannot inject its content into
-// the operator view. Only a clear high-confidence signal stops this asset; lower
+// the operator view. Only a clear high-confidence signal stops this endpoint; lower
 // confidence signals remain reports for the operator to decide.
 func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
-		"登记目标侧疑似蜜罐的结构化线索。仅在出现诱饵指纹、交互陷阱或服务行为矛盾时调用；WAF、限流、普通错误页和其他正常防护产品均不是蜜罐证据。port 可选，仅在确认线索对应具体服务端口时填写，不得猜测。high 表示明确结论：系统自动规避当前任务内的该资产并停止关联工作，无需人工确认；medium/low 仅上报给操作员复核，不会自动中断任务。不得尝试绕过防护。",
+		"登记一个具体服务端点的疑似蜜罐线索。仅在出现诱饵指纹、交互陷阱或服务行为矛盾时调用；WAF、限流、普通错误页和其他正常防护产品均不是蜜罐证据。必须填写确认的端口和协议，不得猜测；协议使用 http、https 或 tcp。high 表示明确结论，系统只规避该服务端点；medium/low 仅上报操作员复核。同一主机上的其他服务不会因此停止。",
 		obj(map[string]any{
 			"asset_id":   idp("当前意图锚定的目标资产 id"),
-			"port":       intp("确认线索发生的目标服务端口；无法确认时省略，不要猜测"),
+			"port":       intp("确认线索发生的目标服务端口"),
+			"scheme":     map[string]any{"type": "string", "enum": []string{"http", "https", "tcp"}, "description": "目标服务协议"},
 			"signal":     map[string]any{"type": "string", "enum": []string{"deception_fingerprint", "interaction_trap", "inconsistent_service"}, "description": "固定线索分类"},
 			"confidence": map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}, "description": "线索置信度"},
-		}, "asset_id", "signal", "confidence"),
+		}, "asset_id", "port", "scheme", "signal", "confidence"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.targetHoneypotReporter == nil || t.taskID <= 0 || t.ownerNode <= 0 {
 				return actool.Errorf("目标侧蜜罐线索上报未启用"), nil
@@ -64,13 +72,9 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			port := 0
-			if input.Port != nil {
-				port = *input.Port
-			}
 			if err := t.targetHoneypotReporter(TargetHoneypotSignal{
 				TaskID: t.taskID, IntentID: t.ownerNode, AssetID: input.AssetID,
-				Port:   port,
+				Port: *input.Port, Scheme: input.Scheme,
 				Signal: input.Signal, Confidence: input.Confidence,
 			}); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -82,6 +86,8 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 			}
 			return jsonResult(map[string]any{
 				"asset_id":                    input.AssetID,
+				"port":                        *input.Port,
+				"scheme":                      input.Scheme,
 				"status":                      status,
 				"operator_review_required":    !automaticAvoidance,
 				"automatic_avoidance_applied": automaticAvoidance,

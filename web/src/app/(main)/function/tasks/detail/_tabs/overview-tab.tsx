@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
   ActivityIcon,
   AlertTriangleIcon,
@@ -19,13 +21,25 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
+import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
@@ -213,12 +227,24 @@ const TARGET_HONEYPOT_SOURCE_LABELS: Record<TaskTargetHoneypot["source"], string
   detector: "自动线索",
 };
 
+const TARGET_HONEYPOT_CONFIDENCE_LABELS: Record<TaskTargetHoneypot["confidence"], string> = {
+  low: "低",
+  medium: "中",
+  high: "高",
+};
+
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
   if (risk.status === "avoided") {
     if (risk.source === "detector" && risk.confidence === "high") {
-      return { label: "自动规避", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
+      return {
+        label: "自动规避",
+        className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400",
+      };
     }
-    return { label: "已规避", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+    return {
+      label: "已规避",
+      className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+    };
   }
   if (risk.status === "isolated") {
     return { label: "已隔离", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
@@ -226,44 +252,272 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
   if (risk.status === "resolved") {
     return { label: "已解除", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
   }
-  return { label: "待复核", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  return {
+    label: "待复核",
+    className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+  };
 }
 
-function TaskTargetHoneypotsCard({ risks }: { risks: TaskTargetHoneypot[] }) {
+function targetHoneypotResolveLabel(risk: TaskTargetHoneypot): string {
+  switch (risk.status) {
+    case "suspected":
+      return "标记为非蜜罐";
+    case "isolated":
+      return "解除隔离";
+    default:
+      return "解除规避";
+  }
+}
+
+function TaskTargetHoneypotsCard({
+  taskId,
+  risks,
+  enabled,
+}: {
+  taskId: string;
+  risks: TaskTargetHoneypot[];
+  enabled: boolean;
+}) {
+  const [currentRisks, setCurrentRisks] = React.useState(risks);
+  const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [legacyResolveRisk, setLegacyResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
+
+  React.useEffect(() => setCurrentRisks(risks), [risks]);
+
+  const avoidedCount = currentRisks.filter((risk) => risk.status === "avoided").length;
+  const reviewCount = currentRisks.filter((risk) => risk.status === "suspected").length;
+  const isolatedCount = currentRisks.filter((risk) => risk.status === "isolated").length;
+  const identifiedAssetCount = new Set(
+    currentRisks.filter((risk) => risk.status !== "resolved").map((risk) => risk.asset_id),
+  ).size;
+
+  const applyRisk = (updated: TaskTargetHoneypot) => {
+    setCurrentRisks((items) => items.map((item) => (item.id === updated.id ? updated : item)));
+  };
+
+  const isolate = async () => {
+    if (!isolateRisk) return;
+    setBusyRiskID(isolateRisk.id);
+    try {
+      const result = await api.isolateTaskTargetHoneypot(taskId, isolateRisk.id);
+      applyRisk({ ...result.risk, asset_label: isolateRisk.asset_label });
+      toast.success(`已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}`);
+      setIsolateRisk(null);
+    } catch (reason) {
+      toast.error(`隔离失败：${String((reason as Error)?.message ?? reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
+  const resolve = async (risk: TaskTargetHoneypot) => {
+    setBusyRiskID(risk.id);
+    try {
+      const updated = await api.resolveTaskTargetHoneypot(taskId, risk.id);
+      applyRisk({ ...updated, asset_label: risk.asset_label });
+      if (risk.port == null || risk.scheme === "unknown") {
+        toast.success("已关闭这条历史范围规则");
+      } else if (risk.status === "suspected") {
+        toast.success(`已将 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 标记为非蜜罐线索`);
+      } else {
+        toast.success(`已解除 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 的规避`);
+      }
+      setLegacyResolveRisk(null);
+    } catch (reason) {
+      toast.error(`解除失败：${String((reason as Error)?.message ?? reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldAlertIcon className="size-4 text-amber-500" /> 蜜罐识别与规避
-          <span className="font-normal text-muted-foreground text-xs">（仅影响当前任务资产）</span>
+          <span className="font-normal text-muted-foreground text-xs">（按服务端点复核）</span>
         </CardTitle>
-        <CardDescription>明确的高置信度自动线索会立即规避当前任务资产；中低置信度仅上报待复核。</CardDescription>
+        <CardDescription>
+          列出被标记的资产、规避状态和识别依据。原始响应不复制到风险记录，可通过关联意图查看会话证据。
+        </CardDescription>
       </CardHeader>
       <CardContent>
-        {risks.length === 0 ? (
-          <p className="text-muted-foreground text-sm">尚未登记目标侧风险线索。</p>
+        {currentRisks.length === 0 ? (
+          <p className="text-muted-foreground text-sm">
+            {enabled ? "当前任务尚无蜜罐识别线索。" : "当前任务未启用蜜罐识别与规避。"}
+          </p>
         ) : (
-          <div className="flex flex-col gap-2">
-            {risks.map((risk) => {
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap gap-2 text-xs">
+              <span className="rounded bg-muted px-2 py-1">标记资产 {identifiedAssetCount}</span>
+              <span className="rounded bg-red-500/10 px-2 py-1 text-red-700 dark:text-red-300">
+                已规避端点 {avoidedCount}
+              </span>
+              <span className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                待复核 {reviewCount}
+              </span>
+              <span className="rounded bg-muted px-2 py-1">已隔离端点 {isolatedCount}</span>
+            </div>
+            {currentRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
+              const legacy = risk.port == null || risk.scheme === "unknown";
+              const missingEndpointFields = [
+                risk.port == null ? "端口" : null,
+                risk.scheme === "unknown" ? "协议" : null,
+              ]
+                .filter(Boolean)
+                .join("和");
+              const endpoint = legacy
+                ? `${risk.asset_label || "资产信息不可用"} · 历史记录（${missingEndpointFields}未记录）`
+                : `${risk.asset_label || "资产信息不可用"} · ${risk.port}/${risk.scheme}`;
+              const autoAvoided = risk.status === "avoided" && risk.source === "detector" && risk.confidence === "high";
+              const intentHref =
+                risk.intent_id == null
+                  ? null
+                  : `/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=sessions&intent=${encodeURIComponent(String(risk.intent_id))}`;
               return (
-                <div key={risk.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm">
-                  <span className={status.className}>{status.label}</span>
-                  <span className="text-xs">{risk.asset_label || "资产信息不可用"}</span>
-                  <span className="text-muted-foreground text-xs">{risk.port != null ? `端口：${risk.port}` : "端口未记录"}</span>
-                  <span className="text-muted-foreground text-xs">{TARGET_HONEYPOT_SOURCE_LABELS[risk.source]}</span>
-                  <span className="text-muted-foreground text-xs">{TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]}</span>
-                  <span className="text-muted-foreground text-xs">置信度：{risk.confidence}</span>
-                  {risk.intent_id != null && <span className="text-muted-foreground text-xs">意图 #{risk.intent_id}</span>}
-                  <time className="ml-auto text-muted-foreground text-xs" dateTime={risk.updated_at}>
-                    {securityEventTime(risk.updated_at)}
-                  </time>
+                <div
+                  key={risk.id}
+                  className="flex flex-wrap items-start gap-x-3 gap-y-2 rounded-md border px-3 py-3 text-sm"
+                >
+                  <div className="flex min-w-0 flex-1 flex-col gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300">
+                        蜜罐线索
+                      </span>
+                      <span className={status.className}>{legacy ? "历史范围" : status.label}</span>
+                      {legacy && <span className={status.className}>{status.label}</span>}
+                      <span className="font-medium text-xs">{endpoint}</span>
+                    </div>
+                    <div className="flex flex-col gap-1 text-muted-foreground text-xs">
+                      <p>
+                        <span className="text-foreground">识别依据：</span>
+                        {TARGET_HONEYPOT_SOURCE_LABELS[risk.source]} · {TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]} ·
+                        置信度：{TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.confidence]}
+                      </p>
+                      <p>
+                        <span className="text-foreground">会话证据：</span>
+                        {intentHref ? (
+                          <Link className="text-primary underline underline-offset-2" href={intentHref}>
+                            查看关联意图 #{risk.intent_id}
+                          </Link>
+                        ) : (
+                          "未关联执行意图；当前记录没有可追溯的会话证据。"
+                        )}
+                      </p>
+                      <time dateTime={risk.updated_at}>状态更新时间：{securityEventTime(risk.updated_at)}</time>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {legacy &&
+                      risk.status !== "resolved" &&
+                      (risk.block_rule_id != null ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busyRiskID === risk.id}
+                          onClick={() => setLegacyResolveRisk(risk)}
+                        >
+                          解除旧范围规避
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busyRiskID === risk.id}
+                          onClick={() => void resolve(risk)}
+                        >
+                          标记已复核
+                        </Button>
+                      ))}
+                    {!legacy && (
+                      <>
+                        {enabled && (risk.status === "suspected" || (risk.status === "avoided" && !autoAvoided)) && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busyRiskID === risk.id}
+                            onClick={() => setIsolateRisk(risk)}
+                          >
+                            确认隔离端点
+                          </Button>
+                        )}
+                        {risk.status !== "resolved" && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={busyRiskID === risk.id}
+                            onClick={() => void resolve(risk)}
+                          >
+                            {targetHoneypotResolveLabel(risk)}
+                          </Button>
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
       </CardContent>
+      <AlertDialog
+        open={Boolean(isolateRisk)}
+        onOpenChange={(open) => !open && busyRiskID == null && setIsolateRisk(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认隔离该服务端点？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {isolateRisk
+                ? `${isolateRisk.asset_label || "目标服务"} · ${isolateRisk.port}/${isolateRisk.scheme} 将在当前任务中被精确拦截；同一目标地址的其他端口和其他目标地址不受影响。`
+                : "确认后只拦截对应服务端点。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={busyRiskID != null}
+              onClick={(event) => {
+                event.preventDefault();
+                void isolate();
+              }}
+            >
+              {busyRiskID != null ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
+              {busyRiskID != null ? "隔离中" : "确认隔离"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={Boolean(legacyResolveRisk)}
+        onOpenChange={(open) => !open && busyRiskID == null && setLegacyResolveRisk(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>解除历史范围规避？</AlertDialogTitle>
+            <AlertDialogDescription>
+              这条旧记录缺少精确服务协议，可能也未记录端口；关联规则可能拦截该资产的多个服务。解除后任务可以访问旧规则覆盖的服务。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={busyRiskID != null}
+              onClick={(event) => {
+                event.preventDefault();
+                if (legacyResolveRisk) void resolve(legacyResolveRisk);
+              }}
+            >
+              {busyRiskID != null ? <Spinner data-icon="inline-start" /> : null}
+              {busyRiskID != null ? "解除中" : "确认解除旧规则"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Card>
   );
 }
@@ -698,7 +952,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || securityEvents.some((event) => event.source !== "target_asset")) && (
         <TaskSecurityEventsCard events={securityEvents} />
       )}
-	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || targetHoneypots.length > 0) && <TaskTargetHoneypotsCard risks={targetHoneypots} />}
+      {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || targetHoneypots.length > 0) && (
+        <TaskTargetHoneypotsCard
+          taskId={taskId}
+          risks={targetHoneypots}
+          enabled={task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled ?? false}
+        />
+      )}
       {/* 目标管理：查看/新增/修改/删除本任务的探索目标。新增与修改会通知规划者并复活任务，
           删除仅通知规划者（不复活）。目标 = 最终可交付/可核验的结果，不是攻击步骤或侦察动作。 */}
       <Card>

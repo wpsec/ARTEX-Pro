@@ -618,6 +618,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	if t.AntiHoneypotEnabled {
+		wk.SetRequireFindingEndpoint(true)
 		wk.SetTargetHoneypotReporter(s.targetHoneypotSignalReporter(t))
 		wk.SetTargetHoneypotHTTPDetectionReporter(s.targetHoneypotHTTPDetectionReporter(t))
 	}
@@ -635,6 +636,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	pl.SetRequireFindingEndpoint(t.AntiHoneypotEnabled)
 	if t.AntiHoneypotEnabled && s.antiHoneypotRunnerAvailable() {
 		pl.SetCommandRunner(s.workerCommandRunner)
 	}
@@ -651,6 +653,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetMaxTokens(mainRuntime.maxTokens)
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	main.SetRequireFindingEndpoint(t.AntiHoneypotEnabled)
 	if t.AntiHoneypotEnabled && s.antiHoneypotRunnerAvailable() {
 		main.SetCommandRunner(s.workerCommandRunner)
 	}

@@ -290,7 +290,8 @@ export const api = {
     id: string,
     input: {
       asset_id: number;
-      port?: number;
+      port: number;
+      scheme: "http" | "https" | "tcp";
       intent_id?: number;
       signal: TaskTargetHoneypot["signal"];
       confidence: TaskTargetHoneypot["confidence"];

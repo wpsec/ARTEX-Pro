@@ -266,7 +266,7 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	input := db.TaskTargetHoneypotInput{
-		TaskID: report.TaskID, AssetID: assetID, Port: report.Port, Source: "detector",
+		TaskID: report.TaskID, AssetID: assetID, Port: report.Port, Scheme: report.Scheme, Source: "detector",
 		Signal: report.Signal, Confidence: report.Confidence,
 	}
 	if report.Confidence == "high" {
