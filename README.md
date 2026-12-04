@@ -43,7 +43,7 @@ scripts/deploy.sh config
 scripts/deploy.sh
 ```
 
-该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
+该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。四者位于固定控制网络：Supervisor 仅负责创建和回收任务 Runner，egress 是 Runner 唯一的目标访问出口；每个 Runner 另外使用独立内部网络，不能直接访问控制面。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
 
 本地直接运行后端时，需通过 `ARTEX_PG_DSN` 或 `config.json` 指向隔离数据库；不要将数据库凭据、LLM Key 或 Token 写入源码和文档。
 
@@ -99,7 +99,7 @@ git diff --check
 
 ## 架构与开发文档
 
-ARTEX-Pro 由 Go 控制面、Next.js 前端、PostgreSQL、Sandbox Supervisor 与受控 egress 组成。Planner/Worker 围绕资产图和探索图推进任务，流量记录、范围规则和拦截审批共同约束执行。蜜罐识别与规避启用后，Worker 在任务级非 root Sandbox 中运行；明确的高置信度目标侧蜜罐线索会立即规避关联资产并停止相关工作，中低置信度线索只上报操作员复核，不会尝试反制或绕过目标防护。
+ARTEX-Pro 由 Go 控制面、Next.js 前端、PostgreSQL、Sandbox Supervisor 与受控 egress 组成。Planner/Worker 围绕资产图和探索图推进任务，流量记录、范围规则和拦截审批共同约束执行。蜜罐识别与规避启用后，Supervisor 为任务创建非 root、只读根文件系统的独立 Runner；Runner 的命令、文件和目标访问经受限能力协议与 egress 策略处理。明确的高置信度目标侧蜜罐线索会立即规避关联资产并停止相关工作，中低置信度线索只上报操作员复核，不会尝试反制或绕过目标防护。
 
 开发记录按用途存放：
 
