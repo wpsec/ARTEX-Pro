@@ -5,9 +5,9 @@ import (
 	"strconv"
 )
 
-// taskSecurityEvents exposes only the short, classified 蜜罐识别与规避 audit
-// trail. Raw command and target data are intentionally not accepted or emitted
-// by this API.
+// taskSecurityEvents exposes the classified task audit trail. Egress denials may
+// include a normalized target authority; raw commands, URL paths, and payloads
+// are not emitted by this API.
 func (s *Server) taskSecurityEvents(w http.ResponseWriter, r *http.Request) {
 	taskID, ok := pathInt(r, "id")
 	if !ok || taskID <= 0 {

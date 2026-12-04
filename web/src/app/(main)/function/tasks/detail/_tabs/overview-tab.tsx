@@ -118,14 +118,48 @@ function securitySeverityLabel(severity: TaskSecurityEvent["severity"]): string 
   }
 }
 
+const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
+  scope: "未命中任务授权范围",
+  intercept: "命中资产拦截规则",
+  protected_destination: "目标地址属于受保护网络",
+};
+
+function securityEventTitle(event: TaskSecurityEvent): string {
+  if (event.source === "sandbox_egress" && event.event_type === "sandbox_egress_denied") {
+    return "网络出口访问被拒绝";
+  }
+  return event.event_type;
+}
+
+function securityEventSourceLabel(source: string): string {
+  return source === "sandbox_egress" ? "沙箱出口" : source;
+}
+
+function securityEventDetail(event: TaskSecurityEvent): string {
+  if (event.source !== "sandbox_egress" || event.event_type !== "sandbox_egress_denied") {
+    return event.detail ?? "";
+  }
+
+  const details: string[] = [];
+  if (event.target_host && event.target_port != null) {
+    const host = event.target_host.includes(":") ? `[${event.target_host}]` : event.target_host;
+    details.push(`目标：${host}:${event.target_port}`);
+  } else {
+    details.push("目标：历史事件未记录");
+  }
+  if (event.category) {
+    details.push(`原因：${EGRESS_DENIAL_CATEGORY_LABELS[event.category] ?? event.category}`);
+  }
+  return details.join(" · ");
+}
+
 function TaskSecurityEventsCard({ events }: { events: TaskSecurityEvent[] }) {
   const environmentEvents = events.filter((event) => event.source !== "target_asset");
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
-          <ShieldAlertIcon className="size-4 text-amber-500" /> 执行环境反制事件
-          <span className="font-normal text-muted-foreground text-xs">（仅分类标签与脱敏详情）</span>
+          <ShieldAlertIcon className="size-4 text-amber-500" /> 执行环境安全事件
         </CardTitle>
       </CardHeader>
       <CardContent>
@@ -147,15 +181,17 @@ function TaskSecurityEventsCard({ events }: { events: TaskSecurityEvent[] }) {
                 >
                   {securitySeverityLabel(event.severity)}
                 </span>
-                <code className="break-all text-foreground text-xs">{event.event_type}</code>
-                <span className="text-muted-foreground text-xs">来源：{event.source}</span>
+                <code className="break-all text-foreground text-xs">{securityEventTitle(event)}</code>
+                <span className="text-muted-foreground text-xs">来源：{securityEventSourceLabel(event.source)}</span>
                 {event.intent_id != null && (
                   <span className="text-muted-foreground text-xs">意图 #{event.intent_id}</span>
                 )}
                 <time className="ml-auto text-muted-foreground text-xs" dateTime={event.created_at}>
                   {securityEventTime(event.created_at)}
                 </time>
-                {event.detail && <p className="basis-full break-words text-muted-foreground text-xs">{event.detail}</p>}
+                {securityEventDetail(event) && (
+                  <p className="basis-full break-words text-muted-foreground text-xs">{securityEventDetail(event)}</p>
+                )}
               </div>
             ))}
           </div>
@@ -213,7 +249,7 @@ function TaskTargetHoneypotsCard({ risks }: { risks: TaskTargetHoneypot[] }) {
               return (
                 <div key={risk.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm">
                   <span className={status.className}>{status.label}</span>
-                  <span className="font-mono text-xs">资产 #{risk.asset_id}</span>
+                  <span className="text-xs">{risk.asset_label || "资产信息不可用"}</span>
                   <span className="text-muted-foreground text-xs">{TARGET_HONEYPOT_SOURCE_LABELS[risk.source]}</span>
                   <span className="text-muted-foreground text-xs">{TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]}</span>
                   <span className="text-muted-foreground text-xs">置信度：{risk.confidence}</span>

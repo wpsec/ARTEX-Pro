@@ -99,7 +99,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !allowed {
-		s.writeSandboxEgressDenied(request.TaskID, "scope")
+		s.writeSandboxEgressDenied(request.TaskID, "scope", request.Host, request.Port)
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "未命中任务授权范围"})
 		return
 	}
@@ -122,7 +122,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	}
 	serviceURL := request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port))
 	if decision := sandboxEgressAssetGate(blockRules, taskAllow, domains, ips, serviceURL, request); !decision.Allowed {
-		s.writeSandboxEgressDenied(request.TaskID, "intercept")
+		s.writeSandboxEgressDenied(request.TaskID, "intercept", request.Host, request.Port)
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
 		return
 	}
@@ -227,7 +227,18 @@ func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
 		return
 	}
-	s.writeSandboxEgressDenied(report.TaskID, report.Category)
+	if (report.Host == "") != (report.Port == 0) || report.Port < 0 || report.Port > 65535 {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	if report.Host != "" {
+		host, err := normalizeSandboxEgressHost(report.Host)
+		if err != nil || host != report.Host || report.Port < 1 {
+			writeErr(w, http.StatusBadRequest, "请求格式无效")
+			return
+		}
+	}
+	s.writeSandboxEgressDenied(report.TaskID, report.Category, report.Host, report.Port)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -261,12 +272,16 @@ func normalizeSandboxEgressHost(value string) (string, error) {
 	return domain, nil
 }
 
-func (s *Server) writeSandboxEgressDenied(taskID int64, category string) {
+func (s *Server) writeSandboxEgressDenied(taskID int64, category, host string, port int) {
 	if taskID <= 0 || s == nil || s.m == nil || s.m.PG() == nil {
 		return
 	}
+	detail := "category=" + category
+	if normalized, err := normalizeSandboxEgressHost(host); err == nil && normalized == host && len(host) <= 253 && port >= 1 && port <= 65535 {
+		detail += "/host=" + host + "/port=" + strconv.Itoa(port)
+	}
 	if _, err := s.m.PG().AppendTaskSecurityEvent(db.TaskSecurityEventInput{
-		TaskID: taskID, Source: "sandbox_egress", EventType: "sandbox_egress_denied", Severity: "warning", Detail: "category=" + category,
+		TaskID: taskID, Source: "sandbox_egress", EventType: "sandbox_egress_denied", Severity: "warning", Detail: detail,
 	}); err != nil {
 		// A denial remains fail-closed even if the audit datastore is temporarily unavailable.
 		log.Printf("[sandbox-egress] task %d 写入拒绝审计事件失败: %v", taskID, err)

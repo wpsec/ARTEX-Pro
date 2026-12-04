@@ -64,6 +64,9 @@ export interface TaskSecurityEvent {
   event_type: string;
   severity: "info" | "warning" | "critical";
   detail?: string;
+  category?: string;
+  target_host?: string;
+  target_port?: number;
   created_at: string;
 }
 
@@ -73,6 +76,7 @@ export interface TaskTargetHoneypot {
   id: number;
   task_id: number;
   asset_id: number;
+  asset_label?: string;
   intent_id?: number;
   source: "operator" | "detector";
   signal: "operator_review" | "deception_fingerprint" | "interaction_trap" | "inconsistent_service";

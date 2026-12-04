@@ -28,12 +28,13 @@ import (
 )
 
 const (
-	maxEgressAdminRequestBytes = 8 << 10
-	egressPolicyTimeout        = 3 * time.Second
-	egressProxyTokenLifetime   = 30 * time.Second
-	sandboxHoneypotReportHost  = "sandbox-honeypot.invalid"
-	sandboxHoneypotReportPath  = "/v1/report"
-	sandboxHoneypotHeader      = "X-Sandbox-Honeypot-Detection"
+	maxEgressAdminRequestBytes  = 8 << 10
+	egressPolicyTimeout         = 3 * time.Second
+	egressProxyTokenLifetime    = 30 * time.Second
+	maxEgressDenyReportsPerTask = 1024
+	sandboxHoneypotReportHost   = "sandbox-honeypot.invalid"
+	sandboxHoneypotReportPath   = "/v1/report"
+	sandboxHoneypotHeader       = "X-Sandbox-Honeypot-Detection"
 )
 
 type egressDialer interface {
@@ -87,11 +88,14 @@ type EgressNetworkPoolRequest struct {
 	Subnet string `json:"subnet"`
 }
 
-// EgressDenyReport preserves task-visible auditing for hard gateway denials
-// without carrying the denied target value back into the control plane.
+// EgressDenyReport preserves task-visible auditing for hard gateway denials.
+// Host and Port contain only the normalized destination authority; request paths
+// and payloads never cross into the control plane.
 type EgressDenyReport struct {
 	TaskID   int64  `json:"task_id"`
 	Category string `json:"category"`
+	Host     string `json:"host,omitempty"`
+	Port     int    `json:"port,omitempty"`
 }
 
 // EgressPolicyAuthorizer makes one fail-closed decision for each requested
@@ -349,6 +353,7 @@ type EgressProxy struct {
 	nextRequest      uint64
 	deniedMu         sync.Mutex
 	denied           map[string]struct{}
+	deniedCount      map[int64]int
 
 	resolver func(context.Context, string) ([]netip.Addr, error)
 	dialer   egressDialer
@@ -397,6 +402,7 @@ func newEgressProxy(cfg EgressProxyConfig, policy EgressPolicyAuthorizer) (*Egre
 		socksConnections:    make(map[net.Conn]socksConnection),
 		activeRequests:      make(map[uint64]egressRequest),
 		denied:              make(map[string]struct{}),
+		deniedCount:         make(map[int64]int),
 		resolver: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
@@ -785,6 +791,15 @@ func (p *EgressProxy) removeTask(taskID int64, supervisor string) {
 			delete(p.registrations, ip)
 		}
 	}
+	p.deniedMu.Lock()
+	prefix := strconv.FormatInt(taskID, 10) + ":"
+	for key := range p.denied {
+		if strings.HasPrefix(key, prefix) {
+			delete(p.denied, key)
+		}
+	}
+	delete(p.deniedCount, taskID)
+	p.deniedMu.Unlock()
 }
 
 func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
@@ -952,7 +967,7 @@ func (p *EgressProxy) checkDestinationWithPolicy(ctx context.Context, taskID int
 	var pinnedAddress netip.Addr
 	for _, address := range addresses {
 		if p.protectedAddress(address) {
-			p.reportHardDeny(taskID, "protected_destination")
+			p.reportHardDeny(taskID, "protected_destination", host, port)
 			return netip.Addr{}, EgressPolicyResponse{}, errors.New("destination is protected")
 		}
 		if !pinnedAddress.IsValid() {
@@ -998,17 +1013,22 @@ func (p *EgressProxy) authorizeHTTPHost(ctx context.Context, taskID int64, r *ht
 	return decision.DetectHoneypot, nil
 }
 
-func (p *EgressProxy) reportHardDeny(taskID int64, category string) {
-	if p == nil || taskID <= 0 || category == "" {
+func (p *EgressProxy) reportHardDeny(taskID int64, category, host string, port int) {
+	if p == nil || taskID <= 0 || category == "" || host == "" || port < 1 || port > 65535 {
 		return
 	}
-	key := strconv.FormatInt(taskID, 10) + ":" + category
+	key := strconv.FormatInt(taskID, 10) + ":" + category + ":" + net.JoinHostPort(host, strconv.Itoa(port))
 	p.deniedMu.Lock()
 	if _, exists := p.denied[key]; exists {
 		p.deniedMu.Unlock()
 		return
 	}
+	if p.deniedCount[taskID] >= maxEgressDenyReportsPerTask {
+		p.deniedMu.Unlock()
+		return
+	}
 	p.denied[key] = struct{}{}
+	p.deniedCount[taskID]++
 	p.deniedMu.Unlock()
 	reporter, ok := p.policy.(egressPolicyDenyReporter)
 	if !ok {
@@ -1016,7 +1036,7 @@ func (p *EgressProxy) reportHardDeny(taskID int64, category string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressPolicyTimeout)
 	defer cancel()
-	if err := reporter.ReportDenied(ctx, EgressDenyReport{TaskID: taskID, Category: category}); err != nil {
+	if err := reporter.ReportDenied(ctx, EgressDenyReport{TaskID: taskID, Category: category, Host: host, Port: port}); err != nil {
 		// Network enforcement already occurred; retry would only let a malicious
 		// Runner amplify control-plane writes when its target is consistently denied.
 		return

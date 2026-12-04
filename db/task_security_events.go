@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,22 +22,26 @@ const (
 
 var securityEventLabel = regexp.MustCompile(`^[A-Za-z0-9._:=/-]*$`)
 
-// TaskSecurityEvent is a classified task-level security event. Detail is a
-// short, non-sensitive classifier result; it must never contain tool output,
-// environment variables, request headers, or target response bodies.
+// TaskSecurityEvent is a classified task-level security event. Egress denials
+// may include a normalized destination host and port, but never a URL path,
+// tool output, environment variables, request headers, or response bodies.
 type TaskSecurityEvent struct {
-	ID        int64     `json:"id"`
-	TaskID    int64     `json:"task_id"`
-	IntentID  *int64    `json:"intent_id,omitempty"`
-	Source    string    `json:"source"`
-	EventType string    `json:"event_type"`
-	Severity  string    `json:"severity"`
-	Detail    string    `json:"detail,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID         int64     `json:"id"`
+	TaskID     int64     `json:"task_id"`
+	IntentID   *int64    `json:"intent_id,omitempty"`
+	Source     string    `json:"source"`
+	EventType  string    `json:"event_type"`
+	Severity   string    `json:"severity"`
+	Detail     string    `json:"detail,omitempty"`
+	Category   string    `json:"category,omitempty"`
+	TargetHost string    `json:"target_host,omitempty"`
+	TargetPort int       `json:"target_port,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // TaskSecurityEventInput is intentionally small because it crosses an
-// execution-boundary audit path. Callers pass classifier labels, not raw data.
+// execution-boundary audit path. Egress events may add only normalized host and
+// port labels; callers cannot attach arbitrary execution data.
 type TaskSecurityEventInput struct {
 	TaskID    int64
 	IntentID  int64
@@ -91,12 +96,40 @@ func scanTaskSecurityEvent(sc interface{ Scan(...any) error }) (*TaskSecurityEve
 	if intentID.Valid {
 		event.IntentID = &intentID.Int64
 	}
+	populateSandboxEgressEventFields(&event)
 	return &event, nil
+}
+
+func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
+	if event == nil || event.Source != "sandbox_egress" || event.EventType != "sandbox_egress_denied" {
+		return
+	}
+	for _, field := range strings.Split(event.Detail, "/") {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "category":
+			if value == "scope" || value == "intercept" || value == "protected_destination" {
+				event.Category = value
+			}
+		case "host":
+			if value != "" && len(value) <= 253 && securityEventLabel.MatchString(value) {
+				event.TargetHost = value
+			}
+		case "port":
+			port, err := strconv.Atoi(value)
+			if err == nil && port >= 1 && port <= 65535 {
+				event.TargetPort = port
+			}
+		}
+	}
 }
 
 // AppendTaskSecurityEvent stores a classified security event. It intentionally
 // accepts no arbitrary metadata so a compromised runner cannot turn the audit
-// table into a second channel for secrets or target data.
+// table into a second channel for secrets, commands, or response data.
 func (d *DB) AppendTaskSecurityEvent(input TaskSecurityEventInput) (*TaskSecurityEvent, error) {
 	input, err := validateTaskSecurityEvent(input)
 	if err != nil {

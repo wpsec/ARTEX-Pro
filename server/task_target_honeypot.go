@@ -17,6 +17,11 @@ type taskTargetHoneypotReq struct {
 	Confidence string `json:"confidence"`
 }
 
+type taskTargetHoneypotDTO struct {
+	*db.TaskTargetHoneypot
+	AssetLabel string `json:"asset_label"`
+}
+
 // targetHoneypotSignalReporter records every Worker signal, but only turns a
 // clear high-confidence signal into a task-local stop-loss. It never pauses the
 // whole task; uncertain signals stay visible for operator review.
@@ -164,10 +169,30 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	if risks == nil {
 		risks = []*db.TaskTargetHoneypot{}
 	}
+	assetIDs := make([]int64, 0, len(risks))
+	for _, risk := range risks {
+		assetIDs = append(assetIDs, risk.AssetID)
+	}
+	assets, err := s.m.Assets().GetByIDsInScope(taskID, assetIDs)
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
+	assetLabels := make(map[int64]string, len(assets))
+	for _, asset := range assets {
+		assetLabels[asset.ID] = assetLabel(asset)
+	}
+	items := make([]taskTargetHoneypotDTO, 0, len(risks))
+	for _, risk := range risks {
+		items = append(items, taskTargetHoneypotDTO{
+			TaskTargetHoneypot: risk,
+			AssetLabel:         assetLabels[risk.AssetID],
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"honeypot_avoidance_enabled": task.AntiHoneypotEnabled,
 		"enabled":                    task.AntiHoneypotEnabled, // 兼容旧客户端
-		"items":                      risks,
+		"items":                      items,
 	})
 }
 
