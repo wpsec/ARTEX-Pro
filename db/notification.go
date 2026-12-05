@@ -361,9 +361,8 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		return 0, 0, err
 	}
 	var (
-		events      []NotificationEvent
-		parsedSnaps []notify.Snapshot
-		eventIDs    []int64
+		queuedEvents []NotificationEvent
+		eventIDs     []int64
 	)
 	for rows.Next() {
 		var ev NotificationEvent
@@ -376,13 +375,26 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 			ev.FindingID = &findingID.Int64
 		}
 		eventIDs = append(eventIDs, ev.ID)
+		queuedEvents = append(queuedEvents, ev)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
+	}
+
+	var (
+		events      []NotificationEvent
+		parsedSnaps []notify.Snapshot
+	)
+	for _, ev := range queuedEvents {
 		if ev.FindingID != nil {
 			avoided, err := findingTargetHoneypotAvoided(tx, *ev.FindingID)
 			if err != nil {
-				// 存量缺少端点溯源时不能让单条坏记录卡住整个通知队列；它无法
-				// 被可靠地归入已规避端点，按常规事件继续分派并留下可追踪日志。
-				log.Printf("[notify] 检查漏洞 %d 的蜜罐规避状态失败，按常规事件分派: %v", *ev.FindingID, err)
-			} else if avoided {
+				// 蜜罐状态是漏洞通知的安全门。数据库短暂故障时保留事件等待下轮
+				// 重试，绝不能把“未知”降级成可发送。
+				return 0, 0, fmt.Errorf("检查漏洞 %d 的蜜罐规避状态: %w", *ev.FindingID, err)
+			}
+			if avoided {
 				continue
 			}
 		}
@@ -395,10 +407,6 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		snap.Kind = ev.Kind
 		events = append(events, ev)
 		parsedSnaps = append(parsedSnaps, snap)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, 0, err
 	}
 	if len(eventIDs) == 0 {
 		return 0, 0, tx.Commit()
