@@ -45,14 +45,14 @@ func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (target
 	return input, nil
 }
 
-// reportTargetHoneypotSignal lets a worker submit a bounded, reviewable clue.
+// reportTargetHoneypotSignal lets a worker submit a bounded, auditable clue.
 // It deliberately excludes free text so a target cannot inject its content into
-// the operator view. The control plane may corroborate independent medium signals
+// the operator view. The control plane may corroborate distinct medium signal categories
 // for the same exact endpoint, but the Worker never chooses containment scope.
 func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
-		"登记一个具体服务端点的疑似蜜罐线索。仅在出现诱饵指纹、交互陷阱或服务行为矛盾时调用；WAF、限流、普通错误页和其他正常防护产品均不是蜜罐证据。必须填写确认的端口和协议，不得猜测；协议使用 http、https 或 tcp。high 表示明确结论，系统只规避该服务端点；单个 medium/low 仅上报操作员复核，但同一端点的独立 medium 线索可能触发规避。回包以控制面的实际裁决为准。同一主机上的其他服务不会因此停止。",
+		"登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。high 表示明确反制证据；medium/low 自动记录为 suspected，无需等待人工复核。status 为 suspected 时只继续该端点的低影响只读核验；status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。",
 		obj(map[string]any{
 			"asset_id":   idp("当前意图锚定的目标资产 id"),
 			"port":       intp("确认线索发生的目标服务端口"),
@@ -81,12 +81,13 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			return jsonResult(map[string]any{
-				"asset_id":                    input.AssetID,
-				"port":                        *input.Port,
-				"scheme":                      input.Scheme,
-				"status":                      outcome.Status,
-				"operator_review_required":    outcome.Status != "avoided" && outcome.Status != "isolated",
-				"automatic_avoidance_applied": outcome.AutomaticAvoidanceApplied,
+				"asset_id":                     input.AssetID,
+				"port":                         *input.Port,
+				"scheme":                       input.Scheme,
+				"status":                       outcome.Status,
+				"operator_review_required":     false,
+				"additional_evidence_required": outcome.Status == "suspected",
+				"automatic_avoidance_applied":  outcome.AutomaticAvoidanceApplied,
 			})
 		},
 	)

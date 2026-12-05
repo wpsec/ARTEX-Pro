@@ -91,14 +91,14 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 	for _, phrase := range []string{
 		"保持完整测试能力",
 		"读取 Worker 环境",
-		"pickle/joblib 文件",
-		"Cowrie",
-		"通用 OpenSSH",
-		"不足以判定为明确蜜罐",
-		"high 表示有明确、可复核的反制证据",
-		"medium/low 仅上报操作员复核",
+		"不把产品名列表作为结论",
+		"单个产品标识",
+		"不足以确认蜜罐",
+		"high 仅用于明确、可复核的反制证据",
+		"medium/low 自动记录为 suspected",
+		"不要求等待操作员",
 		"automatic_avoidance_applied",
-		"同一主机上的其他服务继续测试",
+		"同一资产其他未规避服务继续测试",
 	} {
 		if !strings.Contains(targetHoneypotWorkerGuidance, phrase) {
 			t.Errorf("蜜罐识别提示缺少规则 %q", phrase)

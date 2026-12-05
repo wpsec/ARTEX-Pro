@@ -71,6 +71,20 @@ type TaskTargetHoneypotIsolation struct {
 	AvoidanceApplied bool
 }
 
+// TaskTargetHoneypotSignalDecision keeps endpoint and asset-cluster evidence
+// separate so each automatic stop-loss can be audited with its actual basis.
+type TaskTargetHoneypotSignalDecision struct {
+	EndpointCorroborated     bool
+	AssetClusterCorroborated bool
+}
+
+const (
+	minTargetHoneypotClusterEndpoints = 3
+	minTargetHoneypotClusterPorts     = 3
+	minTargetHoneypotClusterSignals   = 2
+	minTargetHoneypotClusterProtocols = 2
+)
+
 func validTargetHoneypotSource(value string) bool {
 	return value == "operator" || value == "detector"
 }
@@ -239,22 +253,32 @@ func (d *DB) RecordTaskTargetHoneypot(input TaskTargetHoneypotInput) (*TaskTarge
 }
 
 // RecordTaskTargetHoneypotWithCorroboration serializes evaluation of one exact
-// endpoint so concurrent detector results cannot both miss an independent
-// medium-confidence signal already waiting to be recorded.
+// endpoint so concurrent detector results cannot miss corroborating medium
+// signal categories already waiting to be recorded.
 func (d *DB) RecordTaskTargetHoneypotWithCorroboration(input TaskTargetHoneypotInput) (bool, error) {
+	decision, err := d.RecordTaskTargetHoneypotWithDecision(input)
+	return decision.EndpointCorroborated, err
+}
+
+// RecordTaskTargetHoneypotWithDecision reports both endpoint and cross-service
+// corroboration while serializing updates for the same task asset.
+func (d *DB) RecordTaskTargetHoneypotWithDecision(input TaskTargetHoneypotInput) (TaskTargetHoneypotSignalDecision, error) {
 	input, err := normalizeTaskTargetHoneypotInput(input)
 	if err != nil {
-		return false, err
+		return TaskTargetHoneypotSignalDecision{}, err
 	}
 	tx, err := d.Begin()
 	if err != nil {
-		return false, err
+		return TaskTargetHoneypotSignalDecision{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	if err := lockTaskTargetHoneypotAsset(tx, input.TaskID, input.AssetID); err != nil {
+		return TaskTargetHoneypotSignalDecision{}, err
+	}
 	scope := fmt.Sprintf("task-target-honeypot:%d:%d:%d:%s", input.TaskID, input.AssetID, input.Port, input.Scheme)
 	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, scope); err != nil {
-		return false, err
+		return TaskTargetHoneypotSignalDecision{}, err
 	}
 	previous, err := scanTaskTargetHoneypot(tx.QueryRow(`
 		SELECT `+taskTargetHoneypotCols+`
@@ -262,24 +286,57 @@ func (d *DB) RecordTaskTargetHoneypotWithCorroboration(input TaskTargetHoneypotI
 		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
 		FOR UPDATE`, input.TaskID, input.AssetID, input.Port, input.Scheme))
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
+		return TaskTargetHoneypotSignalDecision{}, err
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		previous = nil
 	}
-	corroborated := CorroboratesTaskTargetHoneypotSignal(previous, input)
+	decision := TaskTargetHoneypotSignalDecision{
+		EndpointCorroborated: CorroboratesTaskTargetHoneypotSignal(previous, input),
+	}
 	if _, err := recordTaskTargetHoneypot(tx, input); err != nil {
-		return false, err
+		return TaskTargetHoneypotSignalDecision{}, err
+	}
+	decision.AssetClusterCorroborated, err = taskTargetHoneypotAssetClusterCorroborated(tx, input.TaskID, input.AssetID)
+	if err != nil {
+		return TaskTargetHoneypotSignalDecision{}, err
 	}
 	if err := tx.Commit(); err != nil {
+		return TaskTargetHoneypotSignalDecision{}, err
+	}
+	return decision, nil
+}
+
+func lockTaskTargetHoneypotAsset(tx *sql.Tx, taskID, assetID int64) error {
+	scope := fmt.Sprintf("task-target-honeypot-asset:%d:%d", taskID, assetID)
+	_, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, scope)
+	return err
+}
+
+func taskTargetHoneypotAssetClusterCorroborated(queryer interface {
+	QueryRow(string, ...any) *sql.Row
+}, taskID, assetID int64) (bool, error) {
+	var endpoints, ports, signals, protocols int
+	err := queryer.QueryRow(`
+		SELECT COUNT(*), COUNT(DISTINCT target_port), COUNT(DISTINCT signal),
+		       COUNT(DISTINCT CASE WHEN target_scheme IN ('http','https') THEN 'http' ELSE target_scheme END)
+		FROM task_target_honeypots
+		WHERE task_id=$1 AND asset_id=$2 AND source='detector' AND confidence='medium'
+		  AND status IN ('suspected','avoided') AND target_port IS NOT NULL`, taskID, assetID).
+		Scan(&endpoints, &ports, &signals, &protocols)
+	if err != nil {
 		return false, err
 	}
-	return corroborated, nil
+	return endpoints >= minTargetHoneypotClusterEndpoints &&
+		ports >= minTargetHoneypotClusterPorts &&
+		signals >= minTargetHoneypotClusterSignals &&
+		protocols >= minTargetHoneypotClusterProtocols, nil
 }
 
 // CorroboratesTaskTargetHoneypotSignal accepts only a product fingerprint paired
-// with an independent trap or service inconsistency on the same endpoint.
-// Repeated metadata anomalies and trap-plus-anomaly pairs remain reviewable.
+// with a different trap or service inconsistency category on the same endpoint.
+// Repeated metadata anomalies and trap-plus-anomaly pairs remain suspected
+// without triggering this endpoint-level automatic rule.
 func CorroboratesTaskTargetHoneypotSignal(previous *TaskTargetHoneypot, current TaskTargetHoneypotInput) bool {
 	if previous == nil || previous.Port == nil || previous.Status != TaskTargetHoneypotStatusSuspected ||
 		previous.Confidence != "medium" || current.Source != "detector" || current.Confidence != "medium" {
@@ -408,6 +465,63 @@ var (
 // avoidance; neither action restarts work implicitly.
 func (d *DB) AvoidTaskTargetHoneypot(taskID, riskID int64) (*TaskTargetHoneypotIsolation, error) {
 	return d.containTaskTargetHoneypot(taskID, riskID, automaticTargetHoneypotAvoidance)
+}
+
+// AvoidTaskTargetHoneypotAssetBehaviorCluster applies exact endpoint rules after
+// medium signal categories span multiple services and protocol families.
+func (d *DB) AvoidTaskTargetHoneypotAssetBehaviorCluster(taskID, assetID int64) ([]*TaskTargetHoneypotIsolation, bool, error) {
+	if taskID <= 0 || assetID <= 0 {
+		return nil, false, fmt.Errorf("%w: task and asset ids must be positive", ErrTaskTargetHoneypotInvalid)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := lockTaskTargetHoneypotAsset(tx, taskID, assetID); err != nil {
+		return nil, false, err
+	}
+	corroborated, err := taskTargetHoneypotAssetClusterCorroborated(tx, taskID, assetID)
+	if err != nil || !corroborated {
+		return nil, false, err
+	}
+	rows, err := tx.Query(`
+		SELECT id FROM task_target_honeypots
+		WHERE task_id=$1 AND asset_id=$2 AND source='detector' AND confidence='medium'
+		  AND status='suspected' AND target_port IS NOT NULL
+		ORDER BY target_port, target_scheme, id
+		FOR UPDATE`, taskID, assetID)
+	if err != nil {
+		return nil, false, err
+	}
+	var riskIDs []int64
+	for rows.Next() {
+		var riskID int64
+		if err := rows.Scan(&riskID); err != nil {
+			rows.Close()
+			return nil, false, err
+		}
+		riskIDs = append(riskIDs, riskID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, false, err
+	}
+	results := make([]*TaskTargetHoneypotIsolation, 0, len(riskIDs))
+	for _, riskID := range riskIDs {
+		result, err := containTaskTargetHoneypotTx(tx, taskID, riskID, automaticTargetHoneypotAvoidance)
+		if err != nil {
+			return nil, false, err
+		}
+		results = append(results, result)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return results, true, nil
 }
 
 // IsolateTaskTargetHoneypot confirms the operator review. It strengthens an

@@ -19,7 +19,7 @@ func TestCorroboratesTargetHoneypotSignal(t *testing.T) {
 		Signal: "interaction_trap", Confidence: "medium",
 	}
 	if !corroboratesTargetHoneypotSignal(baseline, valid) {
-		t.Fatal("independent medium signals on the same endpoint must corroborate")
+		t.Fatal("distinct medium signal categories on the same endpoint must corroborate")
 	}
 	inconsistent := valid
 	inconsistent.Signal = "inconsistent_service"

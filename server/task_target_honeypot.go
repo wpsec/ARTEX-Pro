@@ -29,9 +29,9 @@ type taskTargetHoneypotDTO struct {
 	AssetLabel string `json:"asset_label"`
 }
 
-// targetHoneypotSignalReporter records every Worker signal, but only turns a
-// clear high-confidence signal or two independent medium signals on the same
-// endpoint into a task-local stop-loss. It never pauses the whole task.
+// targetHoneypotSignalReporter records every Worker signal and turns corroborated
+// behavior evidence into a task-local stop-loss. Uncertain evidence stays in
+// automatic assessment; it never pauses the whole task or waits for operator review.
 func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotReporter {
 	if task == nil || !task.AntiHoneypotEnabled || s.m.pg == nil {
 		return nil
@@ -65,12 +65,24 @@ func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotRe
 			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_high_confidence_signal")
 			return targetHoneypotReportResult(result), avoidErr
 		}
-		corroborated, recordErr := s.m.pg.RecordTaskTargetHoneypotWithCorroboration(input)
+		decision, recordErr := s.m.pg.RecordTaskTargetHoneypotWithDecision(input)
 		if recordErr != nil {
 			return agent.TargetHoneypotReportResult{}, recordErr
 		}
-		if corroborated {
-			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_independent_medium_signals")
+		if decision.AssetClusterCorroborated {
+			triggered, applied, clusterErr := s.avoidTaskTargetHoneypotAssetBehaviorCluster(task, taskID, s.m.pg, input)
+			if clusterErr != nil {
+				return agent.TargetHoneypotReportResult{}, clusterErr
+			}
+			if triggered {
+				return agent.TargetHoneypotReportResult{
+					Status:                    db.TaskTargetHoneypotStatusAvoided,
+					AutomaticAvoidanceApplied: applied,
+				}, nil
+			}
+		}
+		if decision.EndpointCorroborated {
+			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_corroborated_medium_categories")
 			return targetHoneypotReportResult(result), avoidErr
 		}
 		return agent.TargetHoneypotReportResult{Status: db.TaskTargetHoneypotStatusSuspected}, nil
@@ -191,6 +203,50 @@ func (s *Server) avoidTaskTargetHoneypot(task *Task, taskID int64, pg *db.DB, in
 	}
 	task.Notify()
 	return result, nil
+}
+
+func (s *Server) avoidTaskTargetHoneypotAssetBehaviorCluster(task *Task, taskID int64, pg *db.DB, input db.TaskTargetHoneypotInput) (bool, bool, error) {
+	if task == nil || pg == nil {
+		return false, false, errors.New("目标侧蜜罐行为聚集规避上下文无效")
+	}
+	results, triggered, err := pg.AvoidTaskTargetHoneypotAssetBehaviorCluster(taskID, input.AssetID)
+	if err != nil || !triggered {
+		return false, false, err
+	}
+	applied := false
+	for _, result := range results {
+		if result == nil || result.Risk == nil || !result.AvoidanceApplied || result.Risk.Port == nil {
+			continue
+		}
+		applied = true
+		if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
+			TaskID: taskID, Source: "target_asset", EventType: "target_honeypot_avoided", Severity: "warning", Detail: "classification=asset_behavior_cluster",
+		}); err != nil {
+			log.Printf("[honeypot-avoidance] task %d 写入跨服务规避审计事件失败: %v", taskID, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, err := pg.SkipFindingNotificationsForTargetHoneypot(ctx, taskID, result.Risk.AssetID, *result.Risk.Port, result.Risk.Scheme); err != nil {
+			log.Printf("[honeypot-avoidance] task %d 取消跨服务蜜罐漏洞通知失败: %v", taskID, err)
+		}
+		cancel()
+	}
+	if applied {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, err := pg.AddNotificationEvent(ctx, notify.EventTaskHoneypotDetected, 0, notify.Snapshot{
+			Kind:      notify.EventTaskHoneypotDetected,
+			TaskID:    taskID,
+			Name:      "已识别多协议蜜罐并自动规避",
+			VulnClass: "目标蜜罐规避",
+			Severity:  "critical",
+			Summary:   "同一授权资产的多个服务出现跨协议行为异常，系统已自动规避有异常证据的端点。",
+			AssetIDs:  []int64{input.AssetID},
+		}); err != nil {
+			log.Printf("[honeypot-avoidance] task %d 登记跨服务蜜罐通知失败: %v", taskID, err)
+		}
+		cancel()
+		task.Notify()
+	}
+	return true, applied, nil
 }
 
 func (s *Server) targetHoneypotTask(w http.ResponseWriter, r *http.Request) (*Task, int64, *db.DB, bool) {
