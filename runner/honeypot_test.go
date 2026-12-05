@@ -28,9 +28,21 @@ func TestDetectHTTPHoneypot(t *testing.T) {
 			confidence: "high",
 		},
 		{
-			name:   "孤立产品横幅不触发",
-			header: http.Header{"Server": []string{"HFish/0.5"}},
-			body:   "service unavailable",
+			name:       "专用响应头和页面指纹自动规避",
+			header:     http.Header{"X-HFish": []string{"enabled"}},
+			body:       "HFish interaction service",
+			confidence: "high",
+		},
+		{
+			name:       "仅页面自标识仍须复核",
+			body:       "OpenCanary honeypot service",
+			confidence: "medium",
+		},
+		{
+			name:       "孤立产品横幅仅供复核",
+			header:     http.Header{"Server": []string{"HFish/0.5"}},
+			body:       "service unavailable",
+			confidence: "medium",
 		},
 		{
 			name:   "关闭声明不触发",
@@ -44,6 +56,11 @@ func TestDetectHTTPHoneypot(t *testing.T) {
 			name:   "WAF与限流不触发",
 			header: http.Header{"Server": []string{"cloudflare"}},
 			body:   "rate limit exceeded",
+		},
+		{
+			name:   "普通网络产品不因名称误判",
+			header: http.Header{"Server": []string{"CiscoASA/9.18"}},
+			body:   "CiscoASA remote access service",
 		},
 	}
 	for _, tt := range tests {
@@ -59,6 +76,21 @@ func TestDetectHTTPHoneypot(t *testing.T) {
 				t.Fatalf("signal=%+v, want deception_fingerprint/%s", got, tt.confidence)
 			}
 		})
+	}
+}
+
+func TestDetectHTTPHoneypotKeepsSingleProductSignalReviewable(t *testing.T) {
+	got := detectHTTPHoneypot(http.Header{"Server": []string{"OpenCanary"}}, []byte("service unavailable"))
+	if got == nil || got.Signal != "deception_fingerprint" || got.Confidence != "medium" {
+		t.Fatalf("signal=%+v, want deception_fingerprint/medium", got)
+	}
+
+	got = detectHTTPHoneypot(
+		http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+		[]byte(`<a href="/debug/model.joblib">OpenCanary artifact</a>`),
+	)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "high" {
+		t.Fatalf("signal=%+v, want interaction_trap/high", got)
 	}
 }
 

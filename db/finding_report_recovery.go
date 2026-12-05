@@ -90,6 +90,7 @@ WHERE f.node_id IS NOT NULL
 	  AND ($1::bigint = 0 OR t.id = $1)
 	  AND t.paused=true
 	  AND ($2::boolean = false OR t.run_window IS NOT NULL)
+	  AND `+findingTargetHoneypotNotAvoidedSQL+`
 	  AND (
 	      NULLIF(btrim(COALESCE(f.report,'')), '') IS NULL
 	      OR f.report_evidence_version IS DISTINCT FROM f.evidence_version
@@ -172,6 +173,21 @@ func (d *DB) claimFindingReportRecoveries(ctx context.Context, taskID int64, sch
 	defer tx.Rollback() //nolint:errcheck // commit makes rollback a no-op
 
 	if _, err := tx.ExecContext(ctx, `
+	UPDATE finding_report_recoveries recovery
+	SET state='complete',next_attempt_at=now(),last_error='目标端点已规避，不生成报告'
+	FROM findings f
+	JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
+	WHERE recovery.finding_id=f.id
+	  AND recovery.task_id=f.task_id
+	  AND ($1::bigint = 0 OR recovery.task_id=$1)
+	  AND t.paused=true
+	  AND ($2::boolean = false OR t.run_window IS NOT NULL)
+	  AND `+findingTargetHoneypotAvoidedSQL+`
+	  AND recovery.state<>'complete'`, taskID, scheduledOnly); err != nil {
+		return nil, fmt.Errorf("complete avoided target reports: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 UPDATE finding_report_recoveries recovery
 SET state='complete',next_attempt_at=now(),last_error=''
 FROM findings f
@@ -208,6 +224,7 @@ WHERE recovery.state IN ('pending','running')
 	rows, err := tx.QueryContext(ctx, `
 SELECT recovery.finding_id
 FROM finding_report_recoveries recovery
+	JOIN findings f ON f.id=recovery.finding_id AND f.task_id=recovery.task_id
 JOIN tasks t ON t.id=recovery.task_id AND t.deleted_at IS NULL
 WHERE recovery.state IN ('pending','running')
   AND recovery.attempts < $1
@@ -215,6 +232,7 @@ WHERE recovery.state IN ('pending','running')
 	  AND ($2::bigint = 0 OR t.id=$2)
 		  AND t.paused=true
 	  AND ($3::boolean = false OR t.run_window IS NOT NULL)
+	  AND `+findingTargetHoneypotNotAvoidedSQL+`
 ORDER BY recovery.next_attempt_at,recovery.finding_id
 FOR UPDATE SKIP LOCKED
 LIMIT $4`, FindingReportRecoveryMaxAttempts, taskID, scheduledOnly, limit)
@@ -312,6 +330,20 @@ WHERE recovery.finding_id=$1
 	}
 	if state != findingReportRecoveryRunning || attempts != recovery.Attempts || jobEvidence != recovery.EvidenceVersion {
 		return FindingReportRecoveryOutcome{State: state, Ignored: true}, tx.Commit()
+	}
+	avoided, err := findingTargetHoneypotAvoided(tx, recovery.FindingID)
+	if err != nil {
+		return FindingReportRecoveryOutcome{}, err
+	}
+	if avoided {
+		if _, err := tx.ExecContext(ctx, `UPDATE finding_report_recoveries
+			SET state='complete',next_attempt_at=now(),last_error='目标端点已规避，不生成报告' WHERE finding_id=$1`, recovery.FindingID); err != nil {
+			return FindingReportRecoveryOutcome{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return FindingReportRecoveryOutcome{}, err
+		}
+		return FindingReportRecoveryOutcome{State: findingReportRecoveryComplete}, nil
 	}
 
 	if detailed && delivery {

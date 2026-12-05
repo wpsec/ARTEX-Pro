@@ -1,0 +1,73 @@
+package server
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/wpsec/ARTEX-local/db"
+)
+
+func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("蜜罐报告门禁", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.pg.DeleteTask(taskID)
+
+	assetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL:    "https://127.0.0.1:9443",
+		TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM assets WHERE id=$1`, assetID) })
+
+	const summary = "synthetic avoided service finding"
+	if _, err := task.Store.RecordFinding(context.Background(), db.RecordFindingInput{
+		TaskID: taskID, AssetIDs: []int64{assetID}, Severity: "high", Summary: summary,
+		TargetEndpoint: &db.FindingTargetEndpoint{AssetID: assetID, Port: 9443, Scheme: "https"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const reportableSummary = "synthetic reportable service finding"
+	if _, err := task.Store.RecordFinding(context.Background(), db.RecordFindingInput{
+		TaskID: taskID, AssetIDs: []int64{assetID}, Severity: "medium", Summary: reportableSummary,
+		TargetEndpoint: &db.FindingTargetEndpoint{AssetID: assetID, Port: 9444, Scheme: "https"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.pg.RecordAndAvoidTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: assetID, Port: 9443, Scheme: "https",
+		Source: "detector", Signal: "interaction_trap", Confidence: "high",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: m}
+	req := httptest.NewRequest(http.MethodGet, "/api/report?task="+task.ID, nil)
+	response := httptest.NewRecorder()
+	s.getReport(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want %d", response.Code, response.Body.String(), http.StatusOK)
+	}
+	if strings.Contains(response.Body.String(), summary) {
+		t.Fatalf("report includes avoided target finding: %s", response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), reportableSummary) {
+		t.Fatalf("report omits non-avoided finding: %s", response.Body.String())
+	}
+}

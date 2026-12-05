@@ -61,13 +61,24 @@ func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotRe
 			Scheme: signal.Scheme,
 			Source: "detector", Signal: signal.Signal, Confidence: signal.Confidence,
 		}
-		if !agent.AutomaticTargetHoneypotAvoidanceApplies(input.Confidence) {
-			_, err := s.m.pg.RecordTaskTargetHoneypot(input)
-			return err
+		if agent.AutomaticTargetHoneypotAvoidanceApplies(input.Confidence) {
+			_, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_high_confidence_signal")
+			return avoidErr
 		}
-		_, err = s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_high_confidence_signal")
-		return err
+		corroborated, recordErr := s.m.pg.RecordTaskTargetHoneypotWithCorroboration(input)
+		if recordErr != nil {
+			return recordErr
+		}
+		if corroborated {
+			_, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_independent_medium_signals")
+			return avoidErr
+		}
+		return nil
 	}
+}
+
+func corroboratesTargetHoneypotSignal(previous *db.TaskTargetHoneypot, current db.TaskTargetHoneypotInput) bool {
+	return db.CorroboratesTaskTargetHoneypotSignal(previous, current)
 }
 
 // targetHoneypotHTTPDetectionReporter turns an isolated Runner's fixed result

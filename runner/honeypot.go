@@ -34,13 +34,23 @@ func detectHTTPHoneypot(header http.Header, body []byte) *HoneypotSignal {
 		body = body[:honeypotBodyScanLimit]
 	}
 	bodyText := strings.ToLower(string(body))
+	knownProductObserved := false
 	for _, product := range knownHoneypotProducts {
-		if strings.Contains(server, product) && strings.Contains(bodyText, product) {
+		headerObserved := strings.Contains(server, product) || headerContains(header, product)
+		bodyObserved := strings.Contains(bodyText, product)
+		if bodyObserved && headerObserved {
 			return &HoneypotSignal{Signal: "deception_fingerprint", Confidence: "high"}
 		}
+		knownProductObserved = knownProductObserved || headerObserved || bodyObserved
 	}
 	if isTextResponse(header.Get("Content-Type")) && containsSerializedArtifactLure(bodyText) {
+		if knownProductObserved {
+			return &HoneypotSignal{Signal: "interaction_trap", Confidence: "high"}
+		}
 		return &HoneypotSignal{Signal: "interaction_trap", Confidence: "medium"}
+	}
+	if knownProductObserved {
+		return &HoneypotSignal{Signal: "deception_fingerprint", Confidence: "medium"}
 	}
 	if inconsistentHTTPService(header, body) {
 		return &HoneypotSignal{Signal: "inconsistent_service", Confidence: "medium"}
@@ -384,16 +394,43 @@ func explicitlyDeclaresHoneypot(values []string) bool {
 	return false
 }
 
+func headerContains(header http.Header, marker string) bool {
+	for name, values := range header {
+		if strings.Contains(strings.ToLower(name), marker) {
+			return true
+		}
+		for _, value := range values {
+			if strings.Contains(strings.ToLower(value), marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 var knownHoneypotProducts = []string{
 	"adbhoney",
 	"artexpot",
+	"citrixhoneypot",
 	"conpot",
+	"cowrie",
 	"dionaea",
+	"elasticpot",
 	"elastichoney",
 	"glastopf",
 	"hfish",
 	"heralding",
+	"hellpot",
+	"honeyd",
+	"honeytrap",
 	"kippo",
+	"mailoney",
+	"medpot",
+	"opencanary",
+	"rdpy",
+	"sentrypeer",
+	"snare",
+	"sshpot",
 	"tanner",
 	"wordpot",
 }

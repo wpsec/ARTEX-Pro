@@ -4418,7 +4418,16 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	findings, err := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	findings, err = s.reportableTaskFindings(t, findings)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
@@ -4433,6 +4442,36 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(md))
+}
+
+func (s *Server) reportableTaskFindings(task *Task, findings []*db.Node) ([]*db.Node, error) {
+	if len(findings) == 0 || task == nil || s.m == nil || s.m.pg == nil {
+		return findings, nil
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		return nil, err
+	}
+	metadata, err := s.m.pg.FindingMetaByNodeID(taskID)
+	if err != nil {
+		return nil, err
+	}
+	reportable, err := s.m.pg.ReportableFindingNodeIDs(taskID)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]*db.Node, 0, len(findings))
+	for _, finding := range findings {
+		if _, known := metadata[finding.ID]; !known {
+			// 旧图节点没有独立 finding 行，不能根据资产归属猜测其端点。
+			filtered = append(filtered, finding)
+			continue
+		}
+		if _, allowed := reportable[finding.ID]; allowed {
+			filtered = append(filtered, finding)
+		}
+	}
+	return filtered, nil
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {

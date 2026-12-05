@@ -54,9 +54,9 @@ type findingTargetHoneypotQueryer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-// findingTargetHoneypotNotAvoidedSQL is used by report recovery and task metrics.
+// findingTargetHoneypotAvoidedSQL is used by report recovery and task metrics.
 // It compares JSON text instead of casting payload supplied by older deployments.
-const findingTargetHoneypotNotAvoidedSQL = `NOT EXISTS (
+const findingTargetHoneypotAvoidedSQL = `EXISTS (
 	SELECT 1
 	FROM task_target_honeypots risk
 	JOIN exploration_nodes node ON node.id=f.node_id
@@ -66,6 +66,8 @@ const findingTargetHoneypotNotAvoidedSQL = `NOT EXISTS (
 	  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
 	  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
 )`
+
+const findingTargetHoneypotNotAvoidedSQL = `NOT ` + findingTargetHoneypotAvoidedSQL
 
 func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
 	if taskID <= 0 || endpoint == nil {
@@ -123,4 +125,29 @@ func (d *DB) FindingTargetHoneypotAvoided(findingID int64) (bool, error) {
 		return false, fmt.Errorf("%w: finding_id 必须为正整数", ErrFindingTargetEndpointInvalid)
 	}
 	return findingTargetHoneypotAvoided(d, findingID)
+}
+
+// ReportableFindingNodeIDs returns findings that may appear in a task report.
+// Findings without endpoint provenance are deliberately handled by callers as
+// legacy records, because asset-only matching would hide unrelated services.
+func (d *DB) ReportableFindingNodeIDs(taskID int64) (map[int64]struct{}, error) {
+	result := map[int64]struct{}{}
+	if taskID <= 0 {
+		return result, nil
+	}
+	rows, err := d.Query(`SELECT f.node_id
+		FROM findings f
+		WHERE f.task_id=$1 AND f.node_id IS NOT NULL AND `+findingTargetHoneypotNotAvoidedSQL, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nodeID int64
+		if err := rows.Scan(&nodeID); err != nil {
+			return nil, err
+		}
+		result[nodeID] = struct{}{}
+	}
+	return result, rows.Err()
 }

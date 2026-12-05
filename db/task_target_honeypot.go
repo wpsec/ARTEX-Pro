@@ -238,6 +238,60 @@ func (d *DB) RecordTaskTargetHoneypot(input TaskTargetHoneypotInput) (*TaskTarge
 	return recordTaskTargetHoneypot(d, input)
 }
 
+// RecordTaskTargetHoneypotWithCorroboration serializes evaluation of one exact
+// endpoint so concurrent detector results cannot both miss an independent
+// medium-confidence signal already waiting to be recorded.
+func (d *DB) RecordTaskTargetHoneypotWithCorroboration(input TaskTargetHoneypotInput) (bool, error) {
+	input, err := normalizeTaskTargetHoneypotInput(input)
+	if err != nil {
+		return false, err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	scope := fmt.Sprintf("task-target-honeypot:%d:%d:%d:%s", input.TaskID, input.AssetID, input.Port, input.Scheme)
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, scope); err != nil {
+		return false, err
+	}
+	previous, err := scanTaskTargetHoneypot(tx.QueryRow(`
+		SELECT `+taskTargetHoneypotCols+`
+		FROM task_target_honeypots
+		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
+		FOR UPDATE`, input.TaskID, input.AssetID, input.Port, input.Scheme))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		previous = nil
+	}
+	corroborated := CorroboratesTaskTargetHoneypotSignal(previous, input)
+	if _, err := recordTaskTargetHoneypot(tx, input); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return corroborated, nil
+}
+
+// CorroboratesTaskTargetHoneypotSignal only accepts independent detector
+// classifications on the same exact endpoint. Metadata anomalies and repeated
+// signals remain reviewable rather than stopping useful task work.
+func CorroboratesTaskTargetHoneypotSignal(previous *TaskTargetHoneypot, current TaskTargetHoneypotInput) bool {
+	if previous == nil || previous.Port == nil || previous.Status != TaskTargetHoneypotStatusSuspected ||
+		previous.Confidence != "medium" || current.Source != "detector" || current.Confidence != "medium" {
+		return false
+	}
+	if previous.AssetID != current.AssetID || *previous.Port != current.Port || previous.Scheme != current.Scheme {
+		return false
+	}
+	return (previous.Signal == "deception_fingerprint" && current.Signal == "interaction_trap") ||
+		(previous.Signal == "interaction_trap" && current.Signal == "deception_fingerprint")
+}
+
 func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
 	risk, err := scanTaskTargetHoneypot(queryer.QueryRow(`
 		INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence, target_port, target_scheme)
