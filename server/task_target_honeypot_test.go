@@ -42,6 +42,19 @@ func TestCorroboratesTargetHoneypotSignal(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotReportResultReflectsControlPlaneOutcome(t *testing.T) {
+	result := targetHoneypotReportResult(&db.TaskTargetHoneypotIsolation{
+		Risk:             &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusAvoided},
+		AvoidanceApplied: true,
+	})
+	if result.Status != db.TaskTargetHoneypotStatusAvoided || !result.AutomaticAvoidanceApplied {
+		t.Fatalf("result=%+v", result)
+	}
+	if result := targetHoneypotReportResult(nil); result.Status != "" || result.AutomaticAvoidanceApplied {
+		t.Fatalf("nil result=%+v", result)
+	}
+}
+
 func TestTargetHoneypotReporterAvoidsOnlyCorroboratedEndpoint(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -75,21 +88,29 @@ func TestTargetHoneypotReporterAvoidsOnlyCorroboratedEndpoint(t *testing.T) {
 	if reporter == nil {
 		t.Fatal("expected target honeypot reporter")
 	}
-	if err := reporter(agent.TargetHoneypotSignal{
+	first, err := reporter(agent.TargetHoneypotSignal{
 		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9445, Scheme: "https",
 		Signal: "deception_fingerprint", Confidence: "medium",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if first.Status != db.TaskTargetHoneypotStatusSuspected || first.AutomaticAvoidanceApplied {
+		t.Fatalf("first medium result=%+v", first)
 	}
 	risks, err := m.pg.ListTaskTargetHoneypots(taskID)
 	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusSuspected {
 		t.Fatalf("first medium signal risks=%+v err=%v", risks, err)
 	}
-	if err := reporter(agent.TargetHoneypotSignal{
+	second, err := reporter(agent.TargetHoneypotSignal{
 		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9445, Scheme: "https",
 		Signal: "interaction_trap", Confidence: "medium",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if second.Status != db.TaskTargetHoneypotStatusAvoided || !second.AutomaticAvoidanceApplied {
+		t.Fatalf("corroborated medium result=%+v", second)
 	}
 	risks, err = m.pg.ListTaskTargetHoneypots(taskID)
 	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusAvoided {
@@ -135,10 +156,11 @@ func TestTargetHoneypotReporterAvoidsConcurrentCorroboratedEndpoint(t *testing.T
 		go func(signal string) {
 			defer workers.Done()
 			<-start
-			errs <- reporter(agent.TargetHoneypotSignal{
+			_, err := reporter(agent.TargetHoneypotSignal{
 				TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9447, Scheme: "https",
 				Signal: signal, Confidence: "medium",
 			})
+			errs <- err
 		}(signal)
 	}
 	close(start)

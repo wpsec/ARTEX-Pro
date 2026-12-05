@@ -43,7 +43,7 @@ func detectHTTPHoneypot(header http.Header, body []byte) *HoneypotSignal {
 		}
 		knownProductObserved = knownProductObserved || headerObserved || bodyObserved
 	}
-	if isTextResponse(header.Get("Content-Type")) && containsSerializedArtifactLure(bodyText) {
+	if isTextResponse(header.Get("Content-Type")) && (containsSerializedArtifactLure(bodyText) || containsHoneypotInteractionMarker(bodyText)) {
 		if knownProductObserved {
 			return &HoneypotSignal{Signal: "interaction_trap", Confidence: "high"}
 		}
@@ -378,6 +378,17 @@ func isTextResponse(contentType string) bool {
 func containsSerializedArtifactLure(body string) bool {
 	for _, marker := range []string{".pickle", ".pkl", ".joblib", "pickle.load(", "joblib.load("} {
 		if strings.Contains(body, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// These are fully qualified interaction endpoints, not generic words such as
+// "canary" or "hook", which occur in ordinary applications and documentation.
+func containsHoneypotInteractionMarker(body string) bool {
+	for _, marker := range []string{"beef.net", "canarytoken.org", "canarytokens.org"} {
+		if strings.Contains(body, "//"+marker) || strings.Contains(body, "."+marker) {
 			return true
 		}
 	}

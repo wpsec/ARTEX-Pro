@@ -30,8 +30,8 @@ type taskTargetHoneypotDTO struct {
 }
 
 // targetHoneypotSignalReporter records every Worker signal, but only turns a
-// clear high-confidence signal into a task-local service endpoint stop-loss.
-// It never pauses the whole task; uncertain signals stay visible for review.
+// clear high-confidence signal or two independent medium signals on the same
+// endpoint into a task-local stop-loss. It never pauses the whole task.
 func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotReporter {
 	if task == nil || !task.AntiHoneypotEnabled || s.m.pg == nil {
 		return nil
@@ -41,19 +41,19 @@ func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotRe
 		log.Printf("[target-honeypot] 无法为任务 %q 配置自动线索上报: %v", task.ID, err)
 		return nil
 	}
-	return func(signal agent.TargetHoneypotSignal) error {
+	return func(signal agent.TargetHoneypotSignal) (agent.TargetHoneypotReportResult, error) {
 		if signal.TaskID != taskID || signal.IntentID <= 0 || signal.AssetID <= 0 {
-			return errors.New("目标侧蜜罐线索上下文无效")
+			return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索上下文无效")
 		}
 		switch signal.Signal {
 		case "deception_fingerprint", "interaction_trap", "inconsistent_service":
 		default:
-			return errors.New("目标侧蜜罐线索分类无效")
+			return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索分类无效")
 		}
 		switch signal.Confidence {
 		case "low", "medium", "high":
 		default:
-			return errors.New("目标侧蜜罐线索置信度无效")
+			return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索置信度无效")
 		}
 		input := db.TaskTargetHoneypotInput{
 			TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
@@ -62,18 +62,28 @@ func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotRe
 			Source: "detector", Signal: signal.Signal, Confidence: signal.Confidence,
 		}
 		if agent.AutomaticTargetHoneypotAvoidanceApplies(input.Confidence) {
-			_, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_high_confidence_signal")
-			return avoidErr
+			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_high_confidence_signal")
+			return targetHoneypotReportResult(result), avoidErr
 		}
 		corroborated, recordErr := s.m.pg.RecordTaskTargetHoneypotWithCorroboration(input)
 		if recordErr != nil {
-			return recordErr
+			return agent.TargetHoneypotReportResult{}, recordErr
 		}
 		if corroborated {
-			_, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_independent_medium_signals")
-			return avoidErr
+			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_independent_medium_signals")
+			return targetHoneypotReportResult(result), avoidErr
 		}
-		return nil
+		return agent.TargetHoneypotReportResult{Status: db.TaskTargetHoneypotStatusSuspected}, nil
+	}
+}
+
+func targetHoneypotReportResult(result *db.TaskTargetHoneypotIsolation) agent.TargetHoneypotReportResult {
+	if result == nil || result.Risk == nil {
+		return agent.TargetHoneypotReportResult{}
+	}
+	return agent.TargetHoneypotReportResult{
+		Status:                    result.Risk.Status,
+		AutomaticAvoidanceApplied: result.AvoidanceApplied,
 	}
 }
 
@@ -113,11 +123,12 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 		if err != nil {
 			return err
 		}
-		return reportSignal(agent.TargetHoneypotSignal{
+		_, err = reportSignal(agent.TargetHoneypotSignal{
 			TaskID: taskID, IntentID: detection.IntentID, AssetID: assetID,
 			Port: port, Scheme: strings.ToLower(targetURL.Scheme),
 			Signal: detection.Signal, Confidence: detection.Confidence,
 		})
+		return err
 	}
 }
 

@@ -108,7 +108,9 @@ func TestWorkerToolsOnlyExposeTargetHoneypotReporterWhenWired(t *testing.T) {
 	if containsWorkerTool(toolNames(tools.WorkerTools()), "report_target_honeypot_signal") {
 		t.Fatal("worker without reporter must not expose target honeypot signal tool")
 	}
-	tools.SetTargetHoneypotReporter(func(TargetHoneypotSignal) error { return nil })
+	tools.SetTargetHoneypotReporter(func(TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
+		return TargetHoneypotReportResult{Status: "suspected"}, nil
+	})
 	if !containsWorkerTool(toolNames(tools.WorkerTools()), "report_target_honeypot_signal") {
 		t.Fatal("worker with reporter must expose target honeypot signal tool")
 	}

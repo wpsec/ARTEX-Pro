@@ -47,12 +47,12 @@ func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (target
 
 // reportTargetHoneypotSignal lets a worker submit a bounded, reviewable clue.
 // It deliberately excludes free text so a target cannot inject its content into
-// the operator view. Only a clear high-confidence signal stops this endpoint; lower
-// confidence signals remain reports for the operator to decide.
+// the operator view. The control plane may corroborate independent medium signals
+// for the same exact endpoint, but the Worker never chooses containment scope.
 func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
-		"登记一个具体服务端点的疑似蜜罐线索。仅在出现诱饵指纹、交互陷阱或服务行为矛盾时调用；WAF、限流、普通错误页和其他正常防护产品均不是蜜罐证据。必须填写确认的端口和协议，不得猜测；协议使用 http、https 或 tcp。high 表示明确结论，系统只规避该服务端点；medium/low 仅上报操作员复核。同一主机上的其他服务不会因此停止。",
+		"登记一个具体服务端点的疑似蜜罐线索。仅在出现诱饵指纹、交互陷阱或服务行为矛盾时调用；WAF、限流、普通错误页和其他正常防护产品均不是蜜罐证据。必须填写确认的端口和协议，不得猜测；协议使用 http、https 或 tcp。high 表示明确结论，系统只规避该服务端点；单个 medium/low 仅上报操作员复核，但同一端点的独立 medium 线索可能触发规避。回包以控制面的实际裁决为准。同一主机上的其他服务不会因此停止。",
 		obj(map[string]any{
 			"asset_id":   idp("当前意图锚定的目标资产 id"),
 			"port":       intp("确认线索发生的目标服务端口"),
@@ -72,25 +72,21 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			if err := t.targetHoneypotReporter(TargetHoneypotSignal{
+			outcome, err := t.targetHoneypotReporter(TargetHoneypotSignal{
 				TaskID: t.taskID, IntentID: t.ownerNode, AssetID: input.AssetID,
 				Port: *input.Port, Scheme: input.Scheme,
 				Signal: input.Signal, Confidence: input.Confidence,
-			}); err != nil {
+			})
+			if err != nil {
 				return actool.Errorf(err.Error()), nil
-			}
-			automaticAvoidance := AutomaticTargetHoneypotAvoidanceApplies(input.Confidence)
-			status := "suspected"
-			if automaticAvoidance {
-				status = "avoided"
 			}
 			return jsonResult(map[string]any{
 				"asset_id":                    input.AssetID,
 				"port":                        *input.Port,
 				"scheme":                      input.Scheme,
-				"status":                      status,
-				"operator_review_required":    !automaticAvoidance,
-				"automatic_avoidance_applied": automaticAvoidance,
+				"status":                      outcome.Status,
+				"operator_review_required":    outcome.Status != "avoided" && outcome.Status != "isolated",
+				"automatic_avoidance_applied": outcome.AutomaticAvoidanceApplied,
 			})
 		},
 	)

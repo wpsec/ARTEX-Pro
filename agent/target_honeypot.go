@@ -34,18 +34,26 @@ type TargetHoneypotHTTPDetection struct {
 	Confidence string
 }
 
-// AutomaticTargetHoneypotAvoidanceApplies keeps automatic containment limited
-// to clear classifier results. Lower-confidence signals remain reviewable
-// reports so normal target defenses cannot stop a task by themselves.
+// AutomaticTargetHoneypotAvoidanceApplies keeps one classifier result from
+// containing a target unless it is clear. Independent medium signals may still
+// be corroborated by the control plane for the same exact endpoint.
 func AutomaticTargetHoneypotAvoidanceApplies(confidence string) bool {
 	return confidence == "high"
+}
+
+// TargetHoneypotReportResult is the control-plane outcome returned to a Worker.
+// It lets the Worker stop trying an endpoint that became avoided through
+// corroborating signals without giving it authority to broaden or lift a rule.
+type TargetHoneypotReportResult struct {
+	Status                    string
+	AutomaticAvoidanceApplied bool
 }
 
 // TargetHoneypotReporter accepts only fixed target-side classifications. The
 // control plane blocks a clear service endpoint locally, while uncertain signals
 // are only reported for review; the Worker cannot expand scope, confirm isolation,
 // or resume work.
-type TargetHoneypotReporter func(TargetHoneypotSignal) error
+type TargetHoneypotReporter func(TargetHoneypotSignal) (TargetHoneypotReportResult, error)
 
 // TargetHoneypotHTTPDetectionReporter lets the control plane resolve a
 // Runner-side result to an already anchored task asset before containment.

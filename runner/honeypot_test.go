@@ -112,6 +112,25 @@ func TestDetectHTTPHoneypotReportsSerializedArtifactsForReview(t *testing.T) {
 	}
 }
 
+func TestDetectHTTPHoneypotReportsQualifiedInteractionEndpointsForReview(t *testing.T) {
+	for _, body := range []string{
+		`<script src="https://example.beef.net/hook.js"></script>`,
+		`<img src="https://canarytokens.org/generate">`,
+		`<a href="https://canarytoken.org/track">open</a>`,
+	} {
+		got := detectHTTPHoneypot(http.Header{"Content-Type": []string{"text/html"}}, []byte(body))
+		if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
+			t.Fatalf("qualified interaction endpoint signal=%+v", got)
+		}
+	}
+	if got := detectHTTPHoneypot(http.Header{"Content-Type": []string{"text/html"}}, []byte(`<script src="/hook.js"></script>`)); got != nil {
+		t.Fatalf("generic hook path must not trigger: %+v", got)
+	}
+	if got := detectHTTPHoneypot(http.Header{"Content-Type": []string{"text/html"}}, []byte(`notbeef.net`)); got != nil {
+		t.Fatalf("lookalike domain text must not trigger: %+v", got)
+	}
+}
+
 func TestDetectHTTPHoneypotForURLFindsExecutablePickleLureWithoutExecutingIt(t *testing.T) {
 	t.Parallel()
 	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
