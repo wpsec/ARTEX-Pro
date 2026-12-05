@@ -390,6 +390,12 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		if ev.FindingID != nil {
 			avoided, err := findingTargetHoneypotAvoided(tx, *ev.FindingID)
 			if err != nil {
+				if errors.Is(err, ErrFindingTargetEndpointInvalid) {
+					// 无法验证来源的历史漏洞不能当作普通漏洞外发；同时完成该事件，
+					// 以免一条损坏记录阻塞同批其他通知。
+					log.Printf("[notify] 漏洞 %d 目标端点不可验证，已取消漏洞通知: %v", *ev.FindingID, err)
+					continue
+				}
 				// 蜜罐状态是漏洞通知的安全门。数据库短暂故障时保留事件等待下轮
 				// 重试，绝不能把“未知”降级成可发送。
 				return 0, 0, fmt.Errorf("检查漏洞 %d 的蜜罐规避状态: %w", *ev.FindingID, err)

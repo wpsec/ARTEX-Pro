@@ -98,7 +98,7 @@ func findingTargetEndpointForFinding(queryer findingTargetHoneypotQueryer, findi
 		TargetEndpoint *FindingTargetEndpoint `json:"target_endpoint"`
 	}
 	if err := json.Unmarshal(payload, &data); err != nil {
-		return 0, nil, fmt.Errorf("解析漏洞目标端点: %w", err)
+		return 0, nil, fmt.Errorf("%w: 解析漏洞目标端点: %v", ErrFindingTargetEndpointInvalid, err)
 	}
 	endpoint, err := normalizeFindingTargetEndpoint(data.TargetEndpoint)
 	if err != nil {

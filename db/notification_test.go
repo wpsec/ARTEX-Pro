@@ -424,6 +424,45 @@ func TestNotificationSuppressesAvoidedTargetFinding(t *testing.T) {
 	if deliveries != 0 {
 		t.Fatalf("已规避蜜罐的漏洞不应生成投递，得到 %d 条", deliveries)
 	}
+
+	// 历史损坏的目标端点既不能被当作普通漏洞外发，也不能阻塞同批后续事件。
+	invalid := record(20443)
+	if _, err := d.ExecContext(ctx, `UPDATE exploration_nodes
+	SET payload=jsonb_set(payload, '{target_endpoint,asset_id}', '"invalid"', false)
+	WHERE id=$1`, invalid.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	valid := record(21443)
+	var invalidEventID, validEventID int64
+	if err := d.QueryRowContext(ctx, `SELECT id FROM notification_events WHERE finding_id=$1`, invalid.FindingID).Scan(&invalidEventID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT id FROM notification_events WHERE finding_id=$1`, valid.FindingID).Scan(&validEventID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	for _, eventID := range []int64{invalidEventID, validEventID} {
+		if err := d.QueryRowContext(ctx, `SELECT fanned_out FROM notification_events WHERE id=$1`, eventID).Scan(&fanned); err != nil {
+			t.Fatal(err)
+		}
+		if !fanned {
+			t.Fatalf("损坏端点同批事件必须完成分派标记 event=%d", eventID)
+		}
+	}
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1`, invalidEventID).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 0 {
+		t.Fatalf("损坏端点的漏洞不应生成投递，得到 %d 条", deliveries)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1`, validEventID).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 1 {
+		t.Fatalf("同批有效漏洞应继续生成投递，得到 %d 条", deliveries)
+	}
 }
 
 func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
