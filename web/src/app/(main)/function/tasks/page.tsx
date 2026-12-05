@@ -1721,6 +1721,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [total, setTotal] = React.useState(0);
   const [selected, setSelected] = React.useState<Set<number>>(() => new Set());
   const [loading, setLoading] = React.useState(true);
+  const [polling, setPolling] = React.useState(false);
   const pendingRestoreIDs = React.useRef(new Set<number>());
 
   const load = React.useCallback(async () => {
@@ -1742,6 +1743,10 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
         let restored = false;
         states.forEach((state, index) => {
+          if (state.status === "fulfilled") {
+            if (!ARCHIVE_PROCESSING_STATES.has(state.value.state)) pendingRestoreIDs.current.delete(pending[index]);
+            return;
+          }
           if (state.status !== "rejected" || !(state.reason instanceof Error)) return;
           if (!state.reason.message.includes("归档不存在")) return;
           pendingRestoreIDs.current.delete(pending[index]);
@@ -1749,6 +1754,9 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         });
         if (restored) onChanged();
       }
+      setPolling(
+        pendingRestoreIDs.current.size > 0 || result.items.some((archive) => ARCHIVE_PROCESSING_STATES.has(archive.state)),
+      );
     } catch (error) {
       toast.error(`读取归档列表失败：${(error as Error).message}`);
     } finally {
@@ -1758,9 +1766,14 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   React.useEffect(() => {
     void load();
+  }, [load]);
+
+  // 稳定归档不会自行变化；只在后台操作仍在推进时刷新，避免空闲页每两秒重渲染整张表。
+  React.useEffect(() => {
+    if (!polling) return;
     const timer = setInterval(() => void load(), 2_000);
     return () => clearInterval(timer);
-  }, [load]);
+  }, [load, polling]);
 
   const selectable = React.useMemo(
     () => archives.filter((archive) => !ARCHIVE_PROCESSING_STATES.has(archive.state)),
@@ -1781,6 +1794,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   const afterAction = React.useCallback(() => {
     setSelected(new Set());
+    setPolling(true);
     void load();
     onChanged();
   }, [load, onChanged]);
