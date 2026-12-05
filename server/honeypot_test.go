@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/agent"
@@ -103,6 +105,88 @@ func TestAvoidTaskTargetHoneypotCreatesAndFansOutTaskNotification(t *testing.T) 
 	}
 	if deliveries != 1 {
 		t.Fatalf("自动规避应创建一条蜜罐告警投递，得到 %d 条", deliveries)
+	}
+}
+
+func TestTaskSecurityAndHoneypotCollectionsArePaged(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	taskRow, err := pg.CreateTaskWithOptions("任务集合分页测试", "验证安全事件与蜜罐记录分页", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(taskRow.ID) })
+	assetID, err := pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://127.0.0.1:18444", TaskID: taskRow.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, detail := range []string{
+		"category=scope/host=fixture.local/port=443",
+		"category=intercept/host=fixture.local/port=443",
+		"category=protected_destination/host=fixture.local/port=443",
+	} {
+		if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
+			TaskID: taskRow.ID, Source: "sandbox_egress", EventType: "sandbox_egress_denied", Severity: "warning", Detail: detail,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
+		TaskID: taskRow.ID, Source: "target_asset", EventType: "target_honeypot_avoided", Severity: "warning", Detail: "classification=fixture",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []int{18444, 19444} {
+		if _, err := pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+			TaskID: taskRow.ID, AssetID: assetID, Port: port, Scheme: "https",
+			Source: "detector", Signal: "inconsistent_service", Confidence: "medium",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := taskFromPG(taskRow, nil, nil)
+	s := &Server{m: &Manager{pg: pg, assets: pg.Assets(), tasks: map[string]*Task{task.ID: task}}}
+
+	securityReq := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/security-events?page=1&size=1&environment_only=true", nil)
+	securityReq.SetPathValue("id", task.ID)
+	securityRes := httptest.NewRecorder()
+	s.taskSecurityEvents(securityRes, securityReq)
+	if securityRes.Code != http.StatusOK {
+		t.Fatalf("安全事件分页 status=%d body=%s", securityRes.Code, securityRes.Body.String())
+	}
+	var securityPage struct {
+		Events []db.TaskSecurityEvent `json:"events"`
+		Page   int                    `json:"page"`
+		Size   int                    `json:"size"`
+		Total  int64                  `json:"total"`
+	}
+	if err := json.NewDecoder(securityRes.Body).Decode(&securityPage); err != nil {
+		t.Fatal(err)
+	}
+	if securityPage.Page != 1 || securityPage.Size != 1 || securityPage.Total != 3 || len(securityPage.Events) != 1 {
+		t.Fatalf("安全事件分页=%+v，期望 page=1 size=1 total=3 events=1", securityPage)
+	}
+
+	honeypotReq := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/target-honeypots?page=1&size=1", nil)
+	honeypotReq.SetPathValue("id", task.ID)
+	honeypotRes := httptest.NewRecorder()
+	s.taskTargetHoneypots(honeypotRes, honeypotReq)
+	if honeypotRes.Code != http.StatusOK {
+		t.Fatalf("蜜罐记录分页 status=%d body=%s", honeypotRes.Code, honeypotRes.Body.String())
+	}
+	var honeypotPage struct {
+		Items []db.TaskTargetHoneypot `json:"items"`
+		Page  int                     `json:"page"`
+		Size  int                     `json:"size"`
+		Total int64                   `json:"total"`
+	}
+	if err := json.NewDecoder(honeypotRes.Body).Decode(&honeypotPage); err != nil {
+		t.Fatal(err)
+	}
+	if honeypotPage.Page != 1 || honeypotPage.Size != 1 || honeypotPage.Total != 2 || len(honeypotPage.Items) != 1 {
+		t.Fatalf("蜜罐记录分页=%+v，期望 page=1 size=1 total=2 items=1", honeypotPage)
+	}
+	if honeypotPage.Items[0].TaskID != taskRow.ID {
+		t.Fatalf("蜜罐记录任务 id=%d，期望 %d", honeypotPage.Items[0].TaskID, taskRow.ID)
 	}
 }
 
