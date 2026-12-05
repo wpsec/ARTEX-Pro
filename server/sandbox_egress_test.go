@@ -88,6 +88,26 @@ func TestSandboxEgressIntentServiceRestrictsExplicitProfiles(t *testing.T) {
 	}
 }
 
+func TestSandboxEgressRuntimeInfrastructureRequiresUnboundHTTPSRegistry(t *testing.T) {
+	t.Parallel()
+	request := sandbox.EgressPolicyRequest{Host: "pypi.org", Port: 443, Scheme: "https"}
+	if !sandboxEgressRuntimeInfrastructureAllowed(request, false) {
+		t.Fatal("unbound PyPI dependency request was not recognized")
+	}
+	request.IntentID = 9
+	if sandboxEgressRuntimeInfrastructureAllowed(request, false) {
+		t.Fatal("bound intent bypassed task scope through runtime infrastructure")
+	}
+	request.IntentID = 0
+	if sandboxEgressRuntimeInfrastructureAllowed(request, true) {
+		t.Fatal("explicit service profile bypassed through runtime infrastructure")
+	}
+	request.Host = "pypi.org.example.test"
+	if sandboxEgressRuntimeInfrastructureAllowed(request, false) {
+		t.Fatal("lookalike authority bypassed task scope through runtime infrastructure")
+	}
+}
+
 func TestSandboxEgressPolicyRouteIsExact(t *testing.T) {
 	t.Parallel()
 	if !sandboxEgressPolicyRoute("/api/internal/sandbox-egress/authorize") {

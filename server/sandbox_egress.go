@@ -125,10 +125,14 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if !allowed {
+	runtimeInfrastructure := !allowed && sandboxEgressRuntimeInfrastructureAllowed(request, serviceRestricted)
+	if !allowed && !runtimeInfrastructure {
 		s.writeSandboxEgressDenied(request.TaskID, "scope", request.Host, request.Port)
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "未命中任务授权范围"})
 		return
+	}
+	if runtimeInfrastructure {
+		reason = "受控工具链基础设施"
 	}
 	globalBlock, err := s.m.Assets().ListAssetInterceptRules()
 	if err != nil {
@@ -167,8 +171,14 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
 	writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{
 		Allowed: true, Reason: reason,
-		DetectHoneypot: taskFound && task.AntiHoneypotEnabled,
+		DetectHoneypot: !runtimeInfrastructure && taskFound && task.AntiHoneypotEnabled,
 	})
+}
+
+// sandboxEgressRuntimeInfrastructureAllowed only applies to connections that
+// have no bound execution intent. Explicit service profiles stay task-scoped.
+func sandboxEgressRuntimeInfrastructureAllowed(request sandbox.EgressPolicyRequest, serviceRestricted bool) bool {
+	return request.IntentID == 0 && !serviceRestricted && sandbox.IsTrustedRuntimeInfrastructureDestination(request.Host, request.Port, request.Scheme)
 }
 
 // sandboxEgressApprovedService resolves a capability-bound intent locally. It

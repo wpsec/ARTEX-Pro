@@ -39,6 +39,22 @@ func TestTaskServiceAllowlistUsesExplicitExecutionMode(t *testing.T) {
 	}
 }
 
+func TestTaskEgressRuntimeInfrastructureRequiresUnscopedDependency(t *testing.T) {
+	t.Parallel()
+	if !taskEgressRuntimeInfrastructureAllowed(false, false, "pypi.org", 443, "https") {
+		t.Fatal("unscoped PyPI dependency was not recognized")
+	}
+	if taskEgressRuntimeInfrastructureAllowed(true, false, "pypi.org", 443, "https") {
+		t.Fatal("authorized task target was relabeled as runtime infrastructure")
+	}
+	if taskEgressRuntimeInfrastructureAllowed(false, true, "pypi.org", 443, "https") {
+		t.Fatal("explicit service profile bypassed through runtime infrastructure")
+	}
+	if taskEgressRuntimeInfrastructureAllowed(false, false, "pypi.org.example.test", 443, "https") {
+		t.Fatal("lookalike authority bypassed task scope through runtime infrastructure")
+	}
+}
+
 func TestApprovedServiceForNoSNIAcceptsExactEndpointOnly(t *testing.T) {
 	proxy := &taskEgressProxy{
 		restrictServices: true,

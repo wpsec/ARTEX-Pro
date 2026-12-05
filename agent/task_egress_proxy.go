@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
 const (
@@ -118,7 +119,8 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 				return errors.New("service connection address authorization could not be checked")
 			}
 		}
-		if !authorized {
+		runtimeInfrastructure := taskEgressRuntimeInfrastructureAllowed(authorized, restrictServices, host, port, scheme)
+		if !authorized && !runtimeInfrastructure {
 			return errors.New(reason)
 		}
 		globalBlock, err := assets.ListAssetInterceptRules()
@@ -164,6 +166,12 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 		return nil
 	}
 	return startTaskEgressProxy(ctx, upstream, allow, onDenied, services, restrictServices)
+}
+
+// taskEgressRuntimeInfrastructureAllowed preserves explicit service profiles
+// while allowing the Worker to obtain its own dependencies from fixed sources.
+func taskEgressRuntimeInfrastructureAllowed(authorized, restrictServices bool, host string, port int, scheme string) bool {
+	return !authorized && !restrictServices && sandbox.IsTrustedRuntimeInfrastructureDestination(host, port, scheme)
 }
 
 func taskServiceAllowlist(intent *db.Node) (map[string]approvedTaskService, bool) {
