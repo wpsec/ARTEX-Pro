@@ -104,31 +104,30 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 		log.Printf("[target-honeypot] 无法为任务 %q 配置 Runner HTTP 检测: %v", task.ID, err)
 		return nil
 	}
-	return func(detection agent.TargetHoneypotHTTPDetection) error {
+	return func(detection agent.TargetHoneypotHTTPDetection) (agent.TargetHoneypotReportResult, error) {
 		if detection.TaskID != taskID || detection.IntentID <= 0 {
-			return errors.New("Runner HTTP 蜜罐检测上下文无效")
+			return agent.TargetHoneypotReportResult{}, errors.New("Runner HTTP 蜜罐检测上下文无效")
 		}
 		assetID, matched, err := s.m.Assets().MatchIntentTargetURL(taskID, detection.IntentID, detection.TargetURL)
 		if err != nil {
-			return err
+			return agent.TargetHoneypotReportResult{}, err
 		}
 		if !matched {
-			return errors.New("Runner HTTP 蜜罐信号未匹配到当前 Intent 已锚定资产")
+			return agent.TargetHoneypotReportResult{}, errors.New("Runner HTTP 蜜罐信号未匹配到当前 Intent 已锚定资产")
 		}
 		port, err := targetHoneypotPort(detection.TargetURL)
 		if err != nil {
-			return err
+			return agent.TargetHoneypotReportResult{}, err
 		}
 		targetURL, err := url.Parse(detection.TargetURL)
 		if err != nil {
-			return err
+			return agent.TargetHoneypotReportResult{}, err
 		}
-		_, err = reportSignal(agent.TargetHoneypotSignal{
+		return reportSignal(agent.TargetHoneypotSignal{
 			TaskID: taskID, IntentID: detection.IntentID, AssetID: assetID,
 			Port: port, Scheme: strings.ToLower(targetURL.Scheme),
 			Signal: detection.Signal, Confidence: detection.Confidence,
 		})
-		return err
 	}
 }
 

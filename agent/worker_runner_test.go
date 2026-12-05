@@ -248,13 +248,17 @@ func TestRemoteRunnerReportsHTTPHoneypotDetection(t *testing.T) {
 	detections := make(chan TargetHoneypotHTTPDetection, 1)
 	run := WorkerCommandRun{
 		TaskID: 12, IntentID: 34,
-		TargetHoneypotDetectionReporter: func(detection TargetHoneypotHTTPDetection) error {
+		TargetHoneypotDetectionReporter: func(detection TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error) {
 			detections <- detection
-			return nil
+			return TargetHoneypotReportResult{Status: "avoided", AutomaticAvoidanceApplied: true}, nil
 		},
 	}
-	if _, err := remote.ExecuteHTTP(context.Background(), run, runnerpkg.HTTPRequest{Method: http.MethodGet, URL: target.URL}); err != nil {
+	response, err := remote.ExecuteHTTP(context.Background(), run, runnerpkg.HTTPRequest{Method: http.MethodGet, URL: target.URL})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !response.HoneypotAvoided {
+		t.Fatal("remote Runner did not preserve the control-plane avoidance outcome")
 	}
 	select {
 	case detection := <-detections:
@@ -263,6 +267,58 @@ func TestRemoteRunnerReportsHTTPHoneypotDetection(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("remote Runner did not report the HTTP honeypot detection")
+	}
+}
+
+func TestRemoteRunnerReportsCorroboratingHTTPHoneypotSignals(t *testing.T) {
+	base := t.TempDir()
+	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := runnerpkg.NewServer(runnerpkg.ServerConfig{PublicKeyPath: filepath.Join(base, "public", "runner.pub"), Workspace: filepath.Join(base, "workspace")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerServer := httptest.NewServer(handler)
+	defer runnerServer.Close()
+	client, err := runnerpkg.NewClient(runnerServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Set("Server", "JSP3/2.0.14")
+		w.Header().Set("X-HFish", "enabled")
+		w.Header().Set("Ohc-Cache-Hit", "sample")
+		w.Header().Set("Content-Md5", "invalid-digest")
+		_, _ = w.Write([]byte("<title>Apache Tomcat/8.5.15</title>"))
+	}))
+	defer target.Close()
+
+	var detections []TargetHoneypotHTTPDetection
+	response, err := remote.ExecuteHTTP(context.Background(), WorkerCommandRun{
+		TaskID: 12, IntentID: 34,
+		TargetHoneypotDetectionReporter: func(detection TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error) {
+			detections = append(detections, detection)
+			if len(detections) == 2 {
+				return TargetHoneypotReportResult{Status: "avoided", AutomaticAvoidanceApplied: true}, nil
+			}
+			return TargetHoneypotReportResult{Status: "suspected"}, nil
+		},
+	}, runnerpkg.HTTPRequest{Method: http.MethodGet, URL: target.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !response.HoneypotAvoided {
+		t.Fatal("corroborated signals did not preserve endpoint avoidance")
+	}
+	if len(detections) != 2 || detections[0].Signal != "deception_fingerprint" || detections[1].Signal != "inconsistent_service" {
+		t.Fatalf("detections=%+v, want ordered corroborating classifications", detections)
 	}
 }
 
@@ -294,8 +350,8 @@ func TestRemoteRunnerWithholdsHoneypotResponseWhenReportingFails(t *testing.T) {
 
 	response, err := remote.ExecuteHTTP(context.Background(), WorkerCommandRun{
 		TaskID: 12, IntentID: 34,
-		TargetHoneypotDetectionReporter: func(TargetHoneypotHTTPDetection) error {
-			return errors.New("test report failure")
+		TargetHoneypotDetectionReporter: func(TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error) {
+			return TargetHoneypotReportResult{}, errors.New("test report failure")
 		},
 	}, runnerpkg.HTTPRequest{Method: http.MethodGet, URL: target.URL})
 	if err == nil {

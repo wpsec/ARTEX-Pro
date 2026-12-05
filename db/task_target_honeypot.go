@@ -277,9 +277,9 @@ func (d *DB) RecordTaskTargetHoneypotWithCorroboration(input TaskTargetHoneypotI
 	return corroborated, nil
 }
 
-// CorroboratesTaskTargetHoneypotSignal only accepts independent detector
-// classifications on the same exact endpoint. Metadata anomalies and repeated
-// signals remain reviewable rather than stopping useful task work.
+// CorroboratesTaskTargetHoneypotSignal accepts only a product fingerprint paired
+// with an independent trap or service inconsistency on the same endpoint.
+// Repeated metadata anomalies and trap-plus-anomaly pairs remain reviewable.
 func CorroboratesTaskTargetHoneypotSignal(previous *TaskTargetHoneypot, current TaskTargetHoneypotInput) bool {
 	if previous == nil || previous.Port == nil || previous.Status != TaskTargetHoneypotStatusSuspected ||
 		previous.Confidence != "medium" || current.Source != "detector" || current.Confidence != "medium" {
@@ -288,8 +288,8 @@ func CorroboratesTaskTargetHoneypotSignal(previous *TaskTargetHoneypot, current 
 	if previous.AssetID != current.AssetID || *previous.Port != current.Port || previous.Scheme != current.Scheme {
 		return false
 	}
-	return (previous.Signal == "deception_fingerprint" && current.Signal == "interaction_trap") ||
-		(previous.Signal == "interaction_trap" && current.Signal == "deception_fingerprint")
+	return (previous.Signal == "deception_fingerprint" && (current.Signal == "interaction_trap" || current.Signal == "inconsistent_service")) ||
+		(current.Signal == "deception_fingerprint" && (previous.Signal == "interaction_trap" || previous.Signal == "inconsistent_service"))
 }
 
 func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {

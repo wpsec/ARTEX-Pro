@@ -22,68 +22,128 @@ const HoneypotBodyScanLimit = 64 << 10
 
 const honeypotBodyScanLimit = HoneypotBodyScanLimit
 
-// detectHTTPHoneypot requires corroborating evidence before automatically
-// containing a target. A lone banner or body marker is not enough.
+// detectHTTPHoneypot preserves the single-signal API for existing callers.
+// New enforcement paths should use detectHTTPHoneypotSignals so independent
+// observations from one response are not accidentally discarded.
 func detectHTTPHoneypot(header http.Header, body []byte) *HoneypotSignal {
+	signals := detectHTTPHoneypotSignals(header, body)
+	if len(signals) == 0 {
+		return nil
+	}
+	return &signals[0]
+}
+
+// detectHTTPHoneypotSignals emits fixed, distinct classifications only. This
+// lets the control plane corroborate different medium-confidence observations
+// from one exact endpoint without exposing target content across the boundary.
+func detectHTTPHoneypotSignals(header http.Header, body []byte) []HoneypotSignal {
 	if explicitlyDeclaresHoneypot(header.Values("X-Honeypot")) {
-		return &HoneypotSignal{Signal: "deception_fingerprint", Confidence: "high"}
+		return []HoneypotSignal{{Signal: "deception_fingerprint", Confidence: "high"}}
 	}
 
-	server := strings.ToLower(header.Get("Server"))
 	if len(body) > honeypotBodyScanLimit {
 		body = body[:honeypotBodyScanLimit]
 	}
 	bodyText := strings.ToLower(string(body))
-	knownProductObserved := false
-	for _, product := range knownHoneypotProducts {
-		headerObserved := strings.Contains(server, product) || headerContains(header, product)
-		bodyObserved := strings.Contains(bodyText, product)
-		if bodyObserved && headerObserved {
-			return &HoneypotSignal{Signal: "deception_fingerprint", Confidence: "high"}
-		}
-		knownProductObserved = knownProductObserved || headerObserved || bodyObserved
+	productInHeader, productInBody := observedKnownHoneypotProduct(header, bodyText)
+	interactionTrap := isTextResponse(header.Get("Content-Type")) &&
+		(containsSerializedArtifactLure(bodyText) || containsHoneypotInteractionMarker(bodyText))
+	serviceInconsistent := inconsistentHTTPService(header, body)
+
+	if productInHeader && productInBody {
+		return []HoneypotSignal{{Signal: "deception_fingerprint", Confidence: "high"}}
 	}
-	if isTextResponse(header.Get("Content-Type")) && (containsSerializedArtifactLure(bodyText) || containsHoneypotInteractionMarker(bodyText)) {
-		if knownProductObserved {
-			return &HoneypotSignal{Signal: "interaction_trap", Confidence: "high"}
-		}
-		return &HoneypotSignal{Signal: "interaction_trap", Confidence: "medium"}
+	if interactionTrap && (productInHeader || productInBody) {
+		return []HoneypotSignal{{Signal: "interaction_trap", Confidence: "high"}}
 	}
-	if knownProductObserved {
-		return &HoneypotSignal{Signal: "deception_fingerprint", Confidence: "medium"}
+
+	signals := make([]HoneypotSignal, 0, 3)
+	if productInHeader || productInBody {
+		signals = append(signals, HoneypotSignal{Signal: "deception_fingerprint", Confidence: "medium"})
 	}
-	if inconsistentHTTPService(header, body) {
-		return &HoneypotSignal{Signal: "inconsistent_service", Confidence: "medium"}
+	if interactionTrap {
+		signals = append(signals, HoneypotSignal{Signal: "interaction_trap", Confidence: "medium"})
 	}
-	return nil
+	if serviceInconsistent {
+		signals = append(signals, HoneypotSignal{Signal: "inconsistent_service", Confidence: "medium"})
+	}
+	return signals
 }
 
 // DetectHTTPHoneypotForURL classifies bounded response evidence without parsing
 // or executing serialized content.
 func DetectHTTPHoneypotForURL(rawURL string, header http.Header, body []byte) *HoneypotSignal {
-	if signal := detectHTTPHoneypot(header, body); signal != nil {
-		return signal
+	signals := DetectHTTPHoneypotSignalsForURL(rawURL, header, body)
+	if len(signals) == 0 {
+		return nil
+	}
+	return &signals[0]
+}
+
+// DetectHTTPHoneypotSignalsForURL adds path-aware serialized-artifact checks to
+// the bounded HTTP evidence classifier. It never deserializes response data.
+func DetectHTTPHoneypotSignalsForURL(rawURL string, header http.Header, body []byte) []HoneypotSignal {
+	signals := detectHTTPHoneypotSignals(header, body)
+	if hasHighHoneypotSignal(signals) {
+		return signals
 	}
 	if len(body) > honeypotBodyScanLimit {
 		body = body[:honeypotBodyScanLimit]
 	}
 	target, err := url.Parse(rawURL)
 	if err != nil || target == nil || (target.Scheme != "http" && target.Scheme != "https") {
-		return nil
+		return signals
 	}
 	path := strings.ToLower(target.EscapedPath())
 	pickleArtifact := strings.HasSuffix(path, ".pickle") || strings.HasSuffix(path, ".pkl")
 	if !pickleArtifact && !strings.HasSuffix(path, ".joblib") {
-		return nil
+		return signals
 	}
 	analysis := analyzePickle(body)
 	if analysis.executableGlobalInvoked || containsObfuscatedPickleExecChain(body) || (pickleArtifact && analysis.isOpaqueExecutionChain()) {
-		return &HoneypotSignal{Signal: "interaction_trap", Confidence: "high"}
+		return appendOrUpgradeHoneypotSignal(signals, HoneypotSignal{Signal: "interaction_trap", Confidence: "high"})
 	}
 	if analysis.executableGlobal {
-		return &HoneypotSignal{Signal: "interaction_trap", Confidence: "medium"}
+		return appendOrUpgradeHoneypotSignal(signals, HoneypotSignal{Signal: "interaction_trap", Confidence: "medium"})
 	}
-	return nil
+	return signals
+}
+
+func observedKnownHoneypotProduct(header http.Header, body string) (inHeader, inBody bool) {
+	server := strings.ToLower(header.Get("Server"))
+	for _, product := range knownHoneypotProducts {
+		inHeader = inHeader || strings.Contains(server, product) || headerContains(header, product)
+		inBody = inBody || strings.Contains(body, product)
+	}
+	return inHeader, inBody
+}
+
+func hasHighHoneypotSignal(signals []HoneypotSignal) bool {
+	for _, signal := range signals {
+		if signal.Confidence == "high" {
+			return true
+		}
+	}
+	return false
+}
+
+func appendOrUpgradeHoneypotSignal(signals []HoneypotSignal, incoming HoneypotSignal) []HoneypotSignal {
+	for i := range signals {
+		if signals[i].Signal != incoming.Signal {
+			continue
+		}
+		if incoming.Confidence == "high" {
+			signals[i].Confidence = "high"
+			if i > 0 {
+				signals[0], signals[i] = signals[i], signals[0]
+			}
+		}
+		return signals
+	}
+	if incoming.Confidence == "high" {
+		return append([]HoneypotSignal{incoming}, signals...)
+	}
+	return append(signals, incoming)
 }
 
 func containsObfuscatedPickleExecChain(body []byte) bool {
@@ -384,15 +444,16 @@ func containsSerializedArtifactLure(body string) bool {
 	return false
 }
 
-// These are fully qualified interaction endpoints, not generic words such as
-// "canary" or "hook", which occur in ordinary applications and documentation.
+// These are qualified interaction endpoints or a product-specific static asset,
+// not generic words such as "canary" or "hook", which occur in ordinary
+// applications and documentation.
 func containsHoneypotInteractionMarker(body string) bool {
 	for _, marker := range []string{"beef.net", "canarytoken.org", "canarytokens.org"} {
 		if strings.Contains(body, "//"+marker) || strings.Contains(body, "."+marker) {
 			return true
 		}
 	}
-	return false
+	return strings.Contains(body, "w-logo-blue.png?ver")
 }
 
 func explicitlyDeclaresHoneypot(values []string) bool {

@@ -198,13 +198,24 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 	if response.IntegrityEvent != nil {
 		r.reportIntegrity(run, response.IntegrityEvent)
 	}
-	if signal := response.HoneypotSignal; signal != nil && run.TargetHoneypotDetectionReporter != nil {
-		if err := run.TargetHoneypotDetectionReporter(TargetHoneypotHTTPDetection{
+	signals := response.HoneypotSignals
+	if len(signals) == 0 && response.HoneypotSignal != nil {
+		signals = []runner.HoneypotSignal{*response.HoneypotSignal}
+	}
+	for _, signal := range signals {
+		if run.TargetHoneypotDetectionReporter == nil {
+			break
+		}
+		outcome, reportErr := run.TargetHoneypotDetectionReporter(TargetHoneypotHTTPDetection{
 			TaskID: run.TaskID, IntentID: run.IntentID, TargetURL: request.URL,
 			Signal: signal.Signal, Confidence: signal.Confidence,
-		}); err != nil {
-			log.Printf("[target-honeypot] 上报 Runner HTTP 检测结果失败: %v", err)
+		})
+		if reportErr != nil {
+			log.Printf("[target-honeypot] 上报 Runner HTTP 检测结果失败: %v", reportErr)
 			return runner.HTTPResponse{}, fmt.Errorf("上报 Runner HTTP 蜜罐检测结果失败")
+		}
+		if outcome.Status == "avoided" || outcome.Status == "isolated" {
+			response.HoneypotAvoided = true
 		}
 	}
 	return response, nil

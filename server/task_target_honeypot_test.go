@@ -21,6 +21,11 @@ func TestCorroboratesTargetHoneypotSignal(t *testing.T) {
 	if !corroboratesTargetHoneypotSignal(baseline, valid) {
 		t.Fatal("independent medium signals on the same endpoint must corroborate")
 	}
+	inconsistent := valid
+	inconsistent.Signal = "inconsistent_service"
+	if !corroboratesTargetHoneypotSignal(baseline, inconsistent) {
+		t.Fatal("product fingerprint plus inconsistent service must corroborate")
+	}
 
 	tests := []struct {
 		name     string
@@ -104,7 +109,7 @@ func TestTargetHoneypotReporterAvoidsOnlyCorroboratedEndpoint(t *testing.T) {
 	}
 	second, err := reporter(agent.TargetHoneypotSignal{
 		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9445, Scheme: "https",
-		Signal: "interaction_trap", Confidence: "medium",
+		Signal: "inconsistent_service", Confidence: "medium",
 	})
 	if err != nil {
 		t.Fatal(err)

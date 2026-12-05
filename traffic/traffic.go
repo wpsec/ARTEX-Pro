@@ -528,19 +528,42 @@ func (s *sink) Response(f *mproxy.Flow) {
 	if token == "" || f.Request.URL == nil {
 		return
 	}
-	signal := runner.DetectHTTPHoneypotForURL(f.Request.URL.String(), f.Response.Header, f.Response.Body)
-	if signal == nil {
+	signals := runner.DetectHTTPHoneypotSignalsForURL(f.Request.URL.String(), f.Response.Header, f.Response.Body)
+	if len(signals) == 0 {
 		return
 	}
-	if err := s.t.reportSandboxHoneypot(token, signal); err != nil {
-		log.Printf("[traffic] Sandbox honeypot signal report failed: %v", err)
+	for i := range signals {
+		if err := s.t.reportSandboxHoneypot(token, &signals[i]); err != nil {
+			log.Printf("[traffic] Sandbox honeypot signal report failed: %v", err)
+		}
 	}
-	if signal.Confidence == "high" {
+	if shouldContainHoneypotResponse(signals) {
 		f.Response.StatusCode = http.StatusUnavailableForLegalReasons
 		f.Response.Header = make(http.Header)
 		f.Response.Header.Set("Content-Type", "text/plain; charset=utf-8")
 		f.Response.Body = []byte("target asset isolated by anti-honeypot")
 	}
+}
+
+// shouldContainHoneypotResponse mirrors the control-plane threshold for one
+// response. Suppressing a corroborated response prevents target-controlled trap
+// content from reaching a Worker before the endpoint rule takes effect.
+func shouldContainHoneypotResponse(signals []runner.HoneypotSignal) bool {
+	mediumKinds := make(map[string]struct{}, len(signals))
+	for _, signal := range signals {
+		if signal.Confidence == "high" {
+			return true
+		}
+		if signal.Confidence == "medium" {
+			mediumKinds[signal.Signal] = struct{}{}
+		}
+	}
+	if _, fingerprint := mediumKinds["deception_fingerprint"]; !fingerprint {
+		return false
+	}
+	_, trap := mediumKinds["interaction_trap"]
+	_, inconsistent := mediumKinds["inconsistent_service"]
+	return trap || inconsistent
 }
 
 func (s *sink) ClientDisconnected(client *mproxy.ClientConn) {

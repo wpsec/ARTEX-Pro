@@ -37,13 +37,15 @@ type HTTPRequest struct {
 // HTTPResponse returns the same status and body shape as the existing custom
 // HTTP tool while keeping transport failures out of control-plane execution.
 type HTTPResponse struct {
-	Status         int             `json:"status"`
-	Body           string          `json:"body"`
-	RedirectURL    string          `json:"redirect_url,omitempty"`
-	IsError        bool            `json:"is_error"`
-	Error          string          `json:"error,omitempty"`
-	IntegrityEvent *IntegrityEvent `json:"integrity_event,omitempty"`
-	HoneypotSignal *HoneypotSignal `json:"honeypot_signal,omitempty"`
+	Status          int              `json:"status"`
+	Body            string           `json:"body"`
+	RedirectURL     string           `json:"redirect_url,omitempty"`
+	IsError         bool             `json:"is_error"`
+	Error           string           `json:"error,omitempty"`
+	IntegrityEvent  *IntegrityEvent  `json:"integrity_event,omitempty"`
+	HoneypotSignal  *HoneypotSignal  `json:"honeypot_signal,omitempty"`
+	HoneypotSignals []HoneypotSignal `json:"honeypot_signals,omitempty"`
+	HoneypotAvoided bool             `json:"-"`
 }
 
 func (s *Server) httpRequest(w http.ResponseWriter, r *http.Request) {
@@ -180,12 +182,17 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	if err != nil {
 		return HTTPResponse{IsError: true, Error: "读取 HTTP 响应失败"}
 	}
-	return HTTPResponse{
-		Status:         resp.StatusCode,
-		Body:           string(body),
-		RedirectURL:    resp.Header.Get("Location"),
-		HoneypotSignal: DetectHTTPHoneypotForURL(target.String(), resp.Header, body),
+	signals := DetectHTTPHoneypotSignalsForURL(target.String(), resp.Header, body)
+	response := HTTPResponse{
+		Status:          resp.StatusCode,
+		Body:            string(body),
+		RedirectURL:     resp.Header.Get("Location"),
+		HoneypotSignals: signals,
 	}
+	if len(signals) > 0 {
+		response.HoneypotSignal = &response.HoneypotSignals[0]
+	}
+	return response
 }
 
 func runnerProxyServerName(host string) string {

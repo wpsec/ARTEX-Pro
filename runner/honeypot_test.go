@@ -94,6 +94,26 @@ func TestDetectHTTPHoneypotKeepsSingleProductSignalReviewable(t *testing.T) {
 	}
 }
 
+func TestDetectHTTPHoneypotSignalsRetainCorroboratingEvidence(t *testing.T) {
+	header := http.Header{
+		"Content-Type":  {"text/html; charset=utf-8"},
+		"Server":        {"JSP3/2.0.14"},
+		"X-HFish":       {"enabled"},
+		"Ohc-Cache-Hit": {"sample"},
+		"Content-Md5":   {"invalid-digest"},
+	}
+	signals := DetectHTTPHoneypotSignalsForURL("https://target.example.test/", header, []byte("<title>Apache Tomcat/8.5.15</title>"))
+	if len(signals) != 2 || signals[0] != (HoneypotSignal{Signal: "deception_fingerprint", Confidence: "medium"}) ||
+		signals[1] != (HoneypotSignal{Signal: "inconsistent_service", Confidence: "medium"}) {
+		t.Fatalf("signals=%+v, want product fingerprint and inconsistent service", signals)
+	}
+
+	assetSignal := detectHTTPHoneypot(http.Header{"Content-Type": {"text/html"}}, []byte(`<img src="/assets/w-logo-blue.png?ver=1">`))
+	if assetSignal == nil || *assetSignal != (HoneypotSignal{Signal: "interaction_trap", Confidence: "medium"}) {
+		t.Fatalf("HFish static asset signal=%+v", assetSignal)
+	}
+}
+
 func TestDetectHTTPHoneypotReportsSerializedArtifactsForReview(t *testing.T) {
 	got := detectHTTPHoneypot(
 		http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},

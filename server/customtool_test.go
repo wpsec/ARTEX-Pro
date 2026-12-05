@@ -31,11 +31,15 @@ func (f *fakeIsolatedHTTPExecutor) ExecuteHTTP(_ context.Context, run agent.Work
 		f.response = runner.HTTPResponse{Status: http.StatusAccepted, Body: `{"source":"runner"}`}
 	}
 	if signal := f.response.HoneypotSignal; signal != nil && run.TargetHoneypotDetectionReporter != nil {
-		if err := run.TargetHoneypotDetectionReporter(agent.TargetHoneypotHTTPDetection{
+		outcome, err := run.TargetHoneypotDetectionReporter(agent.TargetHoneypotHTTPDetection{
 			TaskID: run.TaskID, IntentID: run.IntentID, TargetURL: request.URL,
 			Signal: signal.Signal, Confidence: signal.Confidence,
-		}); err != nil {
+		})
+		if err != nil {
 			return runner.HTTPResponse{}, err
+		}
+		if outcome.Status == "avoided" || outcome.Status == "isolated" {
+			f.response.HoneypotAvoided = true
 		}
 	}
 	return f.response, nil
@@ -188,9 +192,9 @@ func TestRunHTTPTool(t *testing.T) {
 func TestIsolatedHTTPToolUsesTaskRunner(t *testing.T) {
 	executor := &fakeIsolatedHTTPExecutor{}
 	var reported agent.TargetHoneypotHTTPDetection
-	reporter := func(detection agent.TargetHoneypotHTTPDetection) error {
+	reporter := func(detection agent.TargetHoneypotHTTPDetection) (agent.TargetHoneypotReportResult, error) {
 		reported = detection
-		return nil
+		return agent.TargetHoneypotReportResult{Status: "avoided", AutomaticAvoidanceApplied: true}, nil
 	}
 	execRaw, _ := json.Marshal(map[string]any{
 		"method": "POST", "url": "https://target.invalid/{asset}",
@@ -226,6 +230,7 @@ func TestIsolatedHTTPToolUsesTaskRunner(t *testing.T) {
 		t.Fatalf("honeypot reporter context=%+v", reported)
 	}
 
+	executor.response.HoneypotAvoided = false
 	ctxWithoutReporter := agent.WithRunInfo(context.Background(), agent.RunInfo{
 		TaskID: 17, IntentID: 23, IsolatedWorkspace: true,
 	})
