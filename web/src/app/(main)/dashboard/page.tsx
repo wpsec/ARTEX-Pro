@@ -147,6 +147,8 @@ export default function DashboardPage() {
   const [skills, setSkills] = React.useState<SkillItem[]>([]);
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
+  const dynamicSnapshot = React.useRef("");
+  const slowSnapshot = React.useRef("");
 
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
@@ -179,7 +181,7 @@ export default function DashboardPage() {
     };
   }, []);
 
-  // The remaining fast sources stay batched so one poll causes a single render.
+  // 动态面板仍按原频率刷新，但响应未变化时不重渲染整页图表与列表。
   React.useEffect(() => {
     let alive = true;
     let loading = false;
@@ -187,19 +189,21 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
+        const [findings, stats, pending, activity, tokens, conversationTokens] = await Promise.all([
           api.findings(),
           api.stats(),
-          api.settings(),
           api.interceptPending(),
           api.activity(undefined, { limit: 30 }),
           api.tokenStats(),
           api.conversationTokens(),
         ]);
         if (!alive) return;
+        const next = { findings, stats, pending, activity: activity.items, tokens: tokens.total, conversationTokens };
+        const signature = JSON.stringify(next);
+        if (signature === dynamicSnapshot.current) return;
+        dynamicSnapshot.current = signature;
         setFindings(findings);
         setStats(stats);
-        setSettings(settings);
         setPending(pending);
         setActivity(activity.items);
         setTokens(tokens.total ?? null);
@@ -218,36 +222,75 @@ export default function DashboardPage() {
     };
   }, []);
 
-  // slow poll: traffic, assets, system-static (every 15s)
+  // 配置元数据只会由其他管理页主动变更；页面重新进入时读取即可，避免无效后台请求。
   React.useEffect(() => {
     let alive = true;
-    const load = async () => {
-      try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
-          api.traffic(0, 50),
-          api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
-          api.usageStats(365),
-        ]);
+    void Promise.all([api.settings(), api.agents(), api.mcpServers(), api.skills(), api.tools(), api.llmProfiles()])
+      .then(([settings, agentList, mcpList, skillList, toolList, profileList]) => {
         if (!alive) return;
-        setTraffic(traf.exchanges ?? []);
-        setAssetCounts(counts ?? {});
+        setSettings(settings);
         setAgents(agentList);
         setMcpServers(mcpList);
         setSkills(skillList);
         setTools(toolList);
         setLLMProfiles(profileList);
-        setUsageStats(usage);
+      })
+      .catch(() => {
+        // 页面保留默认空态；下次进入会重新读取。
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 轻量运行态数据保持轮询，避免静态元数据和全年用量统计拖慢这条更新路径。
+  React.useEffect(() => {
+    let alive = true;
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const [traf, counts] = await Promise.all([api.traffic(0, 50), api.assetCounts()]);
+        if (!alive) return;
+        const next = { traffic: traf.exchanges ?? [], counts: counts ?? {} };
+        const signature = JSON.stringify(next);
+        if (signature === slowSnapshot.current) return;
+        slowSnapshot.current = signature;
+        setTraffic(traf.exchanges ?? []);
+        setAssetCounts(counts ?? {});
       } catch {
         /* transient errors */
+      } finally {
+        loading = false;
       }
     };
     void load();
     const t = setInterval(load, 15000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  // 全年用量聚合扫表范围较大，分钟级更新足够展示趋势且不会和交互竞争资源。
+  React.useEffect(() => {
+    let alive = true;
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const usage = await api.usageStats(365);
+        if (alive) setUsageStats(usage);
+      } catch {
+        // 保留上一次有效统计。
+      } finally {
+        loading = false;
+      }
+    };
+    void load();
+    const t = setInterval(load, 60_000);
     return () => {
       alive = false;
       clearInterval(t);
