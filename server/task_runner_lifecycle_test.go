@@ -33,6 +33,17 @@ func TestCloseTaskRunnerPreservesUserStopCause(t *testing.T) {
 	}
 }
 
+func TestCloseTaskRunnerPreservesScheduledPauseCause(t *testing.T) {
+	fake := &taskRunnerLifecycleFake{}
+	s := &Server{workerCommandRunner: fake}
+	if err := s.closeTaskRunner(context.Background(), 29, runner.TaskDestructionCauseScheduledPause); err != nil {
+		t.Fatal(err)
+	}
+	if fake.closedTaskID != 29 || fake.cause != runner.TaskDestructionCauseScheduledPause {
+		t.Fatalf("close call=(%d,%q), want (29,%q)", fake.closedTaskID, fake.cause, runner.TaskDestructionCauseScheduledPause)
+	}
+}
+
 func TestCloseTaskRunnerReturnsCleanupFailure(t *testing.T) {
 	want := errors.New("runner unavailable")
 	s := &Server{workerCommandRunner: &taskRunnerLifecycleFake{err: want}}

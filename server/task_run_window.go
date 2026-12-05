@@ -11,6 +11,7 @@ import (
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 var (
@@ -247,6 +248,12 @@ func (s *Server) pauseOutsideRunWindows() bool {
 		if err := s.m.ApplyTaskPause(task.ID); err != nil {
 			log.Printf("[run-window] task %s 暂停状态保存失败: %v", task.ID, err)
 			continue
+		}
+		taskID, err := strconv.ParseInt(task.ID, 10, 64)
+		if err != nil {
+			log.Printf("[run-window] task %s 定时暂停后释放执行环境失败: 无效任务标识", task.ID)
+		} else if err := s.closeTaskRunner(context.Background(), taskID, runner.TaskDestructionCauseScheduledPause); err != nil {
+			log.Printf("[run-window] task %s 定时暂停后释放执行环境失败: %v", task.ID, err)
 		}
 		s.startScheduledTaskReportRecovery(task)
 		changed = true

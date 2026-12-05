@@ -13,6 +13,9 @@ func TestNormalizeTaskSandboxMetricRejectsUnsafeLifecycleData(t *testing.T) {
 	if _, err := normalizeTaskSandboxMetric(valid); err != nil {
 		t.Fatalf("valid metric: %v", err)
 	}
+	if _, err := normalizeTaskSandboxMetric(TaskSandboxMetricInput{TaskID: 1, CreatedAt: now, DestroyedAt: &now, DestructionCause: "task_scheduled_pause"}); err != nil {
+		t.Fatalf("scheduled-pause metric: %v", err)
+	}
 	for _, input := range []TaskSandboxMetricInput{
 		{TaskID: 0, CreatedAt: now},
 		{TaskID: 1},
