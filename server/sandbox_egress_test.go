@@ -59,6 +59,35 @@ func TestNormalizeSandboxEgressHost(t *testing.T) {
 	}
 }
 
+func TestSandboxEgressIntentServiceKeepsOrdinaryIntentInTaskScopeMode(t *testing.T) {
+	intent := &db.Node{Kind: "intent", Payload: []byte(`{"source":"agent","summary":"常规任务意图"}`)}
+	_, matched, restricted := sandboxEgressIntentService(intent, sandbox.EgressPolicyRequest{
+		Host: "target.example.test", Port: 443, Scheme: "https",
+	})
+	if matched || restricted {
+		t.Fatalf("普通意图不应启用服务画像限制 matched=%v restricted=%v", matched, restricted)
+	}
+}
+
+func TestSandboxEgressIntentServiceRestrictsExplicitProfiles(t *testing.T) {
+	intent := &db.Node{Kind: "intent", Payload: []byte(`{
+		"source":"cyberspace_search","execution_mode":"approved_services","scope_host":"target.example.test",
+		"service_hints":[{"host":"target.example.test","protocol":"https","port":"443"}]
+	}`)}
+	service, matched, restricted := sandboxEgressIntentService(intent, sandbox.EgressPolicyRequest{
+		Host: "target.example.test", Port: 443, Scheme: "https",
+	})
+	if !restricted || !matched || service.Host != "target.example.test" {
+		t.Fatalf("精确服务画像未命中 service=%+v matched=%v restricted=%v", service, matched, restricted)
+	}
+	_, matched, restricted = sandboxEgressIntentService(intent, sandbox.EgressPolicyRequest{
+		Host: "target.example.test", Port: 8443, Scheme: "https",
+	})
+	if !restricted || matched {
+		t.Fatalf("画像模式必须拒绝未声明端点 matched=%v restricted=%v", matched, restricted)
+	}
+}
+
 func TestSandboxEgressPolicyRouteIsExact(t *testing.T) {
 	t.Parallel()
 	if !sandboxEgressPolicyRoute("/api/internal/sandbox-egress/authorize") {

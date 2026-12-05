@@ -93,12 +93,12 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	request.Host = host
-	service, serviceScoped, err := s.sandboxEgressApprovedService(request)
+	service, serviceScoped, serviceRestricted, err := s.sandboxEgressApprovedService(request)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "已批准服务画像读取失败")
 		return
 	}
-	if request.IntentID > 0 && !serviceScoped {
+	if serviceRestricted && !serviceScoped {
 		s.writeSandboxEgressDenied(request.TaskID, "service_profile", request.Host, request.Port)
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "未命中当前意图的已批准服务画像"})
 		return
@@ -174,16 +174,16 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 // sandboxEgressApprovedService resolves a capability-bound intent locally. It
 // never accepts a profile selected by the Runner; only the persisted intent may
 // widen a connection address to its approved virtual-host identity.
-func (s *Server) sandboxEgressApprovedService(request sandbox.EgressPolicyRequest) (db.TaskCyberspaceApprovedService, bool, error) {
+func (s *Server) sandboxEgressApprovedService(request sandbox.EgressPolicyRequest) (db.TaskCyberspaceApprovedService, bool, bool, error) {
 	if request.IntentID == 0 {
-		return db.TaskCyberspaceApprovedService{}, false, nil
+		return db.TaskCyberspaceApprovedService{}, false, false, nil
 	}
 	if s == nil || s.m == nil || s.m.PG() == nil {
-		return db.TaskCyberspaceApprovedService{}, false, errors.New("task store is unavailable")
+		return db.TaskCyberspaceApprovedService{}, false, true, errors.New("task store is unavailable")
 	}
 	task, ok := s.m.Task(strconv.FormatInt(request.TaskID, 10))
 	if !ok || task == nil || task.ExpID <= 0 {
-		return db.TaskCyberspaceApprovedService{}, false, nil
+		return db.TaskCyberspaceApprovedService{}, false, true, nil
 	}
 	store := task.Store
 	if store == nil {
@@ -191,24 +191,31 @@ func (s *Server) sandboxEgressApprovedService(request sandbox.EgressPolicyReques
 	}
 	intent, err := store.GetNode(request.IntentID)
 	if err != nil {
-		return db.TaskCyberspaceApprovedService{}, false, err
+		return db.TaskCyberspaceApprovedService{}, false, true, err
 	}
 	if intent == nil || intent.Kind != "intent" {
-		return db.TaskCyberspaceApprovedService{}, false, nil
+		return db.TaskCyberspaceApprovedService{}, false, true, nil
 	}
+	service, matched, restricted := sandboxEgressIntentService(intent, request)
+	return service, matched, restricted, nil
+}
+
+// sandboxEgressIntentService keeps explicit approved-service mode fail-closed,
+// while ordinary task intents keep the normal task scope and interception gates.
+func sandboxEgressIntentService(intent *db.Node, request sandbox.EgressPolicyRequest) (db.TaskCyberspaceApprovedService, bool, bool) {
 	profiles, restricted := db.TaskCyberspaceApprovedServices(intent)
 	if !restricted {
-		return db.TaskCyberspaceApprovedService{}, false, nil
+		return db.TaskCyberspaceApprovedService{}, false, false
 	}
 	for _, profile := range profiles {
 		if profile.Scheme != request.Scheme || profile.Port != request.Port {
 			continue
 		}
 		if request.Host == profile.Host || request.Host == profile.ConnectAddress || request.Host == profile.HTTPHost {
-			return profile, true, nil
+			return profile, true, true
 		}
 	}
-	return db.TaskCyberspaceApprovedService{}, false, nil
+	return db.TaskCyberspaceApprovedService{}, false, true
 }
 
 func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Request) {
