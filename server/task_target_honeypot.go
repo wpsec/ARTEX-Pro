@@ -214,11 +214,17 @@ func (s *Server) avoidTaskTargetHoneypotAssetBehaviorCluster(task *Task, taskID 
 		return false, false, err
 	}
 	applied := false
+	assetIDs := make([]int64, 0, len(results))
+	seenAssetIDs := make(map[int64]struct{}, len(results))
 	for _, result := range results {
 		if result == nil || result.Risk == nil || !result.AvoidanceApplied || result.Risk.Port == nil {
 			continue
 		}
 		applied = true
+		if _, exists := seenAssetIDs[result.Risk.AssetID]; !exists {
+			seenAssetIDs[result.Risk.AssetID] = struct{}{}
+			assetIDs = append(assetIDs, result.Risk.AssetID)
+		}
 		if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
 			TaskID: taskID, Source: "target_asset", EventType: "target_honeypot_avoided", Severity: "warning", Detail: "classification=asset_behavior_cluster",
 		}); err != nil {
@@ -238,8 +244,8 @@ func (s *Server) avoidTaskTargetHoneypotAssetBehaviorCluster(task *Task, taskID 
 			Name:      "已识别多协议蜜罐并自动规避",
 			VulnClass: "目标蜜罐规避",
 			Severity:  "critical",
-			Summary:   "同一授权资产的多个服务出现跨协议行为异常，系统已自动规避有异常证据的端点。",
-			AssetIDs:  []int64{input.AssetID},
+			Summary:   "同一任务范围内的主机在多个服务和协议上出现行为异常，系统已自动规避有异常证据的端点。",
+			AssetIDs:  assetIDs,
 		}); err != nil {
 			log.Printf("[honeypot-avoidance] task %d 登记跨服务蜜罐通知失败: %v", taskID, err)
 		}

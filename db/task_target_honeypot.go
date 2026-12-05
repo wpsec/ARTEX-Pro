@@ -260,8 +260,8 @@ func (d *DB) RecordTaskTargetHoneypotWithCorroboration(input TaskTargetHoneypotI
 	return decision.EndpointCorroborated, err
 }
 
-// RecordTaskTargetHoneypotWithDecision reports both endpoint and cross-service
-// corroboration while serializing updates for the same task asset.
+// RecordTaskTargetHoneypotWithDecision reports both endpoint and same-host
+// corroboration while serializing updates for the same task-scoped host.
 func (d *DB) RecordTaskTargetHoneypotWithDecision(input TaskTargetHoneypotInput) (TaskTargetHoneypotSignalDecision, error) {
 	input, err := normalizeTaskTargetHoneypotInput(input)
 	if err != nil {
@@ -273,7 +273,11 @@ func (d *DB) RecordTaskTargetHoneypotWithDecision(input TaskTargetHoneypotInput)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	if err := lockTaskTargetHoneypotAsset(tx, input.TaskID, input.AssetID); err != nil {
+	hostKey, err := taskTargetHoneypotAssetHostKey(tx, input.TaskID, input.AssetID)
+	if err != nil {
+		return TaskTargetHoneypotSignalDecision{}, err
+	}
+	if err := lockTaskTargetHoneypotHost(tx, input.TaskID, hostKey); err != nil {
 		return TaskTargetHoneypotSignalDecision{}, err
 	}
 	scope := fmt.Sprintf("task-target-honeypot:%d:%d:%d:%s", input.TaskID, input.AssetID, input.Port, input.Scheme)
@@ -297,7 +301,7 @@ func (d *DB) RecordTaskTargetHoneypotWithDecision(input TaskTargetHoneypotInput)
 	if _, err := recordTaskTargetHoneypot(tx, input); err != nil {
 		return TaskTargetHoneypotSignalDecision{}, err
 	}
-	decision.AssetClusterCorroborated, err = taskTargetHoneypotAssetClusterCorroborated(tx, input.TaskID, input.AssetID)
+	decision.AssetClusterCorroborated, err = taskTargetHoneypotAssetClusterCorroborated(tx, input.TaskID, hostKey)
 	if err != nil {
 		return TaskTargetHoneypotSignalDecision{}, err
 	}
@@ -307,30 +311,93 @@ func (d *DB) RecordTaskTargetHoneypotWithDecision(input TaskTargetHoneypotInput)
 	return decision, nil
 }
 
-func lockTaskTargetHoneypotAsset(tx *sql.Tx, taskID, assetID int64) error {
-	scope := fmt.Sprintf("task-target-honeypot-asset:%d:%d", taskID, assetID)
+func lockTaskTargetHoneypotHost(tx *sql.Tx, taskID int64, hostKey string) error {
+	scope := fmt.Sprintf("task-target-honeypot-host:%d:%s", taskID, hostKey)
 	_, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, scope)
 	return err
 }
 
-func taskTargetHoneypotAssetClusterCorroborated(queryer interface {
+func taskTargetHoneypotAssetHostKey(queryer interface {
 	QueryRow(string, ...any) *sql.Row
-}, taskID, assetID int64) (bool, error) {
-	var endpoints, ports, signals, protocols int
+}, taskID, assetID int64) (string, error) {
+	var assetURL, domain, ip string
 	err := queryer.QueryRow(`
-		SELECT COUNT(*), COUNT(DISTINCT target_port), COUNT(DISTINCT signal),
-		       COUNT(DISTINCT CASE WHEN target_scheme IN ('http','https') THEN 'http' ELSE target_scheme END)
-		FROM task_target_honeypots
-		WHERE task_id=$1 AND asset_id=$2 AND source='detector' AND confidence='medium'
-		  AND status IN ('suspected','avoided') AND target_port IS NOT NULL`, taskID, assetID).
-		Scan(&endpoints, &ports, &signals, &protocols)
+		SELECT COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+		FROM tasks task
+		JOIN assets asset ON asset.id=$2 AND task.id=ANY(asset.task_ids)
+		WHERE task.id=$1 AND task.deleted_at IS NULL`, taskID, assetID).
+		Scan(&assetURL, &domain, &ip)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w: task or task asset does not exist", ErrTaskTargetHoneypotNotFound)
+		}
+		return "", err
+	}
+	if hostKey := targetHoneypotAssetHostKey(assetURL, domain, ip); hostKey != "" {
+		return hostKey, nil
+	}
+	return fmt.Sprintf("asset:%d", assetID), nil
+}
+
+func targetHoneypotAssetHostKey(assetURL, domain, ip string) string {
+	if parsed, err := url.Parse(strings.TrimSpace(assetURL)); err == nil && parsed.Hostname() != "" {
+		if host := normalizeHoneypotTargetHost(parsed.Hostname()); host != "" {
+			return host
+		}
+	}
+	if host := normalizeHoneypotTargetHost(domain); host != "" {
+		return host
+	}
+	return normalizeHoneypotTargetHost(ip)
+}
+
+func taskTargetHoneypotAssetClusterCorroborated(tx *sql.Tx, taskID int64, hostKey string) (bool, error) {
+	rows, err := tx.Query(`
+		SELECT risk.asset_id, risk.signal, risk.target_port, risk.target_scheme,
+		       COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+		WHERE risk.task_id=$1 AND risk.source='detector' AND risk.confidence='medium'
+		  AND risk.status IN ('suspected','avoided') AND risk.target_port IS NOT NULL`, taskID)
 	if err != nil {
 		return false, err
 	}
-	return endpoints >= minTargetHoneypotClusterEndpoints &&
-		ports >= minTargetHoneypotClusterPorts &&
-		signals >= minTargetHoneypotClusterSignals &&
-		protocols >= minTargetHoneypotClusterProtocols, nil
+	defer rows.Close()
+
+	endpoints := make(map[string]struct{})
+	ports := make(map[int]struct{})
+	signals := make(map[string]struct{})
+	protocols := make(map[string]struct{})
+	for rows.Next() {
+		var assetID int64
+		var signal, scheme, assetURL, domain, ip string
+		var port int
+		if err := rows.Scan(&assetID, &signal, &port, &scheme, &assetURL, &domain, &ip); err != nil {
+			return false, err
+		}
+		rowHostKey := targetHoneypotAssetHostKey(assetURL, domain, ip)
+		if rowHostKey == "" {
+			rowHostKey = fmt.Sprintf("asset:%d", assetID)
+		}
+		if rowHostKey != hostKey {
+			continue
+		}
+		endpoints[fmt.Sprintf("%d:%s", port, scheme)] = struct{}{}
+		ports[port] = struct{}{}
+		signals[signal] = struct{}{}
+		if scheme == "http" || scheme == "https" {
+			scheme = "http"
+		}
+		protocols[scheme] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return len(endpoints) >= minTargetHoneypotClusterEndpoints &&
+		len(ports) >= minTargetHoneypotClusterPorts &&
+		len(signals) >= minTargetHoneypotClusterSignals &&
+		len(protocols) >= minTargetHoneypotClusterProtocols, nil
 }
 
 // CorroboratesTaskTargetHoneypotSignal accepts only a product fingerprint paired
@@ -468,7 +535,7 @@ func (d *DB) AvoidTaskTargetHoneypot(taskID, riskID int64) (*TaskTargetHoneypotI
 }
 
 // AvoidTaskTargetHoneypotAssetBehaviorCluster applies exact endpoint rules after
-// medium signal categories span multiple services and protocol families.
+// medium signal categories span services on the same task-scoped host.
 func (d *DB) AvoidTaskTargetHoneypotAssetBehaviorCluster(taskID, assetID int64) ([]*TaskTargetHoneypotIsolation, bool, error) {
 	if taskID <= 0 || assetID <= 0 {
 		return nil, false, fmt.Errorf("%w: task and asset ids must be positive", ErrTaskTargetHoneypotInvalid)
@@ -478,28 +545,44 @@ func (d *DB) AvoidTaskTargetHoneypotAssetBehaviorCluster(taskID, assetID int64) 
 		return nil, false, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if err := lockTaskTargetHoneypotAsset(tx, taskID, assetID); err != nil {
+	hostKey, err := taskTargetHoneypotAssetHostKey(tx, taskID, assetID)
+	if err != nil {
 		return nil, false, err
 	}
-	corroborated, err := taskTargetHoneypotAssetClusterCorroborated(tx, taskID, assetID)
+	if err := lockTaskTargetHoneypotHost(tx, taskID, hostKey); err != nil {
+		return nil, false, err
+	}
+	corroborated, err := taskTargetHoneypotAssetClusterCorroborated(tx, taskID, hostKey)
 	if err != nil || !corroborated {
 		return nil, false, err
 	}
 	rows, err := tx.Query(`
-		SELECT id FROM task_target_honeypots
-		WHERE task_id=$1 AND asset_id=$2 AND source='detector' AND confidence='medium'
-		  AND status='suspected' AND target_port IS NOT NULL
-		ORDER BY target_port, target_scheme, id
-		FOR UPDATE`, taskID, assetID)
+		SELECT risk.id, risk.asset_id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+		WHERE risk.task_id=$1 AND risk.source='detector' AND risk.confidence='medium'
+		  AND risk.status='suspected' AND risk.target_port IS NOT NULL
+		ORDER BY risk.target_port, risk.target_scheme, risk.id
+		FOR UPDATE OF risk`, taskID)
 	if err != nil {
 		return nil, false, err
 	}
 	var riskIDs []int64
 	for rows.Next() {
 		var riskID int64
-		if err := rows.Scan(&riskID); err != nil {
+		var rowAssetID int64
+		var assetURL, domain, ip string
+		if err := rows.Scan(&riskID, &rowAssetID, &assetURL, &domain, &ip); err != nil {
 			rows.Close()
 			return nil, false, err
+		}
+		rowHostKey := targetHoneypotAssetHostKey(assetURL, domain, ip)
+		if rowHostKey == "" {
+			rowHostKey = fmt.Sprintf("asset:%d", rowAssetID)
+		}
+		if rowHostKey != hostKey {
+			continue
 		}
 		riskIDs = append(riskIDs, riskID)
 	}
