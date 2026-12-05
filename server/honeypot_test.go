@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/notify"
 	"github.com/wpsec/ARTEX-local/runner"
 )
 
@@ -39,6 +41,68 @@ func TestStopTaskClosesRunnerTaskBoundary(t *testing.T) {
 	engine.StopTask("42")
 	if closedTaskID != 42 {
 		t.Fatalf("closed task id=%d, want 42", closedTaskID)
+	}
+}
+
+func TestAvoidTaskTargetHoneypotCreatesAndFansOutTaskNotification(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	ctx := context.Background()
+	taskRow, err := pg.CreateTaskWithOptions("蜜罐通知集成测试", "验证自动规避通知", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetID, err := pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL:    "https://127.0.0.1:18443",
+		TaskID: taskRow.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter, err := json.Marshal(notify.Filter{TaskIDs: []int64{taskRow.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := &db.NotificationChannel{
+		Name:       "蜜罐通知集成测试",
+		Kind:       notify.KindDingTalk,
+		Mode:       db.NotifyModeRealtime,
+		Config:     json.RawMessage(`{"webhook":"https://example.com/hook"}`),
+		Filter:     filter,
+		RatePerMin: 100,
+	}
+	channelID, err := pg.SaveNotificationChannel(ctx, channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM notification_events WHERE snapshot->>'task_id'=($1::bigint)::text`, taskRow.ID)
+		_, _ = pg.Exec(`DELETE FROM notification_channels WHERE id=$1`, channelID)
+		_ = pg.DeleteTask(taskRow.ID)
+	})
+
+	task := taskFromPG(taskRow, nil, nil)
+	s := &Server{}
+	result, err := s.avoidTaskTargetHoneypot(task, taskRow.ID, pg, db.TaskTargetHoneypotInput{
+		TaskID: taskRow.ID, AssetID: assetID, Port: 18443, Scheme: "https",
+		Source: "detector", Signal: "interaction_trap", Confidence: "high",
+	}, "automatic_high_confidence_signal")
+	if err != nil || result == nil || !result.AvoidanceApplied {
+		t.Fatalf("自动规避 result=%+v err=%v", result, err)
+	}
+	if _, _, err := pg.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	var deliveries int
+	if err := pg.QueryRowContext(ctx, `SELECT count(*)
+	FROM notification_deliveries delivery
+	JOIN notification_events event ON event.id=delivery.event_id
+	WHERE delivery.channel_id=$1
+	  AND event.kind=$2
+	  AND event.snapshot->>'task_id'=($3::bigint)::text`, channelID, notify.EventTaskHoneypotDetected, taskRow.ID).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 1 {
+		t.Fatalf("自动规避应创建一条蜜罐告警投递，得到 %d 条", deliveries)
 	}
 }
 
