@@ -92,9 +92,12 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 		"保持完整测试能力",
 		"读取 Worker 环境",
 		"pickle/joblib 文件",
+		"Cowrie",
+		"通用 OpenSSH",
 		"不足以判定为明确蜜罐",
 		"high 表示有明确、可复核的反制证据",
 		"medium/low 仅上报操作员复核",
+		"automatic_avoidance_applied",
 		"同一主机上的其他服务继续测试",
 	} {
 		if !strings.Contains(targetHoneypotWorkerGuidance, phrase) {
