@@ -26,6 +26,7 @@ const (
 	EventFindingCreated       = "finding_created"
 	EventFindingStatusChanged = "finding_status_changed"
 	EventTaskLLMError         = "task_llm_error"
+	EventTaskHoneypotDetected = "task_honeypot_detected"
 )
 
 // InitKind 是 config 里为空的 kind 的兜底值。

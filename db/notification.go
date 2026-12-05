@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -362,6 +363,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	var (
 		events      []NotificationEvent
 		parsedSnaps []notify.Snapshot
+		eventIDs    []int64
 	)
 	for rows.Next() {
 		var ev NotificationEvent
@@ -372,6 +374,17 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		}
 		if findingID.Valid {
 			ev.FindingID = &findingID.Int64
+		}
+		eventIDs = append(eventIDs, ev.ID)
+		if ev.FindingID != nil {
+			avoided, err := findingTargetHoneypotAvoided(tx, *ev.FindingID)
+			if err != nil {
+				// 存量缺少端点溯源时不能让单条坏记录卡住整个通知队列；它无法
+				// 被可靠地归入已规避端点，按常规事件继续分派并留下可追踪日志。
+				log.Printf("[notify] 检查漏洞 %d 的蜜罐规避状态失败，按常规事件分派: %v", *ev.FindingID, err)
+			} else if avoided {
+				continue
+			}
 		}
 		var snap notify.Snapshot
 		// 快照是我们自己写的，理论上必定可解析；解析失败不阻断投递流程，
@@ -387,7 +400,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
-	if len(events) == 0 {
+	if len(eventIDs) == 0 {
 		return 0, 0, tx.Commit()
 	}
 
@@ -419,16 +432,47 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	}
 
 	// 标记本轮事件已分派。未命中任何渠道的事件也一起标记（见函数注释）。
-	ids := make([]string, 0, len(events))
-	markArgs := make([]any, 0, len(events))
-	for _, ev := range events {
-		markArgs = append(markArgs, ev.ID)
+	ids := make([]string, 0, len(eventIDs))
+	markArgs := make([]any, 0, len(eventIDs))
+	for _, eventID := range eventIDs {
+		markArgs = append(markArgs, eventID)
 		ids = append(ids, fmt.Sprintf("$%d", len(markArgs)))
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE notification_events SET fanned_out=true WHERE id IN (`+strings.Join(ids, ",")+`)`, markArgs...); err != nil {
 		return 0, 0, err
 	}
-	return len(events), len(toInsert), tx.Commit()
+	return len(eventIDs), len(toInsert), tx.Commit()
+}
+
+const honeypotSuppressedDeliveryReason = "目标端点已标记为蜜罐，漏洞通知已取消"
+
+// SkipFindingNotificationsForTargetHoneypot cancels uncompleted finding
+// deliveries for one exact avoided endpoint. Sent messages remain immutable, so
+// callers also emit the task safety alert that explains the new classification.
+func (d *DB) SkipFindingNotificationsForTargetHoneypot(ctx context.Context, taskID, assetID int64, port int, scheme string) (int64, error) {
+	endpoint, err := normalizeFindingTargetEndpoint(&FindingTargetEndpoint{AssetID: assetID, Port: port, Scheme: scheme})
+	if err != nil {
+		return 0, err
+	}
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries delivery
+	SET state=$1, last_error=$2
+	FROM notification_events event
+	JOIN findings finding ON finding.id=event.finding_id
+	JOIN exploration_nodes node ON node.id=finding.node_id
+	WHERE delivery.event_id=event.id
+	  AND delivery.state IN ($3,$4)
+	  AND event.kind IN ($5,$6)
+	  AND finding.task_id=$7
+	  AND node.payload #>> '{target_endpoint,asset_id}'=$8
+	  AND node.payload #>> '{target_endpoint,port}'=$9
+	  AND node.payload #>> '{target_endpoint,scheme}'=$10`,
+		NotifyStateSkipped, honeypotSuppressedDeliveryReason, NotifyStatePending, NotifyStateSending,
+		notify.EventFindingCreated, notify.EventFindingStatusChanged, taskID,
+		strconv.FormatInt(endpoint.AssetID, 10), strconv.Itoa(endpoint.Port), endpoint.Scheme)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // listEnabledNotificationChannelsTx 在事务里取启用中的渠道。数量很少，

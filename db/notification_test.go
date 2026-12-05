@@ -330,6 +330,102 @@ func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
 	}
 }
 
+func TestNotificationSuppressesAvoidedTargetFinding(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+	task, err := d.CreateTask("蜜罐漏洞通知抑制", "验证目标端点蜜罐不会发送漏洞消息", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	filter, err := json.Marshal(notify.Filter{TaskIDs: []int64{task.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, string(filter))
+	assetID, err := d.Assets().UpsertHTTPService(UpsertHTTPServiceReq{
+		URL:    "https://127.0.0.1:18443",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM assets WHERE id=$1`, assetID) })
+	store := d.Exploration(task.ExplorationID)
+	record := func(port int) *RecordedFinding {
+		t.Helper()
+		finding, err := store.RecordFinding(ctx, RecordFindingInput{
+			TaskID: task.ID, AssetIDs: []int64{assetID}, Severity: "high", Summary: "fixture",
+			TargetEndpoint: &FindingTargetEndpoint{AssetID: assetID, Port: port, Scheme: "https"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id=$1`, finding.FindingID) })
+		return finding
+	}
+	avoid := func(port int) {
+		t.Helper()
+		if _, err := d.RecordAndAvoidTaskTargetHoneypot(TaskTargetHoneypotInput{
+			TaskID: task.ID, AssetID: assetID, Port: port, Scheme: "https",
+			Source: "detector", Signal: "interaction_trap", Confidence: "high",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 已进入待发队列的漏洞，在端点随后被判定为蜜罐时也不得再被领取发送。
+	first := record(18443)
+	var firstEventID int64
+	if err := d.QueryRowContext(ctx, `SELECT id FROM notification_events WHERE finding_id=$1`, first.FindingID).Scan(&firstEventID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	avoid(18443)
+	claimed, err := d.ClaimRealtimeDeliveries(ctx, ch.ID, 10, time.Minute)
+	if err != nil || len(claimed) != 0 {
+		t.Fatalf("已规避蜜罐端点的漏洞不应被领取 count=%d err=%v", len(claimed), err)
+	}
+	skipped, err := d.SkipFindingNotificationsForTargetHoneypot(ctx, task.ID, assetID, 18443, "https")
+	if err != nil || skipped != 1 {
+		t.Fatalf("应取消一条待发漏洞通知 skipped=%d err=%v", skipped, err)
+	}
+	var state string
+	if err := d.QueryRowContext(ctx, `SELECT state FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, firstEventID, ch.ID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != NotifyStateSkipped {
+		t.Fatalf("蜜罐漏洞投递应为 skipped，得到 %s", state)
+	}
+
+	// 若规避先于分派，事件仍必须被标记 fanned_out，避免每轮通知循环重复扫描。
+	second := record(19443)
+	var secondEventID int64
+	if err := d.QueryRowContext(ctx, `SELECT id FROM notification_events WHERE finding_id=$1`, second.FindingID).Scan(&secondEventID); err != nil {
+		t.Fatal(err)
+	}
+	avoid(19443)
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	var fanned bool
+	if err := d.QueryRowContext(ctx, `SELECT fanned_out FROM notification_events WHERE id=$1`, secondEventID).Scan(&fanned); err != nil {
+		t.Fatal(err)
+	}
+	if !fanned {
+		t.Fatal("已规避蜜罐的漏洞事件必须完成分派标记")
+	}
+	var deliveries int
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1`, secondEventID).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 0 {
+		t.Fatalf("已规避蜜罐的漏洞不应生成投递，得到 %d 条", deliveries)
+	}
+}
+
 func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()

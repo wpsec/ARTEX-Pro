@@ -153,6 +153,15 @@ func (n *Notifier) step(ctx context.Context) {
 					n.stepLLMErrorRealtime(ctx, ch, allow, baseURL)
 				}
 			}
+			priority, err = n.pg.CountReadyTaskHoneypotDeliveries(ctx, ch.ID, notifyMaxSendsPerChannelPerTick)
+			if err != nil {
+				log.Printf("[notify] 查询蜜罐告警优先投递失败 channel=%d: %v", ch.ID, err)
+			} else if priority > 0 {
+				allow := n.takeTokens(ch.ID, ch.RatePerMin, priority, now)
+				if allow > 0 {
+					n.stepHoneypotRealtime(ctx, ch, allow, baseURL)
+				}
+			}
 			tokens, claimLimit := digestTickPlan()
 			if n.takeTokens(ch.ID, ch.RatePerMin, tokens, now) <= 0 {
 				continue
@@ -174,6 +183,15 @@ func (n *Notifier) stepLLMErrorRealtime(ctx context.Context, ch *db.Notification
 	deliveries, err := n.pg.ClaimLLMErrorDeliveries(ctx, ch.ID, allow, notifyLease)
 	if err != nil {
 		log.Printf("[notify] 领取 LLM 异常投递失败 channel=%d: %v", ch.ID, err)
+		return
+	}
+	n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
+}
+
+func (n *Notifier) stepHoneypotRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
+	deliveries, err := n.pg.ClaimTaskHoneypotDeliveries(ctx, ch.ID, allow, notifyLease)
+	if err != nil {
+		log.Printf("[notify] 领取蜜罐告警投递失败 channel=%d: %v", ch.ID, err)
 		return
 	}
 	n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
@@ -448,7 +466,7 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 
 // itemFor 把事件快照渲染成待推送条目，顺带解析资产名与详情回链。
 func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
-	if snap.Kind == notify.EventTaskLLMError {
+	if snap.Kind == notify.EventTaskLLMError || snap.Kind == notify.EventTaskHoneypotDetected {
 		item := notify.Item{
 			TaskID:    snap.TaskID,
 			EventKind: snap.Kind,

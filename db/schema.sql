@@ -1643,7 +1643,7 @@ CREATE TRIGGER trg_notification_channels_upd BEFORE UPDATE ON notification_chann
 -- finding 删除后事件不级联删除：与 findings 表「任务删除仍独立留存」的语义一致。
 CREATE TABLE IF NOT EXISTS notification_events (
     id         BIGSERIAL PRIMARY KEY,
-    -- finding_created | finding_status_changed | task_llm_error
+    -- finding_created | finding_status_changed | task_llm_error | task_honeypot_detected
     kind       TEXT NOT NULL,
     finding_id BIGINT,
     snapshot   JSONB NOT NULL,

@@ -128,8 +128,11 @@ func (d *DB) ClaimRealtimeDeliveries(ctx context.Context, channelID int64, limit
 	return d.claimDeliveries(ctx, lease, claimQuery{
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
+JOIN notification_events e ON e.id = dd.event_id
+LEFT JOIN findings f ON f.id = e.finding_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
   AND c.enabled AND c.mode = $4
+	  AND (f.id IS NULL OR ` + findingTargetHoneypotNotAvoidedSQL + `)
 ORDER BY dd.next_attempt_at, dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $5`,
@@ -171,6 +174,40 @@ LIMIT $4`,
 	}, nil)
 }
 
+// CountReadyTaskHoneypotDeliveries reserves delivery capacity for alerts that
+// confirm a target or execution environment was identified as a honeypot.
+func (d *DB) CountReadyTaskHoneypotDeliveries(ctx context.Context, channelID int64, limit int) (int, error) {
+	var count int
+	err := d.QueryRowContext(ctx, `SELECT count(*) FROM (
+	SELECT 1 FROM notification_deliveries d
+	JOIN notification_channels c ON c.id = d.channel_id
+	JOIN notification_events e ON e.id = d.event_id
+	WHERE d.channel_id=$1 AND d.state IN ($2,$3) AND d.next_attempt_at <= now()
+	  AND c.enabled AND e.kind='task_honeypot_detected'
+	LIMIT $4
+	) AS ready`, channelID, NotifyStatePending, NotifyStateSending, limit).Scan(&count)
+	return count, err
+}
+
+// ClaimTaskHoneypotDeliveries sends honeypot alerts immediately even for digest
+// channels, because delayed delivery would leave operators acting on stale risk.
+func (d *DB) ClaimTaskHoneypotDeliveries(ctx context.Context, channelID int64, limit int, lease time.Duration) ([]*NotificationDelivery, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	return d.claimDeliveries(ctx, lease, claimQuery{
+		sql: `SELECT dd.id FROM notification_deliveries dd
+	JOIN notification_channels c ON c.id = dd.channel_id
+	JOIN notification_events e ON e.id = dd.event_id
+	WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
+	  AND c.enabled AND e.kind = 'task_honeypot_detected'
+	ORDER BY dd.next_attempt_at, dd.id
+	FOR UPDATE OF dd SKIP LOCKED
+	LIMIT $4`,
+		args: []any{channelID, NotifyStatePending, NotifyStateSending, limit},
+	}, nil)
+}
+
 // DigestBatchDue 报告该渠道是否已攒够一个到期批次：存在待发投递，且**最老的那条**
 // 年龄已达到汇总周期。
 //
@@ -186,8 +223,10 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
   SELECT 1 FROM notification_deliveries d
   JOIN notification_channels c ON c.id = d.channel_id
   JOIN notification_events e ON e.id = d.event_id
+  LEFT JOIN findings f ON f.id = e.finding_id
   WHERE d.channel_id = $1 AND d.state IN ($2,$3) AND c.enabled
-	  AND e.kind <> 'task_llm_error'
+		  AND e.kind NOT IN ('task_llm_error','task_honeypot_detected')
+		  AND (f.id IS NULL OR `+findingTargetHoneypotNotAvoidedSQL+`)
   GROUP BY d.channel_id
   HAVING min(d.created_at) <= now() - make_interval(secs => $4)
 )`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds())).Scan(&due)
@@ -223,8 +262,10 @@ func (d *DB) ClaimDigestBatch(ctx context.Context, channelID int64, limit int, l
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
 JOIN notification_events e ON e.id = dd.event_id
+LEFT JOIN findings f ON f.id = e.finding_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now() AND c.enabled
-  AND e.kind <> 'task_llm_error'
+	  AND e.kind NOT IN ('task_llm_error','task_honeypot_detected')
+	  AND (f.id IS NULL OR ` + findingTargetHoneypotNotAvoidedSQL + `)
 ORDER BY dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $4`,
@@ -382,12 +423,24 @@ func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) err
 func (d *DB) RetryNotificationDelivery(ctx context.Context, id int64) error {
 	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$2, attempts=0, next_attempt_at=now(), last_error=''
-WHERE id=$1 AND state IN ($3,$4)`, id, NotifyStatePending, NotifyStateFailed, NotifyStateSkipped)
+	WHERE id=$1 AND state IN ($3,$4)
+	  AND NOT EXISTS (
+		SELECT 1
+		FROM notification_events event
+		JOIN findings finding ON finding.id=event.finding_id
+		JOIN exploration_nodes node ON node.id=finding.node_id
+		JOIN task_target_honeypots risk ON risk.task_id=finding.task_id
+			AND risk.status IN ('avoided','isolated')
+			AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
+			AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
+			AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
+		WHERE event.id=notification_deliveries.event_id
+	)`, id, NotifyStatePending, NotifyStateFailed, NotifyStateSkipped)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("投递 %d 不存在或当前状态不允许重发", id)
+		return fmt.Errorf("投递 %d 不存在、当前状态不允许重发或目标已标记为蜜罐", id)
 	}
 	return nil
 }

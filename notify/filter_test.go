@@ -169,3 +169,25 @@ func TestMatchLLMErrorRequiresOptInAndRespectsTaskScope(t *testing.T) {
 		t.Fatal("匹配任务范围的 LLM 异常应投递")
 	}
 }
+
+func TestMatchTaskHoneypotUsesSafetyFilters(t *testing.T) {
+	ev := Snapshot{
+		Kind:      EventTaskHoneypotDetected,
+		TaskID:    29,
+		Severity:  "critical",
+		AssetIDs:  []int64{7},
+		VulnClass: "目标蜜罐规避",
+	}
+	if !Match(Filter{}, ev) {
+		t.Fatal("默认渠道必须接收蜜罐规避告警")
+	}
+	if Match(Filter{TaskIDs: []int64{28}}, ev) {
+		t.Fatal("蜜罐规避告警必须遵循任务范围")
+	}
+	if Match(Filter{AssetIDs: []int64{8}}, ev) {
+		t.Fatal("蜜罐规避告警必须遵循资产范围")
+	}
+	if !Match(Filter{MinSeverity: "critical", TaskIDs: []int64{29}, AssetIDs: []int64{7}}, ev) {
+		t.Fatal("匹配范围与等级的蜜罐规避告警应投递")
+	}
+}

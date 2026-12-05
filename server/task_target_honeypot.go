@@ -1,15 +1,18 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/notify"
 )
 
 type taskTargetHoneypotReq struct {
@@ -147,6 +150,22 @@ func (s *Server) avoidTaskTargetHoneypot(task *Task, taskID int64, pg *db.DB, in
 			TaskID: taskID, Source: "target_asset", EventType: "target_honeypot_avoided", Severity: "warning", Detail: "classification=" + classification,
 		}); err != nil {
 			log.Printf("[honeypot-avoidance] task %d 写入规避审计事件失败: %v", taskID, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pg.SkipFindingNotificationsForTargetHoneypot(ctx, taskID, input.AssetID, input.Port, input.Scheme); err != nil {
+			log.Printf("[honeypot-avoidance] task %d 取消蜜罐漏洞通知失败: %v", taskID, err)
+		}
+		if _, err := pg.AddNotificationEvent(ctx, notify.EventTaskHoneypotDetected, 0, notify.Snapshot{
+			Kind:      notify.EventTaskHoneypotDetected,
+			TaskID:    taskID,
+			Name:      "已识别目标蜜罐并规避",
+			VulnClass: "目标蜜罐规避",
+			Severity:  "critical",
+			Summary:   "已停止对疑似蜜罐服务的后续访问，请在任务安全事件中复核。",
+			AssetIDs:  []int64{input.AssetID},
+		}); err != nil {
+			log.Printf("[honeypot-avoidance] task %d 登记蜜罐通知失败: %v", taskID, err)
 		}
 	}
 	task.Notify()
