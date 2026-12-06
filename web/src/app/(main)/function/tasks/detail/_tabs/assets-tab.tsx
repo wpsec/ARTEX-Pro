@@ -137,6 +137,45 @@ function endpointForAsset(asset: Asset): { port: number; scheme: HoneypotScheme 
   return null;
 }
 
+function honeypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
+  const assessment = risk.llm_assessment;
+  if (!assessment) return null;
+  if (assessment.state === "failed") return "LLM 建议不可用";
+  switch (assessment.assessment) {
+    case "needs_verification":
+      return "LLM：建议独立核验";
+    case "suspected":
+      return "LLM：倾向可疑";
+    case "normal":
+      return "LLM：倾向正常";
+    default:
+      return "LLM：评估中";
+  }
+}
+
+function honeypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
+  const assessment = risk.llm_assessment;
+  if (!assessment) return "";
+  if (assessment.state === "failed") return `LLM 评估未形成建议：${assessment.failure_class ?? "unknown"}`;
+  const reason: Record<string, string> = {
+    fixed_signals_support_suspicion: "固定线索支持可疑判断",
+    fixed_signals_inconclusive: "固定线索不足以判断",
+    fixed_signals_conflict: "固定线索之间存在矛盾",
+    prioritize_independent_verification: "建议优先安排独立核验",
+  };
+  const verification: Record<string, string> = {
+    none: "无需额外建议",
+    independent_request: "独立请求",
+    cross_service_comparison: "跨服务对照",
+  };
+  return [
+    `原因：${reason[assessment.reason_code ?? ""] ?? "无"}`,
+    `建议：${verification[assessment.recommended_verification ?? ""] ?? "无"}`,
+    `支持信号：${assessment.supporting_signal_ids.join(", ") || "无"}`,
+    `反对信号：${assessment.counter_signal_ids.join(", ") || "无"}`,
+  ].join("\n");
+}
+
 function honeypotEndpointKey(assetID: number, port: number, scheme: string): string {
   return `${assetID}:${port}:${scheme}`;
 }
@@ -417,7 +456,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [targetHoneypots, setTargetHoneypots] = React.useState<TaskTargetHoneypot[]>([]);
   const [riskTarget, setRiskTarget] = React.useState<{ asset: Asset; port: number } | null>(null);
   const [riskScheme, setRiskScheme] = React.useState<HoneypotScheme>("tcp");
-  const [riskSignal, setRiskSignal] = React.useState<TaskTargetHoneypot["signal"]>("operator_review");
+  const [riskSignal, setRiskSignal] = React.useState<TaskTargetHoneypot["signal"]>("deception_fingerprint");
   const [riskConfidence, setRiskConfidence] = React.useState<TaskTargetHoneypot["confidence"]>("medium");
   const [riskSaving, setRiskSaving] = React.useState(false);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
@@ -530,7 +569,11 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         signal: riskSignal,
         confidence: riskConfidence,
       });
-      toast.success(`已登记并规避 ${honeypotAssetLabel(riskTarget.asset)} · ${riskTarget.port}/${riskScheme}`);
+      toast.success(
+        riskSignal === "operator_review"
+          ? `已确认并规避 ${honeypotAssetLabel(riskTarget.asset)} · ${riskTarget.port}/${riskScheme}`
+          : `已登记可疑线索 ${honeypotAssetLabel(riskTarget.asset)} · ${riskTarget.port}/${riskScheme}`,
+      );
       setRiskTarget(null);
       refresh();
     } catch (reason) {
@@ -564,6 +607,13 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       toast.error(`解除隔离失败：${String((reason as Error)?.message ?? reason)}`);
     }
   };
+
+  let reportTargetHoneypotLabel = "登记可疑线索";
+  if (riskSaving) {
+    reportTargetHoneypotLabel = "登记中";
+  } else if (riskSignal === "operator_review") {
+    reportTargetHoneypotLabel = "确认并规避此端点";
+  }
 
   const remove = async () => {
     if (!removeTarget) return;
@@ -672,15 +722,27 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       );
     }
     return (
-      <Button
-        variant="ghost"
-        size="sm"
-        className="gap-1 px-2 text-amber-700 hover:text-amber-800 dark:text-amber-300"
-        onClick={() => setIsolateRisk(risk)}
-        title="确认隔离该服务端点"
-      >
-        <ShieldAlertIcon className="size-3.5" /> 待复核
-      </Button>
+      <div className="inline-flex items-center gap-1">
+        {honeypotLLMAssessmentLabel(risk) && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Badge variant="outline" className="max-w-36 truncate font-normal text-[10px]">
+                {honeypotLLMAssessmentLabel(risk)}
+              </Badge>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-sm whitespace-pre-line">{honeypotLLMAssessmentDetail(risk)}</TooltipContent>
+          </Tooltip>
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          className="gap-1 px-2 text-amber-700 hover:text-amber-800 dark:text-amber-300"
+          onClick={() => setIsolateRisk(risk)}
+          title="确认隔离该服务端点"
+        >
+          <ShieldAlertIcon className="size-3.5" /> 待复核
+        </Button>
+      </div>
     );
   }
 
@@ -952,7 +1014,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             <SheetTitle>登记疑似蜜罐服务端点</SheetTitle>
             <SheetDescription className="[overflow-wrap:anywhere]">
               {riskTarget
-                ? `为“${honeypotAssetLabel(riskTarget.asset)} · ${riskTarget.port}/${riskScheme}”登记线索。提交后只规避该服务端点；该主机的其他端口和当前任务中的其他目标仍可测试。`
+                ? `为“${honeypotAssetLabel(riskTarget.asset)} · ${riskTarget.port}/${riskScheme}”登记线索。普通线索只标记为可疑；选择“操作员复核”才会规避该服务端点。`
                 : "登记固定分类线索。"}
             </SheetDescription>
           </SheetHeader>
@@ -1004,7 +1066,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 </SelectContent>
               </Select>
             </div>
-            <p className="text-muted-foreground text-xs">端口：{riskTarget?.port ?? "—"}。风险记录会保留协议信息；规避规则只限制此服务端口。</p>
+            <p className="text-muted-foreground text-xs">
+              端口：{riskTarget?.port ?? "—"}。非 HTTP 服务的展示协议来自已记录的服务指纹；执行拦截仍使用 TCP 传输层规则。
+            </p>
           </div>
           <SheetFooter>
             <Button variant="outline" onClick={() => setRiskTarget(null)} disabled={riskSaving}>
@@ -1012,7 +1076,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             </Button>
             <Button onClick={() => void reportTargetHoneypot()} disabled={riskSaving || !riskTarget}>
               {riskSaving ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
-              {riskSaving ? "登记中" : "登记并规避此端点"}
+              {reportTargetHoneypotLabel}
             </Button>
           </SheetFooter>
         </SheetContent>

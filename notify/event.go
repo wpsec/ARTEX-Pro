@@ -17,6 +17,9 @@ type Snapshot struct {
 	Severity  string  `json:"severity"`
 	Summary   string  `json:"summary"`
 	AssetIDs  []int64 `json:"asset_ids"`
+	// HoneypotEndpoints 仅 task_honeypot_detected 使用。它是服务端根据已授权资产
+	// 生成的精确服务地址，避免在通知渠道里重新拼接或暴露原始响应内容。
+	HoneypotEndpoints []string `json:"honeypot_endpoints,omitempty"`
 	// 仅 kind=finding_status_changed 时非空。
 	FromStatus string `json:"from_status,omitempty"`
 	ToStatus   string `json:"to_status,omitempty"`
@@ -33,6 +36,10 @@ type Item struct {
 	VulnClass string
 	Severity  string
 	Summary   string
+	// CVSSScore 是已保存交付报告中的 CVSS 4.0 Base 分数；为空时尚未完成评估。
+	CVSSScore string
+	// HoneypotEndpoints 仅蜜罐告警使用，格式为 scheme://host:port。
+	HoneypotEndpoints []string
 	// Assets 是解析后的资产展示名（如域名/IP）。由 server 层填充——
 	// 本包不碰数据库，拿不到名字。
 	Assets []string
@@ -45,6 +52,25 @@ type Item struct {
 
 // IsStatusChange 报告该条目是否为状态变更事件。
 func (i Item) IsStatusChange() bool { return i.FromStatus != "" || i.ToStatus != "" }
+
+// IsHoneypotAlert 把任务级蜜罐事件与漏洞通知明确区分，避免被误读为漏洞等级。
+func (i Item) IsHoneypotAlert() bool { return i.EventKind == EventTaskHoneypotDetected }
+
+// IsFindingNotification 区分漏洞事件与任务级运行告警，后者没有 CVSS 概念。
+func (i Item) IsFindingNotification() bool {
+	return i.EventKind != EventTaskHoneypotDetected && i.EventKind != EventTaskLLMError
+}
+
+// NotificationTitle 返回通知首行。蜜罐告警使用固定的业务标题，漏洞使用危害等级。
+func (i Item) NotificationTitle() string {
+	if i.IsHoneypotAlert() {
+		return "[蜜罐告警] 发现蜜罐服务"
+	}
+	if i.EventKind == EventTaskLLMError {
+		return "[系统告警] " + i.Title()
+	}
+	return "[" + SeverityLabel(i.Severity) + "] " + i.Title()
+}
 
 // Title 返回条目的展示标题：优先人工命名的 name，回退漏洞类型 vulnclass，
 // 两者都空时用一个占位符——绝不输出空标题。

@@ -10,7 +10,7 @@ import (
 
 var (
 	ErrFindingTargetEndpointInvalid    = errors.New("漏洞目标端点无效")
-	ErrFindingTargetHoneypotSuppressed = errors.New("漏洞目标端点存在未解除的蜜罐风险，交付已阻止")
+	ErrFindingTargetHoneypotSuppressed = errors.New("漏洞目标端点已确认蜜罐风险，交付已阻止")
 	ErrFindingTargetHoneypotAvoided    = ErrFindingTargetHoneypotSuppressed
 )
 
@@ -55,21 +55,32 @@ type findingTargetHoneypotQueryer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-// findingTargetHoneypotSuppressedSQL hides findings while their exact endpoint
-// has an unresolved honeypot assessment. It compares JSON text instead of
-// casting payload supplied by older deployments.
+// findingTargetHoneypotSuppressedSQL hides findings only after the exact
+// endpoint has been confirmed for avoidance or isolation. A suspected endpoint
+// remains deliverable with an explicit warning so its evidence can be reviewed.
 const findingTargetHoneypotSuppressedSQL = `EXISTS (
 	SELECT 1
 	FROM task_target_honeypots risk
 	JOIN exploration_nodes node ON node.id=f.node_id
 	WHERE risk.task_id=f.task_id
-	  AND risk.status IN ('suspected','avoided','isolated')
+	  AND risk.status IN ('avoided','isolated')
 	  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
 	  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
 	  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
 )`
 
 const findingTargetHoneypotNotSuppressedSQL = `NOT ` + findingTargetHoneypotSuppressedSQL
+
+const findingTargetHoneypotSuspectedSQL = `EXISTS (
+	SELECT 1
+	FROM task_target_honeypots risk
+	JOIN exploration_nodes node ON node.id=f.node_id
+	WHERE risk.task_id=f.task_id
+	  AND risk.status='suspected'
+	  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
+	  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
+	  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
+)`
 
 func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
 	if taskID <= 0 || endpoint == nil {
@@ -94,9 +105,23 @@ func findingTargetEndpointSuppressed(queryer findingTargetHoneypotQueryer, taskI
 		SELECT 1
 		FROM task_target_honeypots
 		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
-		  AND status IN ('suspected','avoided','isolated')
+		  AND status IN ('avoided','isolated')
 	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&suppressed)
 	return suppressed, err
+}
+
+func findingTargetEndpointSuspected(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
+	if taskID <= 0 || endpoint == nil {
+		return false, nil
+	}
+	var suspected bool
+	err := queryer.QueryRow(`SELECT EXISTS(
+		SELECT 1
+		FROM task_target_honeypots
+		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
+		  AND status='suspected'
+	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&suspected)
+	return suspected, err
 }
 
 func findingTargetHostBehaviorCorroborated(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
@@ -162,6 +187,14 @@ func findingTargetHoneypotSuppressed(queryer findingTargetHoneypotQueryer, findi
 	return findingTargetHostBehaviorCorroborated(queryer, taskID, endpoint)
 }
 
+func findingTargetHoneypotSuspected(queryer findingTargetHoneypotQueryer, findingID int64) (bool, error) {
+	taskID, endpoint, err := findingTargetEndpointForFinding(queryer, findingID)
+	if err != nil || endpoint == nil {
+		return false, err
+	}
+	return findingTargetEndpointSuspected(queryer, taskID, endpoint)
+}
+
 // FindingTargetHoneypotAvoided reports whether this finding's recorded endpoint
 // is currently avoided or isolated. Legacy findings without endpoint provenance
 // deliberately remain readable rather than being guessed from asset membership.
@@ -172,7 +205,7 @@ func (d *DB) FindingTargetHoneypotAvoided(findingID int64) (bool, error) {
 	return findingTargetHoneypotAvoided(d, findingID)
 }
 
-// FindingTargetHoneypotSuppressed reports an unresolved endpoint assessment or
+// FindingTargetHoneypotSuppressed reports an avoided or isolated endpoint, or
 // a corroborated multi-service honeypot verdict for the task-scoped host.
 func (d *DB) FindingTargetHoneypotSuppressed(findingID int64) (bool, error) {
 	if findingID <= 0 {
@@ -181,10 +214,19 @@ func (d *DB) FindingTargetHoneypotSuppressed(findingID int64) (bool, error) {
 	return findingTargetHoneypotSuppressed(d, findingID)
 }
 
+// FindingTargetHoneypotSuspected reports whether this finding's exact endpoint
+// has an unresolved low-confidence honeypot assessment.
+func (d *DB) FindingTargetHoneypotSuspected(findingID int64) (bool, error) {
+	if findingID <= 0 {
+		return false, fmt.Errorf("%w: finding_id 必须为正整数", ErrFindingTargetEndpointInvalid)
+	}
+	return findingTargetHoneypotSuspected(d, findingID)
+}
+
 // TaskTargetHoneypotReportSuppressed keeps endpoint-less legacy findings out of
-// reports once the task has an unresolved target-honeypot assessment. Legacy nodes
-// lack the provenance required for a safe endpoint match, so reporting them would
-// otherwise turn an uncertainty into a potentially unsafe disclosure.
+// reports after a confirmed target-honeypot assessment. Legacy nodes lack the
+// provenance required for a safe endpoint match, so they cannot be separated
+// safely once the task has an avoided or isolated target.
 func (d *DB) TaskTargetHoneypotReportSuppressed(taskID int64) (bool, error) {
 	if taskID <= 0 {
 		return false, fmt.Errorf("%w: task_id 必须为正整数", ErrFindingTargetEndpointInvalid)
@@ -192,9 +234,33 @@ func (d *DB) TaskTargetHoneypotReportSuppressed(taskID int64) (bool, error) {
 	var suppressed bool
 	err := d.QueryRow(`SELECT EXISTS(
 		SELECT 1 FROM task_target_honeypots
-		WHERE task_id=$1 AND status IN ('suspected','avoided','isolated')
+		WHERE task_id=$1 AND status IN ('avoided','isolated')
 	)`, taskID).Scan(&suppressed)
 	return suppressed, err
+}
+
+// SuspectedFindingNodeIDs returns exact-endpoint findings that remain
+// deliverable but require a visible suspected-honeypot warning.
+func (d *DB) SuspectedFindingNodeIDs(taskID int64) (map[int64]struct{}, error) {
+	result := map[int64]struct{}{}
+	if taskID <= 0 {
+		return result, nil
+	}
+	rows, err := d.Query(`SELECT f.node_id
+		FROM findings f
+		WHERE f.task_id=$1 AND f.node_id IS NOT NULL AND `+findingTargetHoneypotSuspectedSQL, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nodeID int64
+		if err := rows.Scan(&nodeID); err != nil {
+			return nil, err
+		}
+		result[nodeID] = struct{}{}
+	}
+	return result, rows.Err()
 }
 
 // ReportableFindingNodeIDs returns findings that may appear in a task report.

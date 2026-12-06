@@ -14,11 +14,12 @@ import (
 
 // Input bundles what the report needs.
 type Input struct {
-	Title       string
-	Goal        string
-	GeneratedAt time.Time
-	AssetCounts map[string]int
-	Findings    []*db.Node
+	Title                   string
+	Goal                    string
+	GeneratedAt             time.Time
+	AssetCounts             map[string]int
+	Findings                []*db.Node
+	SuspectedFindingNodeIDs map[int64]struct{}
 }
 
 type findingView struct {
@@ -27,9 +28,10 @@ type findingView struct {
 	Severity  string
 	Summary   string
 	PoC       string
+	Suspected bool
 }
 
-func parseFinding(n *db.Node) findingView {
+func parseFinding(n *db.Node, suspected map[int64]struct{}) findingView {
 	var p struct {
 		VulnClass string `json:"vulnclass"`
 		Name      string `json:"name"`
@@ -40,7 +42,8 @@ func parseFinding(n *db.Node) findingView {
 		} `json:"evidence"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
-	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
+	_, markedSuspected := suspected[n.ID]
+	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC, markedSuspected}
 }
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
@@ -76,11 +79,15 @@ func Markdown(in Input) string {
 	} else {
 		fs := make([]findingView, 0, len(in.Findings))
 		for _, n := range in.Findings {
-			fs = append(fs, parseFinding(n))
+			fs = append(fs, parseFinding(n, in.SuspectedFindingNodeIDs))
 		}
 		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
 		for i, f := range fs {
-			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
+			name := nz(f.Name, nz(f.VulnClass, "未分类"))
+			if f.Suspected {
+				name = "【疑似蜜罐】" + name
+			}
+			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), name)
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
 			if f.PoC != "" {
 				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)

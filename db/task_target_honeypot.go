@@ -34,22 +34,26 @@ var (
 // stores only fixed classifications; target responses and command output belong in
 // the existing evidence flow and must not become an execution-control side channel.
 type TaskTargetHoneypot struct {
-	ID          int64      `json:"id"`
-	TaskID      int64      `json:"task_id"`
-	AssetID     int64      `json:"asset_id"`
-	Port        *int       `json:"port,omitempty"`
-	Scheme      string     `json:"scheme"`
-	IntentID    *int64     `json:"intent_id,omitempty"`
-	Source      string     `json:"source"`
-	Signal      string     `json:"signal"`
-	Confidence  string     `json:"confidence"`
-	Status      string     `json:"status"`
-	BlockRuleID *int64     `json:"block_rule_id,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-	AvoidedAt   *time.Time `json:"avoided_at,omitempty"`
-	IsolatedAt  *time.Time `json:"isolated_at,omitempty"`
-	ResolvedAt  *time.Time `json:"resolved_at,omitempty"`
+	ID                  int64      `json:"id"`
+	TaskID              int64      `json:"task_id"`
+	AssetID             int64      `json:"asset_id"`
+	Port                *int       `json:"port,omitempty"`
+	Scheme              string     `json:"scheme"`
+	ApplicationProtocol string     `json:"application_protocol,omitempty"`
+	IntentID            *int64     `json:"intent_id,omitempty"`
+	Source              string     `json:"source"`
+	Signal              string     `json:"signal"`
+	Confidence          string     `json:"confidence"`
+	Status              string     `json:"status"`
+	Verified            bool       `json:"verified"`
+	VerificationBasis   string     `json:"verification_basis,omitempty"`
+	BlockRuleID         *int64     `json:"block_rule_id,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	VerifiedAt          *time.Time `json:"verified_at,omitempty"`
+	AvoidedAt           *time.Time `json:"avoided_at,omitempty"`
+	IsolatedAt          *time.Time `json:"isolated_at,omitempty"`
+	ResolvedAt          *time.Time `json:"resolved_at,omitempty"`
 }
 
 // TaskTargetHoneypotInput accepts fixed labels and an exact service endpoint. The
@@ -78,6 +82,7 @@ type TaskTargetHoneypotIsolation struct {
 type TaskTargetHoneypotSignalDecision struct {
 	EndpointCorroborated     bool
 	AssetClusterCorroborated bool
+	Risk                     *TaskTargetHoneypot
 }
 
 const (
@@ -102,6 +107,31 @@ func validTargetHoneypotSignal(value string) bool {
 
 func validTargetHoneypotConfidence(value string) bool {
 	return value == "low" || value == "medium" || value == "high"
+}
+
+// targetHoneypotApplicationProtocol accepts only service names that identify an
+// application protocol. Port numbers and generic product labels are deliberately
+// excluded: they are not sufficient evidence to display a protocol URL.
+func targetHoneypotApplicationProtocol(serviceType, serviceName string) string {
+	if strings.EqualFold(strings.TrimSpace(serviceType), "http") {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(serviceName)) {
+	case "redis":
+		return "redis"
+	case "mysql":
+		return "mysql"
+	case "postgres", "postgresql":
+		return "postgresql"
+	case "mongodb", "mongo":
+		return "mongodb"
+	case "mssql", "sqlserver":
+		return "mssql"
+	case "ssh", "smtp", "ftp", "telnet", "dns", "ldap", "amqp", "memcached", "kafka", "mqtt":
+		return strings.ToLower(strings.TrimSpace(serviceName))
+	default:
+		return ""
+	}
 }
 
 func normalizeTaskTargetHoneypotInput(input TaskTargetHoneypotInput) (TaskTargetHoneypotInput, error) {
@@ -129,11 +159,12 @@ func normalizeTaskTargetHoneypotInput(input TaskTargetHoneypotInput) (TaskTarget
 func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHoneypot, error) {
 	var risk TaskTargetHoneypot
 	var intentID, blockRuleID, port sql.NullInt64
-	var avoidedAt, isolatedAt, resolvedAt sql.NullTime
+	var verifiedAt, avoidedAt, isolatedAt, resolvedAt sql.NullTime
 	if err := row.Scan(
 		&risk.ID, &risk.TaskID, &risk.AssetID, &intentID, &risk.Source, &risk.Signal,
 		&risk.Confidence, &risk.Status, &blockRuleID, &risk.CreatedAt, &risk.UpdatedAt,
-		&avoidedAt, &isolatedAt, &resolvedAt, &port, &risk.Scheme,
+		&verifiedAt, &risk.VerificationBasis, &avoidedAt, &isolatedAt, &resolvedAt,
+		&port, &risk.Scheme, &risk.ApplicationProtocol,
 	); err != nil {
 		return nil, err
 	}
@@ -156,12 +187,23 @@ func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHon
 	if resolvedAt.Valid {
 		risk.ResolvedAt = &resolvedAt.Time
 	}
+	if verifiedAt.Valid {
+		risk.Verified = true
+		risk.VerifiedAt = &verifiedAt.Time
+	} else if risk.Status == TaskTargetHoneypotStatusAvoided || risk.Status == TaskTargetHoneypotStatusIsolated {
+		// Rows created before verification metadata was introduced already have a
+		// containment decision and must not appear less certain after upgrade.
+		risk.Verified = true
+		if risk.VerificationBasis == "" {
+			risk.VerificationBasis = "legacy_containment"
+		}
+	}
 	return &risk, nil
 }
 
-const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, avoided_at, isolated_at, resolved_at, target_port, target_scheme`
+const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, verified_at, verification_basis, avoided_at, isolated_at, resolved_at, target_port, target_scheme, application_protocol`
 
-const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port, risk.target_scheme`
+const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.verified_at, risk.verification_basis, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port, risk.target_scheme, risk.application_protocol`
 
 // ListTaskTargetHoneypots returns task-local risk assessments. Shared assets are
 // intentionally not queried outside the task because an assessment is contextual.
@@ -257,6 +299,17 @@ func (d *DB) ListTaskTargetHoneypotsSearchPage(taskID int64, assetIDs []int64, o
 				ELSE ''
 			END), lower(%[1]s)) > 0 OR
 			strpos(lower(task_target_honeypots.target_scheme), lower(%[1]s)) > 0 OR
+			strpos(lower(task_target_honeypots.application_protocol), lower(%[1]s)) > 0 OR
+			strpos(lower(task_target_honeypots.verification_basis), lower(%[1]s)) > 0 OR
+			strpos(lower(CASE task_target_honeypots.verification_basis
+				WHEN 'direct_interaction' THEN '直接交互证据'
+				WHEN 'independent_evidence' THEN '独立证据交叉验证'
+				WHEN 'asset_behavior_cluster' THEN '跨服务行为聚集'
+				WHEN 'operator_review' THEN '操作员确认'
+				WHEN 'automatic_verified' THEN '自动验证'
+				WHEN 'legacy_containment' THEN '历史处置记录'
+				ELSE ''
+			END), lower(%[1]s)) > 0 OR
 			strpos(task_target_honeypots.asset_id::text, %[1]s) > 0 OR
 			strpos(COALESCE(task_target_honeypots.target_port::text, ''), %[1]s) > 0 OR
 			strpos(COALESCE(task_target_honeypots.intent_id::text, ''), %[1]s) > 0 OR
@@ -303,6 +356,23 @@ func (d *DB) ListTaskTargetHoneypotsSearchPage(taskID int64, assetIDs []int64, o
 
 type taskTargetHoneypotQueryer interface {
 	QueryRow(string, ...any) *sql.Row
+}
+
+func taskTargetHoneypotApplicationProtocol(queryer taskTargetHoneypotQueryer, taskID, assetID int64) (string, error) {
+	var serviceType, serviceName string
+	err := queryer.QueryRow(`
+		SELECT COALESCE(asset.service_type,''), COALESCE(asset.service_name,'')
+		FROM tasks task
+		JOIN assets asset ON asset.id=$2 AND task.id=ANY(asset.task_ids)
+		WHERE task.id=$1 AND task.deleted_at IS NULL`, taskID, assetID).
+		Scan(&serviceType, &serviceName)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w: task or task asset does not exist", ErrTaskTargetHoneypotNotFound)
+		}
+		return "", err
+	}
+	return targetHoneypotApplicationProtocol(serviceType, serviceName), nil
 }
 
 // RecordTaskTargetHoneypot records or refreshes a reviewable signal. It proves the
@@ -366,9 +436,11 @@ func (d *DB) RecordTaskTargetHoneypotWithDecision(input TaskTargetHoneypotInput)
 	decision := TaskTargetHoneypotSignalDecision{
 		EndpointCorroborated: CorroboratesTaskTargetHoneypotSignal(previous, input),
 	}
-	if _, err := recordTaskTargetHoneypot(tx, input); err != nil {
+	risk, err := recordTaskTargetHoneypot(tx, input)
+	if err != nil {
 		return TaskTargetHoneypotSignalDecision{}, err
 	}
+	decision.Risk = risk
 	decision.AssetClusterCorroborated, err = taskTargetHoneypotAssetClusterCorroborated(tx, input.TaskID, hostKey)
 	if err != nil {
 		return TaskTargetHoneypotSignalDecision{}, err
@@ -473,10 +545,9 @@ func taskTargetHoneypotAssetClusterCorroborated(queryer interface {
 	return mediumClusterCorroborated || len(highInteractionTrapPorts) >= minTargetHoneypotHighTrapPorts, nil
 }
 
-// CorroboratesTaskTargetHoneypotSignal accepts only a product fingerprint paired
-// with a different signal category from the detector on the same endpoint. A
-// single static response never produces automatic containment: the Worker must
-// independently report medium behavioral evidence for another category.
+// CorroboratesTaskTargetHoneypotSignal requires independent detector and Worker
+// observations from separate intents. A single static response cannot contain an
+// endpoint; the combined evidence must reach the medium threshold.
 func CorroboratesTaskTargetHoneypotSignal(previous *TaskTargetHoneypot, current TaskTargetHoneypotInput) bool {
 	if previous == nil || previous.Port == nil || previous.Status != TaskTargetHoneypotStatusSuspected ||
 		previous.Source == current.Source || previous.Signal == current.Signal {
@@ -492,14 +563,30 @@ func CorroboratesTaskTargetHoneypotSignal(previous *TaskTargetHoneypot, current 
 	if previous.AssetID != current.AssetID || *previous.Port != current.Port || previous.Scheme != current.Scheme {
 		return false
 	}
-	return (previous.Confidence == "low" && current.Confidence == "medium") ||
-		(previous.Confidence == "medium" && current.Confidence == "low")
+	return targetHoneypotEvidenceWeight(previous.Confidence)+targetHoneypotEvidenceWeight(current.Confidence) >= 3
+}
+
+func targetHoneypotEvidenceWeight(confidence string) int {
+	switch confidence {
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
 }
 
 func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
+	applicationProtocol, err := taskTargetHoneypotApplicationProtocol(queryer, input.TaskID, input.AssetID)
+	if err != nil {
+		return nil, err
+	}
 	risk, err := scanTaskTargetHoneypot(queryer.QueryRow(`
-		INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence, target_port, target_scheme)
-		SELECT task.id, asset.id, NULLIF($3, 0), $4, $5, $6, $7, $8
+		INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence, target_port, target_scheme, application_protocol)
+		SELECT task.id, asset.id, NULLIF($3, 0), $4, $5, $6, $7, $8, $9
 	FROM tasks task
 	JOIN assets asset ON asset.id=$2 AND task.id=ANY(asset.task_ids)
 	WHERE task.id=$1 AND task.deleted_at IS NULL
@@ -519,12 +606,15 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 	                  THEN task_target_honeypots.signal ELSE EXCLUDED.signal END,
 	    confidence=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
 	                      THEN task_target_honeypots.confidence ELSE EXCLUDED.confidence END,
+	    application_protocol=COALESCE(NULLIF(EXCLUDED.application_protocol,''), task_target_honeypots.application_protocol),
 	    status=CASE WHEN task_target_honeypots.status='resolved' THEN 'suspected' ELSE task_target_honeypots.status END,
 	    block_rule_id=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.block_rule_id END,
+	    verified_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.verified_at END,
+	    verification_basis=CASE WHEN task_target_honeypots.status='resolved' THEN '' ELSE task_target_honeypots.verification_basis END,
 	    avoided_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.avoided_at END,
 	    resolved_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.resolved_at END
 	RETURNING `+taskTargetHoneypotCols,
-		input.TaskID, input.AssetID, input.IntentID, input.Source, input.Signal, input.Confidence, input.Port, input.Scheme))
+		input.TaskID, input.AssetID, input.IntentID, input.Source, input.Signal, input.Confidence, input.Port, input.Scheme, applicationProtocol))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: task or task asset does not exist", ErrTaskTargetHoneypotNotFound)
 	}
@@ -548,7 +638,9 @@ func (d *DB) RecordAndAvoidTaskTargetHoneypot(input TaskTargetHoneypotInput) (*T
 	if err != nil {
 		return nil, err
 	}
-	result, err := containTaskTargetHoneypotTx(tx, input.TaskID, risk.ID, automaticTargetHoneypotAvoidance)
+	mode := automaticTargetHoneypotAvoidance
+	mode.verificationBasis = automaticTargetHoneypotVerificationBasis(input)
+	result, err := containTaskTargetHoneypotTx(tx, input.TaskID, risk.ID, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -592,20 +684,49 @@ type targetHoneypotAsset struct {
 }
 
 type targetHoneypotContainment struct {
-	status    string
-	blockNote string
+	status            string
+	blockNote         string
+	verificationBasis string
 }
 
 var (
 	automaticTargetHoneypotAvoidance = targetHoneypotContainment{
-		status:    TaskTargetHoneypotStatusAvoided,
-		blockNote: "蜜罐识别与规避：中高置信蜜罐自动规避服务端点",
+		status:            TaskTargetHoneypotStatusAvoided,
+		blockNote:         "蜜罐识别与规避：已证实蜜罐自动规避服务端点",
+		verificationBasis: "automatic_verified",
+	}
+	assetBehaviorClusterTargetHoneypotAvoidance = targetHoneypotContainment{
+		status:            TaskTargetHoneypotStatusAvoided,
+		blockNote:         "蜜罐识别与规避：跨服务独立行为证据已证实",
+		verificationBasis: "asset_behavior_cluster",
 	}
 	operatorTargetHoneypotIsolation = targetHoneypotContainment{
-		status:    TaskTargetHoneypotStatusIsolated,
-		blockNote: "蜜罐识别与规避：操作员确认的服务端点隔离",
+		status:            TaskTargetHoneypotStatusIsolated,
+		blockNote:         "蜜罐识别与规避：操作员确认的服务端点隔离",
+		verificationBasis: "operator_review",
 	}
 )
+
+func automaticTargetHoneypotVerificationBasis(input TaskTargetHoneypotInput) string {
+	if input.Source == "operator" {
+		return "operator_review"
+	}
+	if input.Source == "aggregator" || input.Signal == "corroborated_behavior" {
+		return "independent_evidence"
+	}
+	if input.Confidence == "high" && (input.Signal == "interaction_trap" || input.Signal == "malicious_file_delivery") {
+		return "direct_interaction"
+	}
+	return "automatic_verified"
+}
+
+func targetHoneypotContainmentNote(mode targetHoneypotContainment, applicationProtocol string) string {
+	note := mode.blockNote
+	if applicationProtocol != "" {
+		note += "；应用协议指纹=" + applicationProtocol + "；执行拦截协议保持传输层"
+	}
+	return note
+}
 
 // AvoidTaskTargetHoneypot applies an immediate, task-local stop-loss after a
 // valid structured signal. The operator can later confirm isolation or lift the
@@ -675,7 +796,7 @@ func (d *DB) AvoidTaskTargetHoneypotAssetBehaviorCluster(taskID, assetID int64) 
 	}
 	results := make([]*TaskTargetHoneypotIsolation, 0, len(riskIDs))
 	for _, riskID := range riskIDs {
-		result, err := containTaskTargetHoneypotTx(tx, taskID, riskID, automaticTargetHoneypotAvoidance)
+		result, err := containTaskTargetHoneypotTx(tx, taskID, riskID, assetBehaviorClusterTargetHoneypotAvoidance)
 		if err != nil {
 			return nil, false, err
 		}
@@ -750,14 +871,16 @@ func containTaskTargetHoneypotTx(tx *sql.Tx, taskID, riskID int64, mode targetHo
 		if !risk.BlockRuleIDValid() {
 			return nil, fmt.Errorf("%w: avoided risk has no block rule", ErrTaskTargetHoneypotInvalid)
 		}
-		if _, err := tx.Exec(`UPDATE task_intercept_rules SET enabled=true, note=$3 WHERE id=$1 AND task_id=$2`, *risk.BlockRuleID, taskID, mode.blockNote); err != nil {
+		note := targetHoneypotContainmentNote(mode, risk.ApplicationProtocol)
+		if _, err := tx.Exec(`UPDATE task_intercept_rules SET enabled=true, note=$3 WHERE id=$1 AND task_id=$2`, *risk.BlockRuleID, taskID, note); err != nil {
 			return nil, err
 		}
 		risk, err = scanTaskTargetHoneypot(tx.QueryRow(`
 		UPDATE task_target_honeypots
-		SET status='isolated', isolated_at=now(), resolved_at=NULL
+		SET status='isolated', isolated_at=now(), resolved_at=NULL,
+		    verified_at=COALESCE(verified_at, now()), verification_basis=$3
 		WHERE id=$1 AND task_id=$2
-		RETURNING `+taskTargetHoneypotCols, riskID, taskID))
+		RETURNING `+taskTargetHoneypotCols, riskID, taskID, mode.verificationBasis))
 		if err != nil {
 			return nil, err
 		}
@@ -768,25 +891,28 @@ func containTaskTargetHoneypotTx(tx *sql.Tx, taskID, riskID int64, mode targetHo
 	if err != nil {
 		return nil, err
 	}
+	note := targetHoneypotContainmentNote(mode, risk.ApplicationProtocol)
 	var blockRuleID int64
 	if err := tx.QueryRow(`
 	INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
 	VALUES ($1, true, 'block', $2, $3, $4)
-	RETURNING id`, taskID, kind, pattern, mode.blockNote).Scan(&blockRuleID); err != nil {
+	RETURNING id`, taskID, kind, pattern, note).Scan(&blockRuleID); err != nil {
 		return nil, err
 	}
 	if mode.status == TaskTargetHoneypotStatusAvoided {
 		risk, err = scanTaskTargetHoneypot(tx.QueryRow(`
 		UPDATE task_target_honeypots
-		SET status='avoided', block_rule_id=$3, avoided_at=now(), isolated_at=NULL, resolved_at=NULL
+		SET status='avoided', block_rule_id=$3, avoided_at=now(), isolated_at=NULL, resolved_at=NULL,
+		    verified_at=now(), verification_basis=$4
 		WHERE id=$1 AND task_id=$2
-		RETURNING `+taskTargetHoneypotCols, riskID, taskID, blockRuleID))
+		RETURNING `+taskTargetHoneypotCols, riskID, taskID, blockRuleID, mode.verificationBasis))
 	} else {
 		risk, err = scanTaskTargetHoneypot(tx.QueryRow(`
 		UPDATE task_target_honeypots
-		SET status='isolated', block_rule_id=$3, isolated_at=now(), resolved_at=NULL
+		SET status='isolated', block_rule_id=$3, isolated_at=now(), resolved_at=NULL,
+		    verified_at=now(), verification_basis=$4
 		WHERE id=$1 AND task_id=$2
-		RETURNING `+taskTargetHoneypotCols, riskID, taskID, blockRuleID))
+		RETURNING `+taskTargetHoneypotCols, riskID, taskID, blockRuleID, mode.verificationBasis))
 	}
 	if err != nil {
 		return nil, err
@@ -825,7 +951,7 @@ func (d *DB) ResolveTaskTargetHoneypot(taskID, riskID int64) (*TaskTargetHoneypo
 	}
 	risk, err := scanTaskTargetHoneypot(tx.QueryRow(`
 	UPDATE task_target_honeypots
-	SET status='resolved', resolved_at=now()
+	SET status='resolved', resolved_at=now(), verified_at=NULL, verification_basis=''
 	WHERE id=$1 AND task_id=$2
 	RETURNING `+taskTargetHoneypotCols, riskID, taskID))
 	if err != nil {

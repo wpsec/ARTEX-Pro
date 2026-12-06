@@ -44,18 +44,18 @@ var severityRank = map[string]int{
 // SeverityRank 返回级别的序数；未知级别返回 0。
 func SeverityRank(severity string) int { return severityRank[severity] }
 
-// SeverityLabel 返回带 emoji 的中文级别名，用于消息标题与卡片配色。
+// SeverityLabel 返回中文级别名，用于消息标题与卡片配色。
 // 未知级别原样回显，不臆造。
 func SeverityLabel(severity string) string {
 	switch severity {
 	case "critical":
-		return "🔴 严重"
+		return "严重"
 	case "high":
-		return "🟠 高危"
+		return "高危"
 	case "medium":
-		return "🟡 中危"
+		return "中危"
 	case "low":
-		return "🔵 低危"
+		return "低危"
 	default:
 		return severity
 	}

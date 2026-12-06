@@ -125,12 +125,15 @@ async function loadTaskDeliveryReport(
         const recorded = documents[start + index];
         const detailed = saved.has_detailed_report;
         if (!saved.exists) return { ...recorded, delivery: "missing", detailed };
+        const reportName = finding.honeypot_suspected
+          ? `【疑似蜜罐】${finding.name || finding.vulnclass}`
+          : finding.name;
         const {
           markdown: report,
           severity,
           issues,
         } = prepareDeveloperDeliveryReport(saved.content, {
-          name: finding.name,
+          name: reportName,
           category: finding.vulnclass,
           summary: finding.summary,
           findingId: id,

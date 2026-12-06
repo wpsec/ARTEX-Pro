@@ -1548,11 +1548,14 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
     intent_id     BIGINT,
     target_port   INTEGER NOT NULL DEFAULT 0 CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535),
     target_scheme TEXT NOT NULL DEFAULT 'unknown' CHECK (target_scheme IN ('http','https','tcp','unknown')),
+	application_protocol TEXT NOT NULL DEFAULT '',
     source        TEXT NOT NULL CHECK (source IN ('operator','detector','worker','aggregator')),
     signal        TEXT NOT NULL CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service','corroborated_behavior')),
     confidence    TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
     status        TEXT NOT NULL DEFAULT 'suspected' CONSTRAINT task_target_honeypots_status_check CHECK (status IN ('suspected','avoided','isolated','resolved')),
     block_rule_id BIGINT REFERENCES task_intercept_rules(id) ON DELETE SET NULL,
+	verified_at   TIMESTAMPTZ,
+	verification_basis TEXT NOT NULL DEFAULT '',
     avoided_at    TIMESTAMPTZ,
     isolated_at   TIMESTAMPTZ,
     resolved_at   TIMESTAMPTZ,
@@ -1562,10 +1565,15 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS avoided_at TIMESTAMPTZ;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_port INTEGER;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_scheme TEXT;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS application_protocol TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verification_basis TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_port_check;
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_scheme_check;
 UPDATE task_target_honeypots SET target_port=0 WHERE target_port IS NULL;
 UPDATE task_target_honeypots SET target_scheme='unknown' WHERE target_scheme IS NULL OR btrim(target_scheme)='';
+UPDATE task_target_honeypots SET application_protocol='' WHERE application_protocol IS NULL;
+UPDATE task_target_honeypots SET verification_basis='' WHERE verification_basis IS NULL;
 ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET DEFAULT 0;
 ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET NOT NULL;
 ALTER TABLE task_target_honeypots ALTER COLUMN target_scheme SET DEFAULT 'unknown';
@@ -1575,7 +1583,7 @@ ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_source_ch
     CHECK (source IN ('operator','detector','worker','aggregator'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_signal_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_signal_check
-    CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service','corroborated_behavior'));
+    CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','malicious_file_delivery','inconsistent_service','corroborated_behavior'));
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_port_check
     CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535);
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_scheme_check
@@ -1583,6 +1591,12 @@ ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_sc
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_status_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_status_check
     CHECK (status IN ('suspected','avoided','isolated','resolved'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_application_protocol_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_application_protocol_check
+	CHECK (application_protocol IN ('','redis','mysql','postgresql','mongodb','mssql','ssh','smtp','ftp','telnet','dns','ldap','amqp','memcached','kafka','mqtt'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_verification_basis_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_verification_basis_check
+	CHECK (verification_basis IN ('','direct_interaction','independent_evidence','asset_behavior_cluster','operator_review','automatic_verified','legacy_containment'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_task_id_asset_id_key;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_target_honeypots_endpoint
     ON task_target_honeypots(task_id, asset_id, target_port, target_scheme);
@@ -1592,6 +1606,46 @@ CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_asset
     ON task_target_honeypots(asset_id, updated_at DESC);
 DROP TRIGGER IF EXISTS trg_task_target_honeypots_upd ON task_target_honeypots;
 CREATE TRIGGER trg_task_target_honeypots_upd BEFORE UPDATE ON task_target_honeypots
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- LLM 对可疑 HTTP 线索分析未经脱敏的原始请求与响应；完整输入仅写入
+-- 任务私有审计字段，不由蜜罐风险列表 API 返回。
+CREATE TABLE IF NOT EXISTS task_target_honeypot_llm_assessments (
+    id                       BIGSERIAL PRIMARY KEY,
+    risk_id                  BIGINT NOT NULL REFERENCES task_target_honeypots(id) ON DELETE CASCADE,
+    task_id                  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    assessment               TEXT NOT NULL DEFAULT '' CHECK (assessment IN ('','normal','suspected','needs_verification')),
+    confidence               TEXT NOT NULL DEFAULT '' CHECK (confidence IN ('','low','medium')),
+    supporting_signal_ids    JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(supporting_signal_ids)='array'),
+    counter_signal_ids       JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(counter_signal_ids)='array'),
+    recommended_verification TEXT NOT NULL DEFAULT '' CHECK (recommended_verification IN ('','none','independent_request','cross_service_comparison')),
+    reason_code              TEXT NOT NULL DEFAULT '' CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification')),
+    summary_hash             TEXT NOT NULL CHECK (summary_hash ~ '^[0-9a-f]{64}$'),
+    rule_version             TEXT NOT NULL,
+    prompt_version           TEXT NOT NULL,
+    assessment_input         TEXT NOT NULL CHECK (jsonb_typeof(assessment_input::jsonb)='object'),
+    model_id                 TEXT NOT NULL DEFAULT '',
+    state                    TEXT NOT NULL DEFAULT 'shadow' CHECK (state IN ('shadow','displayed','accepted','rejected','expired','failed')),
+    latency_ms               INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms BETWEEN 0 AND 120000),
+    failure_class            TEXT NOT NULL DEFAULT '' CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output')),
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(risk_id, summary_hash)
+);
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_assessment_input_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD COLUMN IF NOT EXISTS assessment_input TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE task_target_honeypot_llm_assessments
+    ALTER COLUMN assessment_input TYPE TEXT USING assessment_input::text;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_assessment_input_check
+    CHECK (jsonb_typeof(assessment_input::jsonb)='object');
+ALTER TABLE task_target_honeypot_llm_assessments ALTER COLUMN assessment_input DROP DEFAULT;
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_llm_assessments_task_risk
+    ON task_target_honeypot_llm_assessments(task_id, risk_id, created_at DESC);
+DROP TRIGGER IF EXISTS trg_task_target_honeypot_llm_assessments_upd ON task_target_honeypot_llm_assessments;
+CREATE TRIGGER trg_task_target_honeypot_llm_assessments_upd BEFORE UPDATE ON task_target_honeypot_llm_assessments
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================

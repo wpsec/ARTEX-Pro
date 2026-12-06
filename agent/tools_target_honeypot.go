@@ -52,7 +52,7 @@ func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (target
 func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
-		"登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。medium 和 high 会立即规避该精确端点，low 仅记录为 suspected。status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。",
+		"登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。单一线索先记录为 suspected；仅 high 的交互陷阱/恶意文件投递，或控制面完成独立证据交叉验证后，才会规避精确端点。status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。",
 		obj(map[string]any{
 			"asset_id":   idp("当前意图锚定的目标资产 id"),
 			"port":       intp("确认线索发生的目标服务端口"),

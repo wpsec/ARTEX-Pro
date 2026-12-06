@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-const maxHTTPResponse = 1 << 20
+const (
+	maxHTTPResponse              = 1 << 20
+	maxRunnerHTTPResponsePayload = 80 << 20
+)
 
 type activeHTTPRequest struct{ cancel context.CancelFunc }
 
@@ -37,15 +40,25 @@ type HTTPRequest struct {
 // HTTPResponse returns the same status and body shape as the existing custom
 // HTTP tool while keeping transport failures out of control-plane execution.
 type HTTPResponse struct {
-	Status          int              `json:"status"`
-	Body            string           `json:"body"`
-	RedirectURL     string           `json:"redirect_url,omitempty"`
-	IsError         bool             `json:"is_error"`
-	Error           string           `json:"error,omitempty"`
-	IntegrityEvent  *IntegrityEvent  `json:"integrity_event,omitempty"`
-	HoneypotSignal  *HoneypotSignal  `json:"honeypot_signal,omitempty"`
-	HoneypotSignals []HoneypotSignal `json:"honeypot_signals,omitempty"`
-	HoneypotAvoided bool             `json:"-"`
+	Status           int               `json:"status"`
+	Body             string            `json:"body"`
+	RedirectURL      string            `json:"redirect_url,omitempty"`
+	IsError          bool              `json:"is_error"`
+	Error            string            `json:"error,omitempty"`
+	IntegrityEvent   *IntegrityEvent   `json:"integrity_event,omitempty"`
+	HoneypotSignal   *HoneypotSignal   `json:"honeypot_signal,omitempty"`
+	HoneypotSignals  []HoneypotSignal  `json:"honeypot_signals,omitempty"`
+	HoneypotEvidence *HoneypotEvidence `json:"honeypot_evidence,omitempty"`
+	HoneypotAvoided  bool              `json:"-"`
+}
+
+// HoneypotEvidence carries the original HTTP response bytes to the control
+// plane when a fixed Runner rule finds a honeypot clue.
+type HoneypotEvidence struct {
+	Status        int                 `json:"status"`
+	Headers       map[string][]string `json:"headers"`
+	Body          []byte              `json:"body"`
+	BodyTruncated bool                `json:"body_truncated"`
 }
 
 func (s *Server) httpRequest(w http.ResponseWriter, r *http.Request) {
@@ -178,9 +191,13 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 		return HTTPResponse{IsError: true, Error: "HTTP 请求失败"}
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponse))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponse+1))
 	if err != nil {
 		return HTTPResponse{IsError: true, Error: "读取 HTTP 响应失败"}
+	}
+	bodyTruncated := len(body) > maxHTTPResponse
+	if bodyTruncated {
+		body = body[:maxHTTPResponse]
 	}
 	signals := DetectHTTPHoneypotSignalsForURL(target.String(), resp.Header, body)
 	response := HTTPResponse{
@@ -191,6 +208,9 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	}
 	if len(signals) > 0 {
 		response.HoneypotSignal = &response.HoneypotSignals[0]
+		response.HoneypotEvidence = &HoneypotEvidence{
+			Status: resp.StatusCode, Headers: resp.Header.Clone(), Body: append([]byte(nil), body...), BodyTruncated: bodyTruncated,
+		}
 	}
 	return response
 }

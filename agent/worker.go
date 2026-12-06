@@ -166,8 +166,9 @@ func (w *Worker) SetCommandRunner(r WorkerCommandRunner) {
 }
 
 // SetTargetHoneypotReporter permits this worker to report structured suspicious
-// target signals. The control plane stops medium- and high-confidence signals;
-// this Worker cannot confirm isolation or control unrelated task work.
+// target signals. The control plane needs direct strong or independently
+// corroborated evidence before it stops an endpoint; this Worker cannot confirm
+// isolation or control unrelated task work.
 func (w *Worker) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	w.targetHoneypotReporter = fn
 }

@@ -213,9 +213,9 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		TaskID: report.TaskID, IntentID: report.IntentID, AssetID: assetID, Port: report.Port, Scheme: report.Scheme, Source: "detector",
 		Signal: report.Signal, Confidence: report.Confidence,
 	}
-	if agent.AutomaticTargetHoneypotAvoidanceApplies(report.Confidence) {
-		if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "automatic_medium_or_high_confidence_signal"); err != nil {
-			writeErr(w, http.StatusServiceUnavailable, "中高置信蜜罐资产规避失败")
+	if agent.AutomaticTargetHoneypotAvoidanceApplies(input.Signal, input.Confidence) {
+		if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "automatic_direct_interaction_evidence"); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "高置信直接蜜罐证据规避失败")
 			return
 		}
 	} else {
@@ -227,7 +227,12 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		if decision.EndpointCorroborated {
 			input = corroboratedTargetHoneypotInput(input)
 			if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "automatic_corroborated_independent_evidence"); err != nil {
-				writeErr(w, http.StatusServiceUnavailable, "中置信蜜罐资产规避失败")
+				writeErr(w, http.StatusServiceUnavailable, "独立蜜罐证据规避失败")
+				return
+			}
+		} else if decision.AssetClusterCorroborated {
+			if _, _, err := s.avoidTaskTargetHoneypotAssetBehaviorCluster(task, report.TaskID, s.m.PG(), input); err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "跨服务蜜罐证据规避失败")
 				return
 			}
 		} else {

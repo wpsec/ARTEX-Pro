@@ -139,14 +139,13 @@ func TestMarkdownEscapesUntrustedContent(t *testing.T) {
 			wrong: []string{"![]("},
 		},
 		{
-			name: "资产名里的强调与引用",
+			name: "资产名不进入短通知",
 			item: Item{
 				Severity: "high",
 				Name:     "普通标题",
 				Assets:   []string{"a.com/*注入*>引用"},
 			},
-			must:  []string{`\*注入\*`, `\>`},
-			wrong: []string{"*注入*"},
+			wrong: []string{"a.com"},
 		},
 		{
 			name: "摘要里的反引号与竖线",

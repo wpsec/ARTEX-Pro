@@ -430,7 +430,7 @@ SET state=$2, attempts=0, next_attempt_at=now(), last_error=''
 		JOIN findings finding ON finding.id=event.finding_id
 		JOIN exploration_nodes node ON node.id=finding.node_id
 		JOIN task_target_honeypots risk ON risk.task_id=finding.task_id
-			AND risk.status IN ('suspected','avoided','isolated')
+			AND risk.status IN ('avoided','isolated')
 			AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
 			AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
 			AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')

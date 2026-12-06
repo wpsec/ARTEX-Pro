@@ -216,9 +216,23 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 		if run.TargetHoneypotDetectionReporter == nil {
 			break
 		}
+		var evidence runner.HoneypotEvidence
+		if response.HoneypotEvidence != nil {
+			evidence = *response.HoneypotEvidence
+		}
+		requestHeaders := make(map[string]string, len(request.Headers))
+		for name, value := range request.Headers {
+			if strings.EqualFold(strings.TrimSpace(name), runner.EgressCapabilityHeader) {
+				continue
+			}
+			requestHeaders[name] = value
+		}
 		outcome, reportErr := run.TargetHoneypotDetectionReporter(TargetHoneypotHTTPDetection{
 			TaskID: run.TaskID, IntentID: run.IntentID, TargetURL: request.URL,
-			Signal: signal.Signal, Confidence: signal.Confidence,
+			RequestMethod: request.Method, RequestHeaders: requestHeaders, RequestBody: request.Body,
+			ResponseStatus: evidence.Status, ResponseHeaders: evidence.Headers, ResponseBody: evidence.Body,
+			ResponseBodyTruncated: evidence.BodyTruncated,
+			Signal:                signal.Signal, Confidence: signal.Confidence,
 		})
 		if reportErr != nil {
 			log.Printf("[target-honeypot] 上报 Runner HTTP 检测结果失败: %v", reportErr)
@@ -228,6 +242,7 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 			response.HoneypotAvoided = true
 		}
 	}
+	response.HoneypotEvidence = nil
 	return response, nil
 }
 

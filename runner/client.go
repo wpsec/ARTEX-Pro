@@ -210,7 +210,7 @@ func (c *Client) HTTP(ctx context.Context, taskID, intentID int64, request HTTPR
 		return HTTPResponse{}, fmt.Errorf("runner rejected HTTP operation: status %d", resp.StatusCode)
 	}
 	var result HTTPResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxHTTPResponse+4096)).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxRunnerHTTPResponsePayload)).Decode(&result); err != nil {
 		return HTTPResponse{}, fmt.Errorf("decode runner HTTP response: %w", err)
 	}
 	return result, nil

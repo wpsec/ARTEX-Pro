@@ -42,6 +42,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
 import type {
@@ -133,6 +134,27 @@ function securitySeverityLabel(severity: TaskSecurityEvent["severity"]): string 
   }
 }
 
+function isTargetHoneypotAvoidanceEvent(event: TaskSecurityEvent): boolean {
+  return (
+    (event.source === "sandbox_egress" || event.source === "task_egress") &&
+    event.event_type === "sandbox_egress_denied" &&
+    event.category === "target_honeypot"
+  );
+}
+
+function securityEventBadge(event: TaskSecurityEvent): { label: string; className: string } {
+  if (isTargetHoneypotAvoidanceEvent(event)) {
+    return { label: "已规避", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
+  }
+  return {
+    label: securitySeverityLabel(event.severity),
+    className:
+      event.severity === "critical"
+        ? "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400"
+        : "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+  };
+}
+
 const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
   scope: "未命中任务授权范围",
   intercept: "命中资产拦截规则",
@@ -143,6 +165,7 @@ const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
 };
 
 function securityEventTitle(event: TaskSecurityEvent): string {
+  if (isTargetHoneypotAvoidanceEvent(event)) return "蜜罐目标已规避";
   if ((event.source === "sandbox_egress" || event.source === "task_egress") && event.event_type === "sandbox_egress_denied") {
     return "网络出口访问被拒绝";
   }
@@ -279,33 +302,28 @@ function TaskSecurityEventsCard({
           </p>
         ) : (
           <div className="flex flex-col gap-2">
-            {events.map((event) => (
-              <div
-                key={event.id}
-                className="flex flex-wrap items-start gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm"
-              >
-                <span
-                  className={
-                    event.severity === "critical"
-                      ? "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400"
-                      : "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300"
-                  }
+            {events.map((event) => {
+              const badge = securityEventBadge(event);
+              return (
+                <div
+                  key={event.id}
+                  className="flex flex-wrap items-start gap-x-2 gap-y-1 rounded-md border px-3 py-2 text-sm"
                 >
-                  {securitySeverityLabel(event.severity)}
-                </span>
-                <code className="break-all text-foreground text-xs">{securityEventTitle(event)}</code>
-                <span className="text-muted-foreground text-xs">来源：{securityEventSourceLabel(event.source)}</span>
-                {event.intent_id != null && (
-                  <span className="text-muted-foreground text-xs">意图 #{event.intent_id}</span>
-                )}
-                <time className="ml-auto text-muted-foreground text-xs" dateTime={event.created_at}>
-                  {securityEventTime(event.created_at)}
-                </time>
-                {securityEventDetail(event) && (
-                  <p className="basis-full break-words text-muted-foreground text-xs">{securityEventDetail(event)}</p>
-                )}
-              </div>
-            ))}
+                  <span className={badge.className}>{badge.label}</span>
+                  <code className="break-all text-foreground text-xs">{securityEventTitle(event)}</code>
+                  <span className="text-muted-foreground text-xs">来源：{securityEventSourceLabel(event.source)}</span>
+                  {event.intent_id != null && (
+                    <span className="text-muted-foreground text-xs">意图 #{event.intent_id}</span>
+                  )}
+                  <time className="ml-auto text-muted-foreground text-xs" dateTime={event.created_at}>
+                    {securityEventTime(event.created_at)}
+                  </time>
+                  {securityEventDetail(event) && (
+                    <p className="basis-full break-words text-muted-foreground text-xs">{securityEventDetail(event)}</p>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
         <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} />
@@ -336,11 +354,55 @@ const TARGET_HONEYPOT_CONFIDENCE_LABELS: Record<TaskTargetHoneypot["confidence"]
   high: "高",
 };
 
+const TARGET_HONEYPOT_VERIFICATION_BASIS_LABELS: Record<NonNullable<TaskTargetHoneypot["verification_basis"]>, string> = {
+  direct_interaction: "高置信直接交互证据",
+  independent_evidence: "跨来源、跨意图的独立证据交叉验证",
+  asset_behavior_cluster: "同一主机跨服务行为证据聚集",
+  operator_review: "操作员确认",
+  automatic_verified: "控制面自动验证",
+  legacy_containment: "历史处置记录",
+};
+
+function targetHoneypotEndpoint(risk: TaskTargetHoneypot): { href?: string; label: string; scheme: string } | null {
+  if (risk.port == null || risk.scheme === "unknown") return null;
+  const host = risk.asset_label?.trim();
+  const scheme = (risk.application_protocol || risk.scheme).trim().toLowerCase();
+  if (!host || !/^[a-z][a-z0-9+.-]*$/.test(scheme) || /[\s/?#@\\]/.test(host)) return null;
+
+  const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const label = `${authority}:${risk.port}`;
+  const endpoint = `${scheme}://${label}`;
+  try {
+    new URL(endpoint);
+  } catch {
+    return null;
+  }
+  return { href: scheme === "http" || scheme === "https" ? endpoint : undefined, label, scheme };
+}
+
+function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; fallback: string }) {
+  const endpoint = targetHoneypotEndpoint(risk);
+  if (!endpoint) return fallback;
+
+  const content = (
+    <>
+      <span className="text-muted-foreground">{endpoint.scheme}://</span>
+      <span className="font-semibold">{endpoint.label}</span>
+    </>
+  );
+  if (!endpoint.href) return content;
+  return (
+    <a className="hover:underline" href={endpoint.href} rel="noreferrer" target="_blank">
+      {content}
+    </a>
+  );
+}
+
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
   if (risk.status === "avoided") {
     if (risk.source !== "operator") {
       return {
-        label: "自动规避",
+        label: "已证实并自动规避",
         className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400",
       };
     }
@@ -350,7 +412,7 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
     };
   }
   if (risk.status === "isolated") {
-    return { label: "已隔离", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
+    return { label: "已证实并隔离", className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400" };
   }
   if (risk.status === "resolved") {
     return { label: "已解除", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
@@ -370,6 +432,45 @@ function targetHoneypotResolveLabel(risk: TaskTargetHoneypot): string {
     default:
       return "解除规避";
   }
+}
+
+function targetHoneypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
+  const assessment = risk.llm_assessment;
+  if (!assessment) return null;
+  if (assessment.state === "failed") return "LLM 建议不可用";
+  switch (assessment.assessment) {
+    case "needs_verification":
+      return "LLM：建议独立核验";
+    case "suspected":
+      return "LLM：倾向可疑";
+    case "normal":
+      return "LLM：倾向正常";
+    default:
+      return "LLM：评估中";
+  }
+}
+
+function targetHoneypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
+  const assessment = risk.llm_assessment;
+  if (!assessment) return "";
+  if (assessment.state === "failed") return `LLM 评估未形成建议：${assessment.failure_class ?? "unknown"}`;
+  const reasons: Record<string, string> = {
+    fixed_signals_support_suspicion: "固定线索支持可疑判断",
+    fixed_signals_inconclusive: "固定线索不足以判断",
+    fixed_signals_conflict: "固定线索之间存在矛盾",
+    prioritize_independent_verification: "建议优先安排独立核验",
+  };
+  const verifications: Record<string, string> = {
+    none: "无需额外建议",
+    independent_request: "独立请求",
+    cross_service_comparison: "跨服务对照",
+  };
+  return [
+    `原因：${reasons[assessment.reason_code ?? ""] ?? "无"}`,
+    `建议：${verifications[assessment.recommended_verification ?? ""] ?? "无"}`,
+    `支持信号：${assessment.supporting_signal_ids.join(", ") || "无"}`,
+    `反对信号：${assessment.counter_signal_ids.join(", ") || "无"}`,
+  ].join("\n");
 }
 
 function TaskTargetHoneypotsCard({
@@ -395,6 +496,7 @@ function TaskTargetHoneypotsCard({
 }) {
   const [currentRisks, setCurrentRisks] = React.useState(risks);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [resolveRisk, setResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [legacyResolveRisk, setLegacyResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
 
@@ -416,7 +518,13 @@ function TaskTargetHoneypotsCard({
     setBusyRiskID(isolateRisk.id);
     try {
       const result = await api.isolateTaskTargetHoneypot(taskId, isolateRisk.id);
-      applyRisk({ ...result.risk, asset_label: isolateRisk.asset_label });
+      applyRisk({
+        ...result.risk,
+        asset_label: isolateRisk.asset_label,
+        llm_assessment: isolateRisk.llm_assessment
+          ? { ...isolateRisk.llm_assessment, state: "accepted" }
+          : undefined,
+      });
       toast.success(`已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}`);
       setIsolateRisk(null);
     } catch (reason) {
@@ -430,7 +538,11 @@ function TaskTargetHoneypotsCard({
     setBusyRiskID(risk.id);
     try {
       const updated = await api.resolveTaskTargetHoneypot(taskId, risk.id);
-      applyRisk({ ...updated, asset_label: risk.asset_label });
+      applyRisk({
+        ...updated,
+        asset_label: risk.asset_label,
+        llm_assessment: risk.llm_assessment ? { ...risk.llm_assessment, state: "rejected" } : undefined,
+      });
       if (risk.port == null || risk.scheme === "unknown") {
         toast.success("已关闭这条历史范围规则");
       } else if (risk.status === "suspected") {
@@ -438,6 +550,7 @@ function TaskTargetHoneypotsCard({
       } else {
         toast.success(`已解除 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 的规避`);
       }
+      setResolveRisk(null);
       setLegacyResolveRisk(null);
     } catch (reason) {
       toast.error(`解除失败：${String((reason as Error)?.message ?? reason)}`);
@@ -455,7 +568,7 @@ function TaskTargetHoneypotsCard({
         </CardTitle>
         <div className="flex flex-col gap-3">
           <CardDescription>
-            可疑端点不会阻塞其他目标测试；中高置信陷阱或同一主机跨服务证据达到阈值时会自动规避。原始响应不复制到风险记录，可通过关联意图查看会话证据。
+            单条线索只标记为可疑，不会阻塞测试；高置信直接交互证据或独立证据交叉验证后才自动规避。展示地址采用已识别应用协议，执行拦截仍按 HTTP/HTTPS/TCP 传输层生效。
           </CardDescription>
           <TaskCollectionSearch search={search} placeholder="搜索蜜罐资产、端口或识别依据" onSearch={onSearch} />
         </div>
@@ -511,7 +624,9 @@ function TaskTargetHoneypotsCard({
                       </span>
                       <span className={status.className}>{legacy ? "历史范围" : status.label}</span>
                       {legacy && <span className={status.className}>{status.label}</span>}
-                      <span className="font-medium text-xs">{endpoint}</span>
+                      <span className="font-medium text-xs">
+                        <TargetHoneypotEndpoint fallback={endpoint} risk={risk} />
+                      </span>
                     </div>
                     <div className="flex flex-col gap-1 text-muted-foreground text-xs">
                       <p>
@@ -519,6 +634,39 @@ function TaskTargetHoneypotsCard({
                         {TARGET_HONEYPOT_SOURCE_LABELS[risk.source]} · {TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]} ·
                         置信度：{TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.confidence]}
                       </p>
+                      {targetHoneypotLLMAssessmentLabel(risk) ? (
+                        <p>
+                          <span className="text-foreground">LLM 建议：</span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="cursor-help underline decoration-dotted underline-offset-2">
+                                {targetHoneypotLLMAssessmentLabel(risk)}
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent className="max-w-sm whitespace-pre-line" side="bottom">
+                              {targetHoneypotLLMAssessmentDetail(risk)}
+                            </TooltipContent>
+                          </Tooltip>
+                        </p>
+                      ) : null}
+                      {risk.application_protocol ? (
+                        <p>
+                          <span className="text-foreground">应用协议：</span>
+                          {risk.application_protocol}（来自已记录的服务指纹）
+                        </p>
+                      ) : null}
+                      <p>
+                        <span className="text-foreground">证实状态：</span>
+                        {risk.verified
+                          ? `已证实${risk.verification_basis ? ` · ${TARGET_HONEYPOT_VERIFICATION_BASIS_LABELS[risk.verification_basis]}` : ""}`
+                          : "尚未证实；单条线索不会自动规避。"}
+                      </p>
+                      {risk.application_protocol && risk.scheme === "tcp" ? (
+                        <p>
+                          <span className="text-foreground">执行拦截：</span>
+                          tcp://（传输层规则；不影响展示为 {risk.application_protocol}://）
+                        </p>
+                      ) : null}
                       <p>
                         <span className="text-foreground">会话证据：</span>
                         {intentHref ? (
@@ -569,9 +717,15 @@ function TaskTargetHoneypotsCard({
                         {risk.status !== "resolved" && (
                           <Button
                             size="sm"
-                            variant="ghost"
+                            variant={risk.status === "suspected" ? "destructive" : "ghost"}
                             disabled={busyRiskID === risk.id}
-                            onClick={() => void resolve(risk)}
+                            onClick={() => {
+                              if (risk.status === "suspected") {
+                                setResolveRisk(risk);
+                                return;
+                              }
+                              void resolve(risk);
+                            }}
                           >
                             {targetHoneypotResolveLabel(risk)}
                           </Button>
@@ -586,6 +740,32 @@ function TaskTargetHoneypotsCard({
         )}
         <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} />
       </CardContent>
+      <AlertDialog open={Boolean(resolveRisk)} onOpenChange={(open) => !open && busyRiskID == null && setResolveRisk(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认标记为非蜜罐？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {resolveRisk
+                ? `将关闭 ${resolveRisk.asset_label || "目标服务"} · ${resolveRisk.port}/${resolveRisk.scheme} 的当前蜜罐线索。后续出现新的独立证据时，系统仍会重新识别。`
+                : "仅在确认当前线索为误报时继续。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={busyRiskID != null}
+              onClick={(event) => {
+                event.preventDefault();
+                if (resolveRisk) void resolve(resolveRisk);
+              }}
+            >
+              {busyRiskID != null ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
+              {busyRiskID != null ? "标记中" : "确认标记为非蜜罐"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <AlertDialog
         open={Boolean(isolateRisk)}
         onOpenChange={(open) => !open && busyRiskID == null && setIsolateRisk(null)}

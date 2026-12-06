@@ -79,6 +79,31 @@ export interface TaskSecurityEventPage {
 
 // 目标侧风险属于任务上下文，不会写回共享资产。仅记录固定分类，避免在普通任务详情
 // 中二次暴露目标原始响应或执行输出。
+export interface TaskTargetHoneypotLLMAssessment {
+  id: number;
+  risk_id: number;
+  task_id: number;
+  assessment?: "normal" | "suspected" | "needs_verification";
+  confidence?: "low" | "medium";
+  supporting_signal_ids: string[];
+  counter_signal_ids: string[];
+  recommended_verification?: "none" | "independent_request" | "cross_service_comparison";
+  reason_code?:
+    | "fixed_signals_support_suspicion"
+    | "fixed_signals_inconclusive"
+    | "fixed_signals_conflict"
+    | "prioritize_independent_verification";
+  summary_hash: string;
+  rule_version: string;
+  prompt_version: string;
+  model_id?: string;
+  state: "shadow" | "displayed" | "accepted" | "rejected" | "expired" | "failed";
+  latency_ms?: number;
+  failure_class?: "provider_unavailable" | "timeout" | "provider_error" | "invalid_output";
+  created_at: string;
+  updated_at: string;
+}
+
 export interface TaskTargetHoneypot {
   id: number;
   task_id: number;
@@ -86,6 +111,22 @@ export interface TaskTargetHoneypot {
   asset_label?: string;
   port?: number;
   scheme: "http" | "https" | "tcp" | "unknown";
+  application_protocol?:
+    | "redis"
+    | "mysql"
+    | "postgresql"
+    | "mongodb"
+    | "mssql"
+    | "ssh"
+    | "smtp"
+    | "ftp"
+    | "telnet"
+    | "dns"
+    | "ldap"
+    | "amqp"
+    | "memcached"
+    | "kafka"
+    | "mqtt";
   intent_id?: number;
   source: "operator" | "detector" | "worker" | "aggregator";
   signal:
@@ -97,12 +138,22 @@ export interface TaskTargetHoneypot {
     | "corroborated_behavior";
   confidence: "low" | "medium" | "high";
   status: "suspected" | "avoided" | "isolated" | "resolved";
+  verified: boolean;
+  verification_basis?:
+    | "direct_interaction"
+    | "independent_evidence"
+    | "asset_behavior_cluster"
+    | "operator_review"
+    | "automatic_verified"
+    | "legacy_containment";
   block_rule_id?: number;
   created_at: string;
   updated_at: string;
+  verified_at?: string;
   avoided_at?: string;
   isolated_at?: string;
   resolved_at?: string;
+  llm_assessment?: TaskTargetHoneypotLLMAssessment;
 }
 
 export interface TaskTargetHoneypotList {
@@ -591,6 +642,7 @@ export interface Finding {
   delivery_report_evidence_version?: number;
   delivery_report_current_evidence_version?: number;
   delivery_report_stale?: boolean;
+  honeypot_suspected?: boolean;
   intent_id?: string;
   param_id?: string;
   task_id?: string;

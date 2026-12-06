@@ -2256,6 +2256,14 @@ func (s *Server) findingDTOWithSuppressedReport(f *db.DBFinding, assets map[int6
 		return FindingDTO{}
 	}
 	dto := findingFromDB(f, assets)
+	if f.TaskID != nil && f.NodeID != nil && s.m != nil && s.m.pg != nil {
+		suspected, err := s.m.pg.FindingTargetHoneypotSuspected(f.ID)
+		if err != nil {
+			log.Printf("[findings] finding=%d 蜜罐疑似状态查询失败: %v", f.ID, err)
+		} else {
+			dto.HoneypotSuspected = suspected
+		}
+	}
 	if f.Report == "" || f.TaskID == nil || f.NodeID == nil || s.m == nil || s.m.pg == nil {
 		return dto
 	}
@@ -2392,11 +2400,15 @@ func (s *Server) taskReportableFindingDTOs(t *Task, limit int) ([]FindingDTO, er
 	if err != nil {
 		log.Printf("[findings] task=%s meta: %v", t.ID, err)
 	}
+	suspected, err := s.m.pg.SuspectedFindingNodeIDs(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("load suspected honeypot findings: %w", err)
+	}
 	assetIDs := make([]int64, 0)
 	for _, item := range meta {
 		assetIDs = append(assetIDs, item.AssetIDs...)
 	}
-	return findingDTOsForTask(t, findings, meta, s.resolveAssetIDs(assetIDs)), nil
+	return findingDTOsForTask(t, findings, meta, s.resolveAssetIDs(assetIDs), suspected), nil
 }
 
 // normFilter maps the frontend's "all" sentinel (and empty) to "" so the DB layer
@@ -2480,8 +2492,15 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "finding not found")
 		return
 	}
+	suspected, err := s.m.pg.FindingTargetHoneypotSuspected(f.ID)
+	if err != nil {
+		log.Printf("[findings] finding=%d 蜜罐疑似状态查询失败: %v", f.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐风险状态")
+		return
+	}
 	assets := s.resolveAssetIDs(f.AssetIDs)
 	dto := findingFromDB(f, assets)
+	dto.HoneypotSuspected = suspected
 	if f.TaskID != nil {
 		delivery, err := s.m.pg.GetFindingDeliveryReport(*f.TaskID, f.ID)
 		if err != nil {
@@ -4510,6 +4529,16 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	taskID, err := parseTaskID(t.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	suspected, err := s.m.pg.SuspectedFindingNodeIDs(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐风险状态")
+		return
+	}
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
@@ -4519,7 +4548,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings,
+		AssetCounts: counts, Findings: findings, SuspectedFindingNodeIDs: suspected,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

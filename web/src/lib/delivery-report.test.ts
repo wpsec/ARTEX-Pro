@@ -93,6 +93,22 @@ test("registered findings without a saved report retain the delivery report temp
   assert.match(report, /\*\*修复后验证\*\*/);
 });
 
+test("suspected honeypot findings are visibly marked in the delivery title", () => {
+  const report = formatRecordedFindingReport("298", {
+    id: "298",
+    name: "unauthenticated redis access",
+    vulnclass: "未授权访问",
+    severity: "high",
+    status: "pending",
+    summary: "测试结果仍待人工核实。",
+    evidence: "",
+    honeypot_suspected: true,
+    ts: "2026-12-06T00:00:00Z",
+  }).markdown;
+
+  assert.match(report, /^## #298 · 【疑似蜜罐】unauthenticated redis access$/m);
+});
+
 test("legacy reports present the selected title, scored CVSS and the agreed development layout", () => {
   const stored = [
     "# 旧标题",

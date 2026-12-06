@@ -77,7 +77,56 @@ func TestAutomaticTargetHoneypotAvoidanceUsesTaskLocalBlock(t *testing.T) {
 	if automaticTargetHoneypotAvoidance.blockNote == operatorTargetHoneypotIsolation.blockNote {
 		t.Fatal("automatic avoidance must remain distinguishable from operator isolation")
 	}
-	if automaticTargetHoneypotAvoidance.blockNote != "蜜罐识别与规避：中高置信蜜罐自动规避服务端点" {
+	if automaticTargetHoneypotAvoidance.blockNote != "蜜罐识别与规避：已证实蜜罐自动规避服务端点" {
 		t.Fatalf("automatic avoidance note = %q", automaticTargetHoneypotAvoidance.blockNote)
+	}
+}
+
+func TestTargetHoneypotApplicationProtocolUsesServiceFingerprint(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		serviceType string
+		serviceName string
+		want        string
+	}{
+		{name: "Redis 指纹", serviceType: "other", serviceName: "redis", want: "redis"},
+		{name: "大小写规范化", serviceType: "other", serviceName: " MySQL ", want: "mysql"},
+		{name: "HTTP 由传输协议展示", serviceType: "http", serviceName: "http", want: ""},
+		{name: "未知产品不能伪装为协议", serviceType: "other", serviceName: "redis-console", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := targetHoneypotApplicationProtocol(tt.serviceType, tt.serviceName); got != tt.want {
+				t.Fatalf("targetHoneypotApplicationProtocol(%q, %q)=%q, want %q", tt.serviceType, tt.serviceName, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeTaskTargetHoneypotLLMAssessmentResult(t *testing.T) {
+	t.Parallel()
+	valid, err := normalizeTaskTargetHoneypotLLMAssessmentResult(TaskTargetHoneypotLLMAssessmentResult{
+		Assessment:              "needs_verification",
+		Confidence:              "medium",
+		SupportingSignalIDs:     []string{"target_honeypot:interaction_trap"},
+		CounterSignalIDs:        []string{},
+		RecommendedVerification: "independent_request",
+		ReasonCode:              "prioritize_independent_verification",
+		ModelID:                 "fixture",
+	})
+	if err != nil || valid.Assessment != "needs_verification" {
+		t.Fatalf("valid result=%+v err=%v", valid, err)
+	}
+	for _, result := range []TaskTargetHoneypotLLMAssessmentResult{
+		{Assessment: "verified", Confidence: "medium", RecommendedVerification: "none", ReasonCode: "fixed_signals_inconclusive"},
+		{Assessment: "normal", Confidence: "medium", RecommendedVerification: "independent_request", ReasonCode: "fixed_signals_inconclusive"},
+		{Assessment: "needs_verification", Confidence: "high", RecommendedVerification: "independent_request", ReasonCode: "prioritize_independent_verification"},
+		{Assessment: "suspected", Confidence: "low", SupportingSignalIDs: []string{"target_honeypot:interaction_trap", "target_honeypot:interaction_trap"}, RecommendedVerification: "none", ReasonCode: "fixed_signals_support_suspicion"},
+		{Assessment: "suspected", Confidence: "low", SupportingSignalIDs: []string{"interaction_trap"}, RecommendedVerification: "none", ReasonCode: "fixed_signals_support_suspicion"},
+	} {
+		if _, err := normalizeTaskTargetHoneypotLLMAssessmentResult(result); err == nil {
+			t.Fatalf("invalid LLM assessment accepted: %+v", result)
+		}
 	}
 }

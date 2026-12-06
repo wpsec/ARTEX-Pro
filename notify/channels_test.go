@@ -67,14 +67,14 @@ func capturePost(t *testing.T, respBody string, assert func(t *testing.T, body m
 	return srv
 }
 
-func TestDingTalkSendsActionCardWhenLinkPresent(t *testing.T) {
+func TestDingTalkSendsCompactMarkdownWhenLinkPresent(t *testing.T) {
 	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
-		if body["msgtype"] != "actionCard" {
-			t.Fatalf("有回链时应发 actionCard，得到 %v", body["msgtype"])
+		if body["msgtype"] != "markdown" {
+			t.Fatalf("单条通知应发 markdown，得到 %v", body["msgtype"])
 		}
-		card, _ := body["actionCard"].(map[string]any)
-		if card["singleURL"] != "https://artex.local/function/findings/detail?id=42" {
-			t.Errorf("回链丢失: %v", card["singleURL"])
+		markdown, _ := body["markdown"].(map[string]any)
+		if strings.Contains(markdown["text"].(string), "查看详情") {
+			t.Errorf("通知不应包含详情按钮文案: %v", markdown["text"])
 		}
 	})
 	if _, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, singleMsg()); err != nil {
@@ -165,24 +165,13 @@ func TestFeishuCardStructureAndSign(t *testing.T) {
 		if body["sign"] == nil || body["timestamp"] == nil {
 			t.Fatalf("缺少加签参数: %v", body)
 		}
-		// 卡片元素里应包含一个按钮，其 url 指向漏洞详情。
+		// 短通知不附带详情按钮，避免卡片退化成压缩版报告。
 		elements, _ := card["elements"].([]any)
-		foundButton := false
 		for _, e := range elements {
 			em, _ := e.(map[string]any)
-			if em["tag"] != "action" {
-				continue
+			if em["tag"] == "action" {
+				t.Errorf("短通知不应包含详情按钮: %v", em)
 			}
-			actions, _ := em["actions"].([]any)
-			for _, a := range actions {
-				am, _ := a.(map[string]any)
-				if am["url"] == "https://artex.local/function/findings/detail?id=42" {
-					foundButton = true
-				}
-			}
-		}
-		if !foundButton {
-			t.Fatal("卡片里没有指向详情页的按钮")
 		}
 	})
 	cfg := map[string]any{"webhook": srv.URL, "secret": secret}
@@ -251,7 +240,7 @@ func TestWebhookDefaultTemplateProducesValidJSON(t *testing.T) {
 	// 这条是默认模板存在的意义：标题里带引号与换行时，任何朴素的
 	// `"title": "{{.Title}}"` 写法都会产出非法 JSON。{{json .}} 才不会。
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, _ *http.Request) {
-		if body["title"] != `[🟠 高危] 登录处 "SQL注入" 风险` {
+		if body["title"] != `[高危] 登录处 "SQL注入" 风险` {
 			t.Errorf("标题未正确还原: %v", body["title"])
 		}
 		items, _ := body["items"].([]any)
@@ -259,8 +248,8 @@ func TestWebhookDefaultTemplateProducesValidJSON(t *testing.T) {
 			t.Fatalf("items 数量应为 1，得到 %d", len(items))
 		}
 		it, _ := items[0].(map[string]any)
-		if it["summary"] != "参数 id\n未过滤 导致注入" {
-			t.Errorf("摘要未正确还原: %v", it["summary"])
+		if it["description"] != "参数 id\n未过滤 导致注入" {
+			t.Errorf("描述未正确还原: %v", it["description"])
 		}
 		// 数值必须是 JSON 数字而不是字符串（json:"...,string" 之类的写法会踩这坑）。
 		if _, ok := it["finding_id"].(float64); !ok {
@@ -359,15 +348,13 @@ func TestEmailMessageIsWellFormed(t *testing.T) {
 }
 
 // TestEmailEscapesStructuralInjection 覆盖邮件正文真正需要防的注入：
-// 漏洞标题与摘要来自被测目标与模型输出，是不可信内容。文本位置必须转义
-// & < >（否则可以注入标签），属性位置还必须转义引号（否则可以闭合 href）。
+// 漏洞标题与摘要来自被测目标与模型输出，文本位置必须转义 & < >。
 func TestEmailEscapesStructuralInjection(t *testing.T) {
 	m := Message{
 		Items: []Item{{
-			Severity:  "high",
-			Name:      `<script>alert(1)</script>`,
-			Summary:   "a & b > c",
-			DetailURL: `https://artex.local/x?a="onmouseover=alert(1)`,
+			Severity: "high",
+			Name:     `<script>alert(1)</script>`,
+			Summary:  "a & b > c",
 		}},
 	}
 	html := htmlBody(m, 0)
@@ -380,13 +367,8 @@ func TestEmailEscapesStructuralInjection(t *testing.T) {
 	if !strings.Contains(html, "a &amp; b &gt; c") {
 		t.Fatalf("& 与 > 未转义: %s", html)
 	}
-	// 回链是管理员可配的 public_base_url，本身可信度较高，但属性位置仍必须
-	// 转义引号——否则一个带引号的地址会闭合 href 并注入事件处理器。
-	if strings.Contains(html, `onmouseover=alert(1)">`) {
-		t.Fatalf("href 属性未正确转义: %s", html)
-	}
-	if !strings.Contains(html, "&quot;") {
-		t.Fatalf("属性位置的引号应被转义: %s", html)
+	if strings.Contains(html, "onmouseover=alert(1)") {
+		t.Fatalf("短通知不应输出详情 URL: %s", html)
 	}
 }
 

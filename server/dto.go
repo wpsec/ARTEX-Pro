@@ -357,6 +357,7 @@ type FindingDTO struct {
 	DeliveryReportEvidenceVersion        *int64 `json:"delivery_report_evidence_version,omitempty"`
 	DeliveryReportCurrentEvidenceVersion *int64 `json:"delivery_report_current_evidence_version,omitempty"`
 	DeliveryReportStale                  bool   `json:"delivery_report_stale,omitempty"`
+	HoneypotSuspected                    bool   `json:"honeypot_suspected,omitempty"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -450,8 +451,14 @@ func findingDTO(n *db.Node) FindingDTO {
 // per-task view shows the same triage state and anchored assets as the global page;
 // nodes with no row keep the 'pending' default and no finding_id (not editable).
 // assets pre-resolves the anchored asset rows for label rendering.
-func findingDTOsForTask(t *Task, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset) []FindingDTO {
-	return findingDTOsForOwner(t.ID, t.Description, in, meta, assets)
+func findingDTOsForTask(t *Task, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset, suspected map[int64]struct{}) []FindingDTO {
+	out := findingDTOsForOwner(t.ID, t.Description, in, meta, assets)
+	for index, node := range in {
+		if _, ok := suspected[node.ID]; ok {
+			out[index].HoneypotSuspected = true
+		}
+	}
+	return out
 }
 
 func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset) []FindingDTO {

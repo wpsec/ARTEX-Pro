@@ -45,7 +45,7 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	}
 	const reportableSummary = "synthetic reportable service finding"
 	if _, err := task.Store.RecordFinding(context.Background(), db.RecordFindingInput{
-		TaskID: taskID, AssetIDs: []int64{assetID}, Severity: "medium", Summary: reportableSummary,
+		TaskID: taskID, AssetIDs: []int64{assetID}, Severity: "medium", Name: reportableSummary, Summary: reportableSummary,
 		TargetEndpoint: &db.FindingTargetEndpoint{AssetID: assetID, Port: 9444, Scheme: "https"},
 	}); err != nil {
 		t.Fatal(err)
@@ -62,6 +62,12 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: assetID, Port: 9444, Scheme: "https",
+		Source: "detector", Signal: "inconsistent_service", Confidence: "low",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	s := &Server{m: m}
 	req := httptest.NewRequest(http.MethodGet, "/api/report?task="+task.ID, nil)
@@ -74,9 +80,9 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 		t.Fatalf("report includes avoided target finding: %s", response.Body.String())
 	}
 	if strings.Contains(response.Body.String(), legacySummary) {
-		t.Fatalf("report includes legacy finding while target honeypot assessment is unresolved: %s", response.Body.String())
+		t.Fatalf("report includes legacy finding after target honeypot avoidance: %s", response.Body.String())
 	}
-	if !strings.Contains(response.Body.String(), reportableSummary) {
-		t.Fatalf("report omits non-avoided finding: %s", response.Body.String())
+	if !strings.Contains(response.Body.String(), "【疑似蜜罐】"+reportableSummary) {
+		t.Fatalf("report omits suspected target warning: %s", response.Body.String())
 	}
 }

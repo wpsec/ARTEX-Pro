@@ -468,12 +468,13 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
 	if snap.Kind == notify.EventTaskLLMError || snap.Kind == notify.EventTaskHoneypotDetected {
 		item := notify.Item{
-			TaskID:    snap.TaskID,
-			EventKind: snap.Kind,
-			Name:      snap.Name,
-			VulnClass: snap.VulnClass,
-			Severity:  snap.Severity,
-			Summary:   snap.Summary,
+			TaskID:            snap.TaskID,
+			EventKind:         snap.Kind,
+			Name:              snap.Name,
+			VulnClass:         snap.VulnClass,
+			Severity:          snap.Severity,
+			Summary:           snap.Summary,
+			HoneypotEndpoints: append([]string{}, snap.HoneypotEndpoints...),
 		}
 		if baseURL != "" && snap.TaskID > 0 {
 			item.DetailURL = fmt.Sprintf("%s/function/tasks/detail?id=%d", baseURL, snap.TaskID)
@@ -497,6 +498,11 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		Assets:     assets,
 		FromStatus: snap.FromStatus,
 		ToStatus:   snap.ToStatus,
+	}
+	if report, reportErr := n.pg.GetFindingDeliveryReport(snap.TaskID, snap.FindingID); reportErr != nil {
+		log.Printf("[notify] 读取 CVSS 4.0 评分失败 finding=%d: %v", snap.FindingID, reportErr)
+	} else if report != nil {
+		item.CVSSScore = notify.CVSS4ScoreFromReport(report.Content, report.CVSSVector)
 	}
 	if baseURL != "" {
 		// 详情页路由见 web/src/app/(main)/function/findings/detail/page.tsx，

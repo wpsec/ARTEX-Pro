@@ -17,6 +17,8 @@ type TaskTargetHoneypotPlannerCandidate struct {
 	Source                  string `json:"source"`
 	Signal                  string `json:"signal"`
 	Confidence              string `json:"confidence"`
+	LLMAssessment           string `json:"llm_assessment"`
+	RecommendedVerification string `json:"recommended_verification"`
 	IntentID                *int64 `json:"intent_id,omitempty"`
 	VerificationIntentID    *int64 `json:"verification_intent_id,omitempty"`
 	VerificationIntentState string `json:"verification_intent_state,omitempty"`
@@ -289,10 +291,17 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	rows, err := s.db.Query(`
 	SELECT risk.id, risk.asset_id, risk.target_port, risk.target_scheme,
 	       risk.source, risk.signal, risk.confidence, risk.intent_id,
+	       assessment.assessment, assessment.recommended_verification,
 	       COALESCE(verifier.id,0), COALESCE(verifier.state,''), COALESCE(verifier.attempts,0)
 	FROM task_target_honeypots risk
 	JOIN tasks task ON task.id=risk.task_id
 	 AND task.exploration_id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
+	JOIN LATERAL (
+	 SELECT llm.assessment, llm.recommended_verification, llm.state
+	 FROM task_target_honeypot_llm_assessments llm
+	 WHERE llm.task_id=risk.task_id AND llm.risk_id=risk.id
+	 ORDER BY llm.created_at DESC, llm.id DESC LIMIT 1
+	) assessment ON assessment.state IN ('shadow','displayed') AND assessment.assessment='needs_verification'
 	LEFT JOIN LATERAL (
 	 SELECT node.id, node.state, count(*) OVER() AS attempts
 	 FROM exploration_nodes node
@@ -317,6 +326,7 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 		if err := rows.Scan(
 			&candidate.RiskID, &candidate.AssetID, &candidate.Port, &candidate.Scheme,
 			&candidate.Source, &candidate.Signal, &candidate.Confidence, &intentID,
+			&candidate.LLMAssessment, &candidate.RecommendedVerification,
 			&verifierID, &candidate.VerificationIntentState, &candidate.VerificationAttempts,
 		); err != nil {
 			return nil, err
@@ -346,8 +356,16 @@ func (s *ExplorationStore) TargetHoneypotVerificationAllowed(riskID, assetID int
 	 JOIN tasks task ON task.id=risk.task_id
 	  AND task.exploration_id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 	 JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+	 JOIN LATERAL (
+	  SELECT llm.assessment, llm.state
+	  FROM task_target_honeypot_llm_assessments llm
+	  WHERE llm.task_id=risk.task_id AND llm.risk_id=risk.id
+	  ORDER BY llm.created_at DESC, llm.id DESC LIMIT 1
+	 ) assessment ON true
 	 WHERE risk.id=$2 AND risk.asset_id=$3 AND risk.status='suspected'
 	   AND risk.target_port IS NOT NULL AND risk.target_scheme IN ('http','https','tcp')
+	   AND assessment.assessment='needs_verification'
+	   AND assessment.state IN ('shadow','displayed')
 	)`, s.expID, riskID, assetID).Scan(&allowed)
 	return allowed, err
 }
@@ -382,8 +400,16 @@ func (s *AssetStore) TargetHoneypotVerificationEndpoint(taskID, riskID int64) (T
 	JOIN tasks task ON task.id=risk.task_id
 	 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 	JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+	JOIN LATERAL (
+	 SELECT llm.assessment, llm.state
+	 FROM task_target_honeypot_llm_assessments llm
+	 WHERE llm.task_id=risk.task_id AND llm.risk_id=risk.id
+	 ORDER BY llm.created_at DESC, llm.id DESC LIMIT 1
+	) assessment ON true
 	WHERE task.id=$1 AND risk.id=$2 AND risk.status='suspected'
-	  AND risk.target_port IS NOT NULL AND risk.target_scheme IN ('http','https','tcp')`, taskID, riskID).
+	  AND risk.target_port IS NOT NULL AND risk.target_scheme IN ('http','https','tcp')
+	  AND assessment.assessment='needs_verification'
+	  AND assessment.state IN ('shadow','displayed')`, taskID, riskID).
 		Scan(&assetID, &endpoint.Port, &endpoint.Scheme)
 	if err != nil {
 		return TaskTargetHoneypotVerificationEndpoint{}, fmt.Errorf("suspected endpoint is no longer available: %w", err)

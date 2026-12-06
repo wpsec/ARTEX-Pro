@@ -78,16 +78,19 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 func TestAutomaticTargetHoneypotAvoidanceApplies(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
+		signal     string
 		confidence string
 		want       bool
 	}{
-		{confidence: "high", want: true},
-		{confidence: "medium", want: true},
-		{confidence: "low", want: false},
+		{signal: "interaction_trap", confidence: "high", want: true},
+		{signal: "malicious_file_delivery", confidence: "high", want: true},
+		{signal: "deception_fingerprint", confidence: "high", want: false},
+		{signal: "interaction_trap", confidence: "medium", want: false},
+		{signal: "interaction_trap", confidence: "low", want: false},
 	} {
-		t.Run(tt.confidence, func(t *testing.T) {
-			if got := AutomaticTargetHoneypotAvoidanceApplies(tt.confidence); got != tt.want {
-				t.Fatalf("AutomaticTargetHoneypotAvoidanceApplies(%q) = %v, want %v", tt.confidence, got, tt.want)
+		t.Run(tt.signal+"/"+tt.confidence, func(t *testing.T) {
+			if got := AutomaticTargetHoneypotAvoidanceApplies(tt.signal, tt.confidence); got != tt.want {
+				t.Fatalf("AutomaticTargetHoneypotAvoidanceApplies(%q, %q) = %v, want %v", tt.signal, tt.confidence, got, tt.want)
 			}
 		})
 	}
@@ -100,7 +103,8 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 		"不把产品名列表作为结论",
 		"单个产品标识",
 		"不足以确认蜜罐",
-		"medium 和 high 均会立即规避该精确端点",
+		"单一线索一律先记录为 suspected",
+		"交叉验证",
 		"automatic_avoidance_applied",
 		"同一资产其他未规避服务继续测试",
 	} {

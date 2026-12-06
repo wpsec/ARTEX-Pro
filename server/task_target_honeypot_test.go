@@ -1,11 +1,13 @@
 package server
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/notify"
 )
 
 func TestCorroboratesTargetHoneypotSignal(t *testing.T) {
@@ -154,8 +156,21 @@ func TestTargetHoneypotReporterAvoidsMediumConfidenceEndpoint(t *testing.T) {
 			break
 		}
 	}
-	if avoided == nil || avoided.Source != "worker" || avoided.Signal != "interaction_trap" || avoided.Confidence != "medium" {
-		t.Fatalf("medium-confidence evidence did not immediately avoid endpoint: risks=%+v", risks)
+	if avoided == nil || avoided.Source != "aggregator" || avoided.Signal != "corroborated_behavior" || avoided.Confidence != "medium" ||
+		!avoided.Verified || avoided.VerificationBasis != "independent_evidence" {
+		t.Fatalf("independent evidence did not verify and avoid endpoint: risks=%+v", risks)
+	}
+	var raw []byte
+	if err := m.pg.QueryRow(`SELECT snapshot FROM notification_events WHERE kind=$1 AND snapshot->>'task_id'=$2 ORDER BY id DESC LIMIT 1`,
+		notify.EventTaskHoneypotDetected, task.ID).Scan(&raw); err != nil {
+		t.Fatalf("读取蜜罐通知快照失败: %v", err)
+	}
+	var snapshot notify.Snapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		t.Fatalf("解析蜜罐通知快照失败: %v", err)
+	}
+	if len(snapshot.HoneypotEndpoints) != 1 || snapshot.HoneypotEndpoints[0] != "https://127.0.0.1:9445" {
+		t.Fatalf("蜜罐通知必须保存精确服务地址，得到 %v", snapshot.HoneypotEndpoints)
 	}
 }
 

@@ -810,7 +810,8 @@ function deliveryReportTitle(...names: string[]) {
 }
 
 export function formatRecordedFindingReport(findingId: string, finding: Finding) {
-  const title = escapeMarkdownText(deliveryReportTitle(finding.name ?? "", finding.vulnclass));
+  const prefix = finding.honeypot_suspected ? "【疑似蜜罐】" : "";
+  const title = escapeMarkdownText(prefix + deliveryReportTitle(finding.name ?? "", finding.vulnclass));
   const severity = escapeMarkdownText(statusMeta("severity", finding.severity).label);
   const status = escapeMarkdownText(statusMeta("finding", finding.status).label);
   const summary = takeProse(finding.summary.split(/\r?\n/), "description").map(escapeMarkdownText).join("\n\n");
