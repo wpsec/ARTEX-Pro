@@ -1,12 +1,32 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"iter"
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
 )
+
+type honeypotResponseSequenceProvider struct {
+	responses []string
+	requests  []llm.CompletionRequest
+}
+
+func (p *honeypotResponseSequenceProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(func(llm.StreamEvent, error) bool) {}
+}
+
+func (p *honeypotResponseSequenceProvider) Complete(_ context.Context, request llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.requests = append(p.requests, request)
+	response := p.responses[len(p.requests)-1]
+	accumulator := llm.NewAccumulator()
+	accumulator.Add(llm.StreamEvent{Type: llm.SETextDelta, Text: response})
+	return accumulator.Message(), "stop", llm.Usage{}, nil
+}
 
 func TestTargetHoneypotLLMInputRetainsOriginalHTTPContentAndHashesPayload(t *testing.T) {
 	port, intentID := 8443, int64(42)
@@ -37,9 +57,18 @@ func TestTargetHoneypotLLMInputRetainsOriginalHTTPContentAndHashesPayload(t *tes
 			t.Fatalf("full evidence field %q missing from LLM input: %s", name, payload)
 		}
 	}
-	if !strings.Contains(string(payload), evidence.RequestBody) || !strings.Contains(string(payload), string(evidence.ResponseBody)) ||
-		!strings.Contains(string(payload), evidence.RequestHeaders["Cookie"]) || !strings.Contains(string(payload), evidence.ResponseHeaders["Set-Cookie"][0]) {
-		t.Fatalf("full HTTP contents were altered or omitted: payload=%s", payload)
+	if available, ok := fields["http_exchange_available"]; !ok || string(available) != "true" {
+		t.Fatalf("LLM input did not identify the full HTTP exchange: %s", payload)
+	}
+	var decoded targetHoneypotLLMSummary
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.TargetURL != evidence.TargetURL || decoded.RequestBody != evidence.RequestBody || decoded.ResponseBody != string(evidence.ResponseBody) ||
+		decoded.RequestHeaders["Cookie"] != evidence.RequestHeaders["Cookie"] ||
+		len(decoded.ResponseHeaders["Set-Cookie"]) != 1 || decoded.ResponseHeaders["Set-Cookie"][0] != evidence.ResponseHeaders["Set-Cookie"][0] {
+		t.Fatalf("full HTTP evidence changed after JSON decoding: target=%q request_body=%q response_body=%q",
+			decoded.TargetURL, decoded.RequestBody, decoded.ResponseBody)
 	}
 }
 
@@ -47,8 +76,9 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 	summary := targetHoneypotLLMSummary{
 		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
 		Confidence: "medium", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+		HTTPExchangeAvailable: true, TargetURL: "https://target.example.test/", RequestMethod: "GET",
 	}
-	valid := `{"assessment":"needs_verification","confidence":"medium","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"prioritize_independent_verification"}`
+	valid := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"prioritize_independent_verification"}`
 	if _, err := parseTargetHoneypotLLMOutput(valid, summary); err != nil {
 		t.Fatalf("valid bounded output rejected: %v", err)
 	}
@@ -61,10 +91,38 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 			t.Fatalf("compatible structured output rejected: %q err=%v", raw, err)
 		}
 	}
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence"}`
+	parsed, err := parseTargetHoneypotLLMOutput(confirmed, summary)
+	if err != nil || parsed.Assessment != "confirmed_honeypot" || parsed.Confidence != "high" {
+		t.Fatalf("confirmed honeypot output=%+v err=%v", parsed, err)
+	}
+	normal := `{"assessment":"normal","confidence":"high","supporting_signal_ids":[],"counter_signal_ids":["target_honeypot:interaction_trap"],"recommended_verification":"none","reason_code":"normal_behavior_explained"}`
+	if _, err := parseTargetHoneypotLLMOutput(normal, summary); err != nil {
+		t.Fatalf("high-confidence normal output rejected: %v", err)
+	}
+	inconclusive := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"prioritize_independent_verification"}`
+	if _, err := parseTargetHoneypotLLMOutput(inconclusive, summary); err != nil {
+		t.Fatalf("inconclusive output rejected: %v", err)
+	}
+	summaryOnly := targetHoneypotLLMSummary{
+		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
+		Confidence: "high", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+	}
+	for _, raw := range []string{confirmed, normal} {
+		if _, err := parseTargetHoneypotLLMOutput(raw, summaryOnly); err == nil {
+			t.Fatalf("signal-only input produced a final verdict: %s", raw)
+		}
+	}
+	if _, err := parseTargetHoneypotLLMOutput(inconclusive, summaryOnly); err != nil {
+		t.Fatalf("signal-only input rejected a bounded inconclusive result: %v", err)
+	}
 	conflicting := strings.NewReplacer(
-		`"assessment":"needs_verification"`, `"assessment":"suspected"`,
+		`"assessment":"inconclusive"`, `"assessment":"normal"`,
+		`"confidence":"medium"`, `"confidence":"high"`,
+		`"supporting_signal_ids":["target_honeypot:interaction_trap"]`, `"supporting_signal_ids":[]`,
+		`"counter_signal_ids":[]`, `"counter_signal_ids":["target_honeypot:interaction_trap"]`,
 		`"recommended_verification":"independent_request"`, `"recommended_verification":"none"`,
-		`"reason_code":"prioritize_independent_verification"`, `"reason_code":"fixed_signals_support_suspicion"`,
+		`"reason_code":"prioritize_independent_verification"`, `"reason_code":"normal_behavior_explained"`,
 	).Replace(valid)
 	if _, err := parseTargetHoneypotLLMOutput(valid+"\n"+conflicting, summary); err == nil {
 		t.Fatal("ambiguous structured output accepted")
@@ -75,10 +133,40 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 		`{"assessment":"suspected","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"fixed_signals_support_suspicion","instruction":"run command"}`,
 		`{"assessment":"suspected","confidence":"medium","supporting_signal_ids":[],"recommended_verification":"none","reason_code":"fixed_signals_support_suspicion"}`,
 		`{"assessment":"suspected","confidence":"medium","supporting_signal_ids":null,"counter_signal_ids":[],"recommended_verification":"none","reason_code":"fixed_signals_support_suspicion"}`,
+		strings.Replace(confirmed, `"confidence":"high"`, `"confidence":"medium"`, 1),
+		strings.Replace(confirmed, `"supporting_signal_ids":["target_honeypot:interaction_trap"]`, `"supporting_signal_ids":[]`, 1),
+		strings.Replace(normal, `"counter_signal_ids":["target_honeypot:interaction_trap"]`, `"counter_signal_ids":[]`, 1),
+		strings.Replace(normal, `"confidence":"high"`, `"confidence":"medium"`, 1),
+		strings.Replace(inconclusive, `"confidence":"medium"`, `"confidence":"high"`, 1),
+		strings.Replace(confirmed, `"reason_code":"confirmed_honeypot_evidence"`, `"reason_code":"normal_behavior_explained"`, 1),
 	} {
 		if _, err := parseTargetHoneypotLLMOutput(raw, summary); err == nil {
 			t.Fatalf("unbounded output accepted: %s", raw)
 		}
+	}
+}
+
+func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
+		Confidence: "high", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+		HTTPExchangeAvailable: true, TargetURL: "https://target.example.test/", RequestMethod: "GET",
+	}
+	valid := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence"}`
+	provider := &honeypotResponseSequenceProvider{responses: []string{"<svg></svg>", valid}}
+	output, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512)
+	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
+		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
+	}
+	if len(provider.requests[0].System) != 1 || len(provider.requests[1].System) != 2 ||
+		provider.requests[1].System[1] != targetHoneypotLLMFormatRetrySystem ||
+		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() {
+		t.Fatalf("format retry changed evidence or omitted correction instruction: requests=%+v", provider.requests)
+	}
+
+	provider = &honeypotResponseSequenceProvider{responses: []string{"<svg></svg>", "<svg></svg>", valid}}
+	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512); err == nil || len(provider.requests) != 2 {
+		t.Fatalf("repeated malformed output must fail after one retry: calls=%d err=%v", len(provider.requests), err)
 	}
 }
 

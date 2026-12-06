@@ -1608,7 +1608,7 @@ ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_applicati
 	CHECK (application_protocol IN ('','redis','mysql','postgresql','mongodb','mssql','ssh','smtp','ftp','telnet','dns','ldap','amqp','memcached','kafka','mqtt'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_verification_basis_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_verification_basis_check
-	CHECK (verification_basis IN ('','direct_interaction','independent_evidence','asset_behavior_cluster','operator_review','automatic_verified','legacy_containment'));
+	CHECK (verification_basis IN ('','direct_interaction','independent_evidence','asset_behavior_cluster','operator_review','automatic_verified','llm_confirmed','legacy_containment'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_task_id_asset_id_key;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_target_honeypots_endpoint
     ON task_target_honeypots(task_id, asset_id, target_port, target_scheme);
@@ -1626,12 +1626,12 @@ CREATE TABLE IF NOT EXISTS task_target_honeypot_llm_assessments (
     id                       BIGSERIAL PRIMARY KEY,
     risk_id                  BIGINT NOT NULL REFERENCES task_target_honeypots(id) ON DELETE CASCADE,
     task_id                  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    assessment               TEXT NOT NULL DEFAULT '' CHECK (assessment IN ('','normal','suspected','needs_verification')),
-    confidence               TEXT NOT NULL DEFAULT '' CHECK (confidence IN ('','low','medium')),
+    assessment               TEXT NOT NULL DEFAULT '' CHECK (assessment IN ('','normal','suspected','needs_verification','confirmed_honeypot','inconclusive')),
+    confidence               TEXT NOT NULL DEFAULT '' CHECK (confidence IN ('','low','medium','high')),
     supporting_signal_ids    JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(supporting_signal_ids)='array'),
     counter_signal_ids       JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(counter_signal_ids)='array'),
     recommended_verification TEXT NOT NULL DEFAULT '' CHECK (recommended_verification IN ('','none','independent_request','cross_service_comparison')),
-    reason_code              TEXT NOT NULL DEFAULT '' CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification')),
+    reason_code              TEXT NOT NULL DEFAULT '' CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','normal_behavior_explained','evidence_inconclusive')),
     summary_hash             TEXT NOT NULL CHECK (summary_hash ~ '^[0-9a-f]{64}$'),
     rule_version             TEXT NOT NULL,
     prompt_version           TEXT NOT NULL,
@@ -1639,11 +1639,31 @@ CREATE TABLE IF NOT EXISTS task_target_honeypot_llm_assessments (
     model_id                 TEXT NOT NULL DEFAULT '',
     state                    TEXT NOT NULL DEFAULT 'shadow' CHECK (state IN ('shadow','displayed','accepted','rejected','expired','failed')),
     latency_ms               INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms BETWEEN 0 AND 120000),
-    failure_class            TEXT NOT NULL DEFAULT '' CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output')),
+    failure_class            TEXT NOT NULL DEFAULT '' CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed')),
     created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE(risk_id, summary_hash)
 );
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_assessment_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_assessment_check
+    CHECK (assessment IN ('','normal','suspected','needs_verification','confirmed_honeypot','inconclusive'));
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_confidence_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_confidence_check
+    CHECK (confidence IN ('','low','medium','high'));
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_reason_code_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_reason_code_check
+    CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','normal_behavior_explained','evidence_inconclusive'));
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_failure_class_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_failure_class_check
+    CHECK (failure_class IN ('','provider_unavailable','timeout','provider_error','invalid_output','verdict_action_failed'));
 ALTER TABLE task_target_honeypot_llm_assessments
     DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_assessment_input_check;
 ALTER TABLE task_target_honeypot_llm_assessments

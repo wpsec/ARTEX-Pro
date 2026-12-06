@@ -456,6 +456,19 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		if response.HoneypotAvoided {
 			return actool.Errorf("隔离 Runner 检测到蜜罐证据；该服务端点已规避，其他授权端点可继续测试"), nil
 		}
+		highConfidenceHoneypot := response.HoneypotSignal != nil && response.HoneypotSignal.Confidence == "high"
+		for _, signal := range response.HoneypotSignals {
+			if signal.Confidence == "high" {
+				highConfidenceHoneypot = true
+				break
+			}
+		}
+		if highConfidenceHoneypot {
+			if runInfo.TargetHoneypotHTTPDetectionReporter == nil {
+				return actool.Errorf("隔离 Runner 检测到高置信蜜罐线索，但未接入任务处置；响应内容已隐藏"), nil
+			}
+			return actool.Errorf("隔离 Runner 检测到高置信蜜罐线索，但端点尚未隔离；响应内容已隐藏"), nil
+		}
 		if response.IsError {
 			return actool.Errorf(response.Error), nil
 		}

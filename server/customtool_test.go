@@ -238,6 +238,15 @@ func TestIsolatedHTTPToolUsesTaskRunner(t *testing.T) {
 	if err != nil || !result.IsError || strings.Contains(result.Flatten(), "target body") || !strings.Contains(result.Flatten(), "未接入任务处置") {
 		t.Fatalf("unreported high-confidence signal must be withheld without claiming avoidance: result=%+v err=%v", result, err)
 	}
+
+	executor.response = runner.HTTPResponse{
+		Status: 200, Body: "plural signal body",
+		HoneypotSignals: []runner.HoneypotSignal{{Signal: "interaction_trap", Confidence: "high"}},
+	}
+	result, err = (&Server{workerCommandRunner: executor}).runHTTPTool(ctxWithoutReporter, execRaw, map[string]any{"asset": "host", "token": "masked"}, nil)
+	if err != nil || !result.IsError || strings.Contains(result.Flatten(), "plural signal body") || !strings.Contains(result.Flatten(), "未接入任务处置") {
+		t.Fatalf("unreported high-confidence plural signal must be withheld: result=%+v err=%v", result, err)
+	}
 }
 
 func TestDetectPython(t *testing.T) {

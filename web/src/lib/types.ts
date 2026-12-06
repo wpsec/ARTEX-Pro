@@ -84,8 +84,8 @@ export interface TaskTargetHoneypotLLMAssessment {
   id: number;
   risk_id: number;
   task_id: number;
-  assessment?: "normal" | "suspected" | "needs_verification";
-  confidence?: "low" | "medium";
+  assessment?: "normal" | "suspected" | "needs_verification" | "confirmed_honeypot" | "inconclusive";
+  confidence?: "low" | "medium" | "high";
   supporting_signal_ids: string[];
   counter_signal_ids: string[];
   recommended_verification?: "none" | "independent_request" | "cross_service_comparison";
@@ -93,14 +93,17 @@ export interface TaskTargetHoneypotLLMAssessment {
     | "fixed_signals_support_suspicion"
     | "fixed_signals_inconclusive"
     | "fixed_signals_conflict"
-    | "prioritize_independent_verification";
+    | "prioritize_independent_verification"
+    | "confirmed_honeypot_evidence"
+    | "normal_behavior_explained"
+    | "evidence_inconclusive";
   summary_hash: string;
   rule_version: string;
   prompt_version: string;
   model_id?: string;
   state: "shadow" | "displayed" | "accepted" | "rejected" | "expired" | "failed";
   latency_ms?: number;
-  failure_class?: "provider_unavailable" | "timeout" | "provider_error" | "invalid_output";
+  failure_class?: "provider_unavailable" | "timeout" | "provider_error" | "invalid_output" | "verdict_action_failed";
   created_at: string;
   updated_at: string;
 }
@@ -146,7 +149,8 @@ export interface TaskTargetHoneypot {
     | "asset_behavior_cluster"
     | "operator_review"
     | "automatic_verified"
-    | "legacy_containment";
+    | "legacy_containment"
+    | "llm_confirmed";
   block_rule_id?: number;
   created_at: string;
   updated_at: string;

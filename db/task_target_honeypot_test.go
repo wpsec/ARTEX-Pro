@@ -1,6 +1,11 @@
 package db
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestNormalizeTaskTargetHoneypotInput(t *testing.T) {
 	t.Parallel()
@@ -106,6 +111,10 @@ func TestTargetHoneypotApplicationProtocolUsesServiceFingerprint(t *testing.T) {
 
 func TestNormalizeTaskTargetHoneypotLLMAssessmentResult(t *testing.T) {
 	t.Parallel()
+	emptySignalIDs, err := marshalTaskTargetHoneypotLLMSignalIDs(nil)
+	if err != nil || string(emptySignalIDs) != "[]" {
+		t.Fatalf("nil signal IDs encoded as %s, err=%v; want []", emptySignalIDs, err)
+	}
 	valid, err := normalizeTaskTargetHoneypotLLMAssessmentResult(TaskTargetHoneypotLLMAssessmentResult{
 		Assessment:              "needs_verification",
 		Confidence:              "medium",
@@ -121,6 +130,7 @@ func TestNormalizeTaskTargetHoneypotLLMAssessmentResult(t *testing.T) {
 	for _, result := range []TaskTargetHoneypotLLMAssessmentResult{
 		{Assessment: "verified", Confidence: "medium", RecommendedVerification: "none", ReasonCode: "fixed_signals_inconclusive"},
 		{Assessment: "normal", Confidence: "medium", RecommendedVerification: "independent_request", ReasonCode: "fixed_signals_inconclusive"},
+		{Assessment: "normal", Confidence: "medium", RecommendedVerification: "none", ReasonCode: "normal_behavior_explained", CounterSignalIDs: []string{"target_honeypot:interaction_trap"}},
 		{Assessment: "needs_verification", Confidence: "high", RecommendedVerification: "independent_request", ReasonCode: "prioritize_independent_verification"},
 		{Assessment: "suspected", Confidence: "low", SupportingSignalIDs: []string{"target_honeypot:interaction_trap", "target_honeypot:interaction_trap"}, RecommendedVerification: "none", ReasonCode: "fixed_signals_support_suspicion"},
 		{Assessment: "suspected", Confidence: "low", SupportingSignalIDs: []string{"interaction_trap"}, RecommendedVerification: "none", ReasonCode: "fixed_signals_support_suspicion"},
@@ -128,5 +138,180 @@ func TestNormalizeTaskTargetHoneypotLLMAssessmentResult(t *testing.T) {
 		if _, err := normalizeTaskTargetHoneypotLLMAssessmentResult(result); err == nil {
 			t.Fatalf("invalid LLM assessment accepted: %+v", result)
 		}
+	}
+	confirmed, err := normalizeTaskTargetHoneypotLLMAssessmentResult(TaskTargetHoneypotLLMAssessmentResult{
+		Assessment: "confirmed_honeypot", Confidence: "high",
+		SupportingSignalIDs:     []string{"target_honeypot:interaction_trap"},
+		RecommendedVerification: "none", ReasonCode: "confirmed_honeypot_evidence",
+	})
+	if err != nil || confirmed.Assessment != "confirmed_honeypot" {
+		t.Fatalf("valid confirmed result=%+v err=%v", confirmed, err)
+	}
+	for _, result := range []TaskTargetHoneypotLLMAssessmentResult{
+		{Assessment: "confirmed_honeypot", Confidence: "medium", SupportingSignalIDs: []string{"target_honeypot:interaction_trap"}, RecommendedVerification: "none", ReasonCode: "confirmed_honeypot_evidence"},
+		{Assessment: "confirmed_honeypot", Confidence: "high", RecommendedVerification: "none", ReasonCode: "confirmed_honeypot_evidence"},
+		{Assessment: "confirmed_honeypot", Confidence: "high", SupportingSignalIDs: []string{"target_honeypot:interaction_trap"}, RecommendedVerification: "none", ReasonCode: "normal_behavior_explained"},
+		{Assessment: "normal", Confidence: "high", RecommendedVerification: "none", ReasonCode: "normal_behavior_explained"},
+		{Assessment: "inconclusive", Confidence: "high", RecommendedVerification: "independent_request", ReasonCode: "evidence_inconclusive"},
+	} {
+		if _, err := normalizeTaskTargetHoneypotLLMAssessmentResult(result); err == nil {
+			t.Fatalf("invalid tri-state result accepted: %+v", result)
+		}
+	}
+}
+
+func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTaskWithOptions("LLM honeypot fixture", "verify endpoint isolation", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-llm-%d.example.com", time.Now().UnixNano())
+	cleanup := func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1`, domain); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	}
+	t.Cleanup(cleanup)
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	createRiskAndAssessment := func(port int, hashByte string) (*TaskTargetHoneypot, *TaskTargetHoneypotLLMAssessment) {
+		t.Helper()
+		risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+			TaskID: task.ID, AssetID: assetID, Port: port, Scheme: "https",
+			Source: "detector", Signal: "inconsistent_service", Confidence: "low",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+			RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat(hashByte, 64),
+			RuleVersion: "target-honeypot-rules-v1", PromptVersion: "target-honeypot-assessment-v3",
+			AssessmentInput: []byte(`{"signal_ids":["target_honeypot:inconsistent_service"]}`),
+		})
+		if err != nil || !created || assessment == nil {
+			t.Fatalf("create legacy assessment=(%+v, %v), err=%v", assessment, created, err)
+		}
+		if err := d.FailTaskTargetHoneypotLLMAssessment(assessment.ID, "invalid_output", 10); err != nil {
+			t.Fatalf("mark legacy assessment failed: %v", err)
+		}
+		retry, retried, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+			RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat(string(hashByte[0]+1), 64),
+			RuleVersion: "target-honeypot-rules-v1", PromptVersion: "target-honeypot-assessment-v4",
+			AssessmentInput: []byte(`{"signal_ids":["target_honeypot:inconsistent_service"]}`),
+		})
+		if err != nil || !retried || retry == nil || retry.ID == assessment.ID {
+			t.Fatalf("create corrected-prompt retry=(%+v, %v), previous=%+v, err=%v", retry, retried, assessment, err)
+		}
+		return risk, retry
+	}
+
+	confirmedRisk, confirmedAssessment := createRiskAndAssessment(8443, "a")
+	otherService, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 9443, Scheme: "https",
+		Source: "detector", Signal: "inconsistent_service", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, isolation, err := d.CompleteTaskTargetHoneypotLLMAssessment(confirmedAssessment.ID, TaskTargetHoneypotLLMAssessmentResult{
+		Assessment: "confirmed_honeypot", Confidence: "high",
+		SupportingSignalIDs:     []string{"target_honeypot:inconsistent_service"},
+		RecommendedVerification: "none", ReasonCode: "confirmed_honeypot_evidence",
+	})
+	if err != nil {
+		t.Fatalf("complete confirmed assessment: %v", err)
+	}
+	if isolation == nil || isolation.Risk == nil || isolation.Risk.ID != confirmedRisk.ID ||
+		isolation.Risk.Status != TaskTargetHoneypotStatusIsolated || !isolation.Risk.BlockRuleIDValid() ||
+		isolation.Risk.VerificationBasis != "llm_confirmed" {
+		t.Fatalf("confirmed endpoint was not isolated: %+v", isolation)
+	}
+	updatedOtherService, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, otherService.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedOtherService.Status != TaskTargetHoneypotStatusSuspected || updatedOtherService.BlockRuleID != nil {
+		t.Fatalf("same-host service outside the confirmed port was changed: %+v", updatedOtherService)
+	}
+	var ruleCount int
+	if err := d.QueryRow(`SELECT count(*) FROM task_intercept_rules WHERE task_id=$1 AND note LIKE '%LLM 高置信裁定%'`, task.ID).Scan(&ruleCount); err != nil {
+		t.Fatal(err)
+	}
+	if ruleCount != 1 {
+		t.Fatalf("LLM isolation rules=%d, want one exact endpoint rule", ruleCount)
+	}
+	var ruleKind, rulePattern, ruleAction string
+	if err := d.QueryRow(`SELECT kind, pattern, action FROM task_intercept_rules WHERE id=$1`, *isolation.Risk.BlockRuleID).
+		Scan(&ruleKind, &rulePattern, &ruleAction); err != nil {
+		t.Fatal(err)
+	}
+	if ruleKind != "exact_url" || rulePattern != "https://"+domain+":8443" || ruleAction != "block" {
+		t.Fatalf("isolation rule=(%q, %q, %q), want exact https service on port 8443", ruleKind, rulePattern, ruleAction)
+	}
+
+	normalRisk, normalAssessment := createRiskAndAssessment(10443, "b")
+	_, normalOutcome, err := d.CompleteTaskTargetHoneypotLLMAssessment(normalAssessment.ID, TaskTargetHoneypotLLMAssessmentResult{
+		Assessment: "normal", Confidence: "high",
+		CounterSignalIDs:        []string{"target_honeypot:inconsistent_service"},
+		RecommendedVerification: "none", ReasonCode: "normal_behavior_explained",
+	})
+	if err != nil {
+		t.Fatalf("complete normal assessment: %v", err)
+	}
+	normalCurrent, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, normalRisk.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalOutcome != nil || normalCurrent.Status != TaskTargetHoneypotStatusSuspected || normalCurrent.BlockRuleID != nil {
+		t.Fatalf("normal model assessment changed the suspected row: outcome=%+v risk=%+v", normalOutcome, normalCurrent)
+	}
+
+	inconclusiveRisk, inconclusiveAssessment := createRiskAndAssessment(11443, "c")
+	_, inconclusiveOutcome, err := d.CompleteTaskTargetHoneypotLLMAssessment(inconclusiveAssessment.ID, TaskTargetHoneypotLLMAssessmentResult{
+		Assessment: "inconclusive", Confidence: "medium",
+		RecommendedVerification: "independent_request", ReasonCode: "prioritize_independent_verification",
+	})
+	if err != nil {
+		t.Fatalf("complete inconclusive assessment: %v", err)
+	}
+	if inconclusiveOutcome != nil || inconclusiveRisk.Status != TaskTargetHoneypotStatusSuspected {
+		t.Fatalf("inconclusive assessment changed risk state: outcome=%+v risk=%+v", inconclusiveOutcome, inconclusiveRisk)
+	}
+	exploration := d.Exploration(task.ExplorationID)
+	candidates, err := exploration.ListSuspectedTargetHoneypots(10)
+	if err != nil {
+		t.Fatalf("list verification candidates: %v", err)
+	}
+	foundInconclusive := false
+	for _, candidate := range candidates {
+		if candidate.RiskID == inconclusiveRisk.ID && candidate.LLMAssessment == "inconclusive" &&
+			candidate.RecommendedVerification == "independent_request" {
+			foundInconclusive = true
+			break
+		}
+	}
+	if !foundInconclusive {
+		t.Fatalf("inconclusive endpoint with bounded verification advice was not scheduled: %+v", candidates)
+	}
+	allowed, err := exploration.TargetHoneypotVerificationAllowed(inconclusiveRisk.ID, assetID)
+	if err != nil || !allowed {
+		t.Fatalf("inconclusive endpoint verification allowed=%v err=%v", allowed, err)
+	}
+	endpoint, err := assets.TargetHoneypotVerificationEndpoint(task.ID, inconclusiveRisk.ID)
+	if err != nil || endpoint.Host != domain || endpoint.Port != 11443 || endpoint.Scheme != "https" {
+		t.Fatalf("verification endpoint=%+v err=%v", endpoint, err)
 	}
 }

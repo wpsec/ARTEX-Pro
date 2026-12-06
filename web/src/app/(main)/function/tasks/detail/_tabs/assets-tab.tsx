@@ -98,6 +98,12 @@ function assetLabel(asset: Asset): string {
 
 type HoneypotScheme = "http" | "https" | "tcp";
 
+const TARGET_HONEYPOT_CONFIDENCE_LABELS: Record<TaskTargetHoneypot["confidence"], string> = {
+  low: "低",
+  medium: "中",
+  high: "高",
+};
+
 function inferredPortScheme(service?: string): HoneypotScheme {
   const normalized = service?.toLowerCase() ?? "";
   if (normalized.includes("https") || normalized.includes("tls") || normalized.includes("ssl")) return "https";
@@ -140,8 +146,17 @@ function endpointForAsset(asset: Asset): { port: number; scheme: HoneypotScheme 
 function honeypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
   const assessment = risk.llm_assessment;
   if (!assessment) return null;
-  if (assessment.state === "failed") return "LLM 建议不可用";
+  if (assessment.state === "failed") {
+    return assessment.failure_class === "verdict_action_failed" ? "LLM 自动处置失败" : "LLM 建议不可用";
+  }
   switch (assessment.assessment) {
+    case "confirmed_honeypot":
+      if (risk.status === "isolated" && risk.verification_basis === "llm_confirmed") {
+        return "LLM：已确认蜜罐并隔离";
+      }
+      return risk.status === "isolated" ? "LLM：已确认蜜罐，服务端点已隔离" : "LLM：高置信确认，当前未隔离";
+    case "inconclusive":
+      return "LLM：证据不足";
     case "needs_verification":
       return "LLM：建议独立核验";
     case "suspected":
@@ -156,12 +171,24 @@ function honeypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
 function honeypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
   const assessment = risk.llm_assessment;
   if (!assessment) return "";
-  if (assessment.state === "failed") return `LLM 评估未形成建议：${assessment.failure_class ?? "unknown"}`;
+  if (assessment.state === "failed") {
+    const failures: Record<string, string> = {
+      provider_unavailable: "模型服务不可用",
+      timeout: "模型响应超时",
+      provider_error: "模型调用失败",
+      invalid_output: "模型回答未通过格式校验",
+      verdict_action_failed: "模型已返回，但隔离或状态更新未成功",
+    };
+    return `LLM 评估未完成：${failures[assessment.failure_class ?? ""] ?? "未知原因"}`;
+  }
   const reason: Record<string, string> = {
     fixed_signals_support_suspicion: "固定线索支持可疑判断",
     fixed_signals_inconclusive: "固定线索不足以判断",
     fixed_signals_conflict: "固定线索之间存在矛盾",
     prioritize_independent_verification: "建议优先安排独立核验",
+    confirmed_honeypot_evidence: "证据支持确认蜜罐",
+    normal_behavior_explained: "证据可由正常服务行为解释",
+    evidence_inconclusive: "现有证据不足以裁定",
   };
   const verification: Record<string, string> = {
     none: "无需额外建议",
@@ -169,6 +196,7 @@ function honeypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
     cross_service_comparison: "跨服务对照",
   };
   return [
+    `置信度：${TARGET_HONEYPOT_CONFIDENCE_LABELS[assessment.confidence ?? "low"]}`,
     `原因：${reason[assessment.reason_code ?? ""] ?? "无"}`,
     `建议：${verification[assessment.recommended_verification ?? ""] ?? "无"}`,
     `支持信号：${assessment.supporting_signal_ids.join(", ") || "无"}`,

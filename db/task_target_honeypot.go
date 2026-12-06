@@ -695,6 +695,11 @@ var (
 		blockNote:         "蜜罐识别与规避：已证实蜜罐自动规避服务端点",
 		verificationBasis: "automatic_verified",
 	}
+	llmConfirmedTargetHoneypotIsolation = targetHoneypotContainment{
+		status:            TaskTargetHoneypotStatusIsolated,
+		blockNote:         "蜜罐识别与规避：LLM 高置信裁定已确认并隔离服务端点",
+		verificationBasis: "llm_confirmed",
+	}
 	assetBehaviorClusterTargetHoneypotAvoidance = targetHoneypotContainment{
 		status:            TaskTargetHoneypotStatusAvoided,
 		blockNote:         "蜜罐识别与规避：跨服务独立行为证据已证实",

@@ -117,7 +117,7 @@ func normalizeTaskTargetHoneypotLLMAssessmentInput(input TaskTargetHoneypotLLMAs
 }
 
 // CreateTaskTargetHoneypotLLMAssessment stores the exact model input once per
-// evidence hash. Returning created=false avoids duplicate requests.
+// versioned evidence hash. Returning created=false avoids duplicate requests.
 func (d *DB) CreateTaskTargetHoneypotLLMAssessment(input TaskTargetHoneypotLLMAssessmentInput) (*TaskTargetHoneypotLLMAssessment, bool, error) {
 	input, err := normalizeTaskTargetHoneypotLLMAssessmentInput(input)
 	if err != nil {
@@ -161,6 +161,9 @@ func marshalTaskTargetHoneypotLLMSignalIDs(ids []string) ([]byte, error) {
 	if len(ids) > 8 {
 		return nil, fmt.Errorf("%w: too many LLM assessment signal ids", ErrTaskTargetHoneypotInvalid)
 	}
+	if ids == nil {
+		ids = []string{}
+	}
 	seen := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		if !strings.HasPrefix(id, "target_honeypot:") || !validTargetHoneypotSignal(strings.TrimPrefix(id, "target_honeypot:")) {
@@ -180,10 +183,11 @@ func normalizeTaskTargetHoneypotLLMAssessmentResult(result TaskTargetHoneypotLLM
 	result.RecommendedVerification = strings.TrimSpace(result.RecommendedVerification)
 	result.ReasonCode = strings.TrimSpace(result.ReasonCode)
 	result.ModelID = strings.TrimSpace(result.ModelID)
-	if result.Assessment != "normal" && result.Assessment != "suspected" && result.Assessment != "needs_verification" {
+	if result.Assessment != "normal" && result.Assessment != "suspected" && result.Assessment != "needs_verification" &&
+		result.Assessment != "confirmed_honeypot" && result.Assessment != "inconclusive" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: invalid LLM assessment", ErrTaskTargetHoneypotInvalid)
 	}
-	if result.Confidence != "low" && result.Confidence != "medium" {
+	if result.Confidence != "low" && result.Confidence != "medium" && result.Confidence != "high" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: invalid LLM assessment confidence", ErrTaskTargetHoneypotInvalid)
 	}
 	switch result.RecommendedVerification {
@@ -192,14 +196,15 @@ func normalizeTaskTargetHoneypotLLMAssessmentResult(result TaskTargetHoneypotLLM
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: invalid LLM verification recommendation", ErrTaskTargetHoneypotInvalid)
 	}
 	switch result.ReasonCode {
-	case "fixed_signals_support_suspicion", "fixed_signals_inconclusive", "fixed_signals_conflict", "prioritize_independent_verification":
+	case "fixed_signals_support_suspicion", "fixed_signals_inconclusive", "fixed_signals_conflict", "prioritize_independent_verification",
+		"confirmed_honeypot_evidence", "normal_behavior_explained", "evidence_inconclusive":
 	default:
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: invalid LLM reason code", ErrTaskTargetHoneypotInvalid)
 	}
-	if result.Assessment == "needs_verification" && result.RecommendedVerification == "none" {
+	if (result.Assessment == "needs_verification" || result.Assessment == "inconclusive") && result.RecommendedVerification == "none" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: verification assessment needs a recommendation", ErrTaskTargetHoneypotInvalid)
 	}
-	if result.Assessment != "needs_verification" && result.RecommendedVerification != "none" {
+	if result.Assessment != "needs_verification" && result.Assessment != "inconclusive" && result.RecommendedVerification != "none" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: non-verification assessment cannot request verification", ErrTaskTargetHoneypotInvalid)
 	}
 	if result.LatencyMS < 0 || result.LatencyMS > 120000 || len(result.ModelID) > 256 {
@@ -211,23 +216,42 @@ func normalizeTaskTargetHoneypotLLMAssessmentResult(result TaskTargetHoneypotLLM
 	if _, err := marshalTaskTargetHoneypotLLMSignalIDs(result.CounterSignalIDs); err != nil {
 		return TaskTargetHoneypotLLMAssessmentResult{}, err
 	}
+	if result.Assessment == "confirmed_honeypot" && (result.Confidence != "high" || len(result.SupportingSignalIDs) == 0) {
+		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: confirmed honeypot needs high confidence and supporting signals", ErrTaskTargetHoneypotInvalid)
+	}
+	if result.Assessment == "normal" && (result.Confidence != "high" || len(result.CounterSignalIDs) == 0) {
+		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: normal assessment needs high confidence and counter signals", ErrTaskTargetHoneypotInvalid)
+	}
+	if (result.Assessment == "inconclusive" || result.Assessment == "needs_verification") && result.Confidence == "high" {
+		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: inconclusive or verification assessment cannot have high confidence", ErrTaskTargetHoneypotInvalid)
+	}
+	if result.Assessment == "confirmed_honeypot" && result.ReasonCode != "confirmed_honeypot_evidence" ||
+		result.Assessment == "normal" && result.ReasonCode != "normal_behavior_explained" ||
+		result.Assessment == "inconclusive" && result.ReasonCode != "evidence_inconclusive" && result.ReasonCode != "prioritize_independent_verification" {
+		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: LLM reason code does not match assessment", ErrTaskTargetHoneypotInvalid)
+	}
 	return result, nil
 }
 
-func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTargetHoneypotLLMAssessmentResult) (*TaskTargetHoneypotLLMAssessment, error) {
+func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTargetHoneypotLLMAssessmentResult) (*TaskTargetHoneypotLLMAssessment, *TaskTargetHoneypotIsolation, error) {
 	result, err := normalizeTaskTargetHoneypotLLMAssessmentResult(result)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	supporting, err := marshalTaskTargetHoneypotLLMSignalIDs(result.SupportingSignalIDs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	counter, err := marshalTaskTargetHoneypotLLMSignalIDs(result.CounterSignalIDs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	assessment, err := scanTaskTargetHoneypotLLMAssessment(d.QueryRow(`
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	assessment, err := scanTaskTargetHoneypotLLMAssessment(tx.QueryRow(`
 		UPDATE task_target_honeypot_llm_assessments
 		SET assessment=$2, confidence=$3, supporting_signal_ids=$4::jsonb, counter_signal_ids=$5::jsonb,
 			recommended_verification=$6, reason_code=$7, model_id=$8, latency_ms=$9,
@@ -237,9 +261,58 @@ func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTarget
 		id, result.Assessment, result.Confidence, string(supporting), string(counter),
 		result.RecommendedVerification, result.ReasonCode, result.ModelID, result.LatencyMS))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrTaskTargetHoneypotNotFound
+		return nil, nil, ErrTaskTargetHoneypotNotFound
 	}
-	return assessment, err
+	if err != nil {
+		return nil, nil, err
+	}
+	isolation, _, err := applyTaskTargetHoneypotLLMVerdictTx(tx, assessment.TaskID, assessment.RiskID, assessment.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return assessment, isolation, nil
+}
+
+// applyTaskTargetHoneypotLLMVerdictTx keeps the model result and its exact endpoint
+// action in the same transaction so a confirmed verdict cannot be stored without
+// its corresponding isolation rule.
+func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentID int64) (*TaskTargetHoneypotIsolation, bool, error) {
+	var riskStatus, assessment, confidence, assessmentState string
+	var enabled bool
+	err := tx.QueryRow(`
+		SELECT risk.status, task.anti_honeypot_enabled, llm.assessment, llm.confidence, llm.state
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+		JOIN task_target_honeypot_llm_assessments llm ON llm.task_id=risk.task_id AND llm.risk_id=risk.id
+		WHERE task.id=$1 AND risk.id=$2 AND llm.id=$3
+		  AND llm.id=(
+			SELECT latest.id FROM task_target_honeypot_llm_assessments latest
+			WHERE latest.task_id=task.id AND latest.risk_id=risk.id
+			ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+		  )
+		FOR UPDATE OF task, risk, llm`, taskID, riskID, assessmentID).
+		Scan(&riskStatus, &enabled, &assessment, &confidence, &assessmentState)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !enabled || riskStatus != TaskTargetHoneypotStatusSuspected || assessmentState != TaskTargetHoneypotLLMAssessmentDisplayed {
+		return nil, false, nil
+	}
+
+	var result *TaskTargetHoneypotIsolation
+	if assessment == "confirmed_honeypot" && confidence == "high" {
+		result, err = containTaskTargetHoneypotTx(tx, taskID, riskID, llmConfirmedTargetHoneypotIsolation)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return result, result != nil, nil
 }
 
 func (d *DB) FailTaskTargetHoneypotLLMAssessment(id int64, failureClass string, latencyMS int) error {
@@ -248,7 +321,7 @@ func (d *DB) FailTaskTargetHoneypotLLMAssessment(id int64, failureClass string, 
 		return fmt.Errorf("%w: invalid LLM assessment failure", ErrTaskTargetHoneypotInvalid)
 	}
 	switch failureClass {
-	case "provider_unavailable", "timeout", "provider_error", "invalid_output":
+	case "provider_unavailable", "timeout", "provider_error", "invalid_output", "verdict_action_failed":
 	default:
 		return fmt.Errorf("%w: invalid LLM assessment failure class", ErrTaskTargetHoneypotInvalid)
 	}

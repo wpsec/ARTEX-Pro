@@ -251,6 +251,52 @@ func (s *Server) avoidTaskTargetHoneypot(task *Task, taskID int64, pg *db.DB, in
 	return result, nil
 }
 
+func (s *Server) applyTargetHoneypotLLMOutcome(taskID int64, assessment string, result *db.TaskTargetHoneypotIsolation) {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return
+	}
+	task, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok {
+		log.Printf("[honeypot-llm] task %d outcome could not notify the task runtime", taskID)
+		return
+	}
+	defer task.Notify()
+	if assessment != "confirmed_honeypot" || result == nil || result.Risk == nil ||
+		result.Risk.Status != db.TaskTargetHoneypotStatusIsolated || result.Risk.Port == nil || !result.Risk.BlockRuleIDValid() {
+		return
+	}
+	pg := s.m.pg
+	if pg == nil {
+		log.Printf("[honeypot-llm] task %d isolated endpoint has no database handle", taskID)
+		return
+	}
+	risk := result.Risk
+	input := db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: risk.AssetID, Port: *risk.Port, Scheme: risk.Scheme,
+	}
+	if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
+		TaskID: taskID, Source: "target_asset", EventType: "target_honeypot_isolated", Severity: "critical",
+		Detail: "classification=llm_confirmed",
+	}); err != nil {
+		log.Printf("[honeypot-llm] task %d failed to record isolation event: %v", taskID, err)
+	}
+	s.skipFindingNotificationsForTargetHoneypot(taskID, input)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := pg.AddNotificationEvent(ctx, notify.EventTaskHoneypotDetected, 0, notify.Snapshot{
+		Kind:              notify.EventTaskHoneypotDetected,
+		TaskID:            taskID,
+		Name:              "LLM 已确认蜜罐并隔离服务端点",
+		VulnClass:         "目标蜜罐隔离",
+		Severity:          "critical",
+		Summary:           "LLM 高置信裁定已隔离本任务的精确服务端点；同主机其他服务不受影响。",
+		AssetIDs:          []int64{risk.AssetID},
+		HoneypotEndpoints: taskTargetHoneypotNotificationEndpoints(pg, []taskTargetHoneypotNotificationTarget{{AssetID: risk.AssetID, Port: *risk.Port, Scheme: risk.Scheme}}),
+	}); err != nil {
+		log.Printf("[honeypot-llm] task %d failed to record isolation notification: %v", taskID, err)
+	}
+}
+
 func (s *Server) skipFindingNotificationsForTargetHoneypot(taskID int64, input db.TaskTargetHoneypotInput) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
