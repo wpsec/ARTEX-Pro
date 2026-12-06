@@ -236,6 +236,7 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 				return
 			}
 		} else {
+			s.queueTargetHoneypotLLMAssessment(task, decision.Risk)
 			task.Notify()
 		}
 	}
