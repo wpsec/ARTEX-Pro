@@ -4542,10 +4542,18 @@ func (s *Server) reportableTaskFindings(taskID string, findings []*db.Node) ([]*
 	if err != nil {
 		return nil, err
 	}
+	legacySuppressed, err := s.m.pg.TaskTargetHoneypotReportSuppressed(id)
+	if err != nil {
+		return nil, err
+	}
 	filtered := make([]*db.Node, 0, len(findings))
 	for _, finding := range findings {
 		if _, known := metadata[finding.ID]; !known {
-			// 旧图节点没有独立 finding 行，不能根据资产归属猜测其端点。
+			// 旧图节点没有独立 finding 行，不能安全关联精确端点；只要任务
+			// 仍有蜜罐评估，就不能让它绕过报告门禁。
+			if legacySuppressed {
+				continue
+			}
 			filtered = append(filtered, finding)
 			continue
 		}

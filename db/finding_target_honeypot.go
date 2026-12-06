@@ -181,6 +181,22 @@ func (d *DB) FindingTargetHoneypotSuppressed(findingID int64) (bool, error) {
 	return findingTargetHoneypotSuppressed(d, findingID)
 }
 
+// TaskTargetHoneypotReportSuppressed keeps endpoint-less legacy findings out of
+// reports once the task has an unresolved target-honeypot assessment. Legacy nodes
+// lack the provenance required for a safe endpoint match, so reporting them would
+// otherwise turn an uncertainty into a potentially unsafe disclosure.
+func (d *DB) TaskTargetHoneypotReportSuppressed(taskID int64) (bool, error) {
+	if taskID <= 0 {
+		return false, fmt.Errorf("%w: task_id 必须为正整数", ErrFindingTargetEndpointInvalid)
+	}
+	var suppressed bool
+	err := d.QueryRow(`SELECT EXISTS(
+		SELECT 1 FROM task_target_honeypots
+		WHERE task_id=$1 AND status IN ('suspected','avoided','isolated')
+	)`, taskID).Scan(&suppressed)
+	return suppressed, err
+}
+
 // ReportableFindingNodeIDs returns findings that may appear in a task report.
 // Findings without endpoint provenance are deliberately handled by callers as
 // legacy records, because asset-only matching would hide unrelated services.

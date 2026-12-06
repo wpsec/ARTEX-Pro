@@ -50,6 +50,12 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	const legacySummary = "synthetic legacy finding without endpoint provenance"
+	if _, err := task.Store.AddNode(db.KindFinding, map[string]any{
+		"summary": legacySummary,
+	}, 0, "pending", "fixture", []int64{assetID}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := m.pg.RecordAndAvoidTaskTargetHoneypot(db.TaskTargetHoneypotInput{
 		TaskID: taskID, AssetID: assetID, Port: 9443, Scheme: "https",
 		Source: "detector", Signal: "interaction_trap", Confidence: "high",
@@ -66,6 +72,9 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	}
 	if strings.Contains(response.Body.String(), summary) {
 		t.Fatalf("report includes avoided target finding: %s", response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), legacySummary) {
+		t.Fatalf("report includes legacy finding while target honeypot assessment is unresolved: %s", response.Body.String())
 	}
 	if !strings.Contains(response.Body.String(), reportableSummary) {
 		t.Fatalf("report omits non-avoided finding: %s", response.Body.String())
