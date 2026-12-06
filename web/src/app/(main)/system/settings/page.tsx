@@ -334,7 +334,7 @@ export default function SystemSettingsPage() {
               蜜罐识别与规避
             </CardTitle>
             <CardDescription id="honeypot-avoidance-description">
-              对目标响应中的恶意文件投递、交互陷阱等中高置信线索自动记录风险并规避精确端点；低置信线索等待复核。任务的命令、文件操作和目标访问放到每任务独立的非 root Runner；目标流量强制经过 Supervisor、egress 策略与流量记录链路，隔离运行。开启后会给每个并发受保护任务占用独立容器及其 CPU、内存、网络资源，性能将会降低。
+              对目标响应中的恶意文件投递、交互陷阱等中高置信线索自动记录风险并规避精确端点；低置信线索等待复核。疑似风险会调用任务当前已激活的 LLM 辅助识别与评估，并提供裁定建议。任务的命令、文件操作和目标访问放到每任务独立的非 root Runner；目标流量强制经过 Supervisor、egress 策略与流量记录链路，隔离运行。开启后会给每个并发受保护任务占用独立容器及其 CPU、内存、网络资源，性能将会降低。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
@@ -482,12 +482,12 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <FlaskConicalIcon className="size-4" />
-              实验功能
+              noa 上下文压缩
             </CardTitle>
             <CardDescription>
               尚在验证中的机制，默认关闭。可能改变 Agent 行为或影响稳定性，请在了解影响后启用。
               <br />
-              <b>noa 上下文压缩</b>：作者在 norma v0.4.0 引入的模型驱动压缩机制（当前依赖 v0.4.3）。开启后平台接入的四类
+              作者在 norma v0.4.0 引入的模型驱动压缩机制（当前依赖 v0.4.3）。开启后平台接入的四类
               Agent（
               <b>规划者 / 执行者 / 主 Agent / 对话</b>）改用 noa 接管上下文，取代内置压缩，原始对话按 Agent Session ID
               持久归档到 ARTEX-Pro 数据目录的 noa 子目录，便于回溯。切换即时生效（对之后启动的运行生效），无需重建 Agent；
@@ -496,7 +496,7 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              noa 上下文压缩{noaCompaction ? " · 已开启" : " · 已关闭"}
+              {noaCompaction ? "已开启" : "已关闭"}
             </Label>
             <Switch
               id="noa-compaction"
