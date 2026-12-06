@@ -151,11 +151,19 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 				return out, fmt.Errorf("释放执行环境失败: %w", err)
 			}
 			out.RunnerReleased = true
+			if err := s.m.PG().SetTaskSandboxRunnerReleased(taskID, true); err != nil {
+				log.Printf("[task] persist released Runner state task=%s: %v", t.ID, err)
+			}
 		}
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
+		}
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err != nil {
+			log.Printf("[task] parse resumed Runner state task=%s: %v", t.ID, err)
+		} else if err := s.m.PG().SetTaskSandboxRunnerReleased(taskID, false); err != nil {
+			log.Printf("[task] clear released Runner state task=%s: %v", t.ID, err)
 		}
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]

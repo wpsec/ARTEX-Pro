@@ -2064,6 +2064,16 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	if dto.Status == "paused" {
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			released, metricErr := s.m.PG().TaskSandboxRunnerReleased(taskID)
+			if metricErr != nil {
+				log.Printf("[tasks] runner lifecycle task=%s: %v", t.ID, metricErr)
+			} else {
+				dto.RunnerReleased = released
+			}
+		}
+	}
 	s.fillWindowDrainState(&dto, t)
 	if dto.Status == "paused" && dto.RunWindowStatus == "closed" {
 		incompleteReports, err := s.m.PG().IncompleteFindingReportsForExploration(t.ExpID)

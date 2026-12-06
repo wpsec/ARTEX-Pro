@@ -144,6 +144,50 @@ func (d *DB) UpsertTaskSandboxMetrics(metrics []TaskSandboxMetricInput) error {
 	return nil
 }
 
+// TaskSandboxRunnerReleased reads durable state because the Supervisor keeps live Runner state in memory.
+func (d *DB) TaskSandboxRunnerReleased(taskID int64) (bool, error) {
+	if d == nil || d.DB == nil {
+		return false, fmt.Errorf("database is unavailable")
+	}
+	if taskID <= 0 {
+		return false, fmt.Errorf("task id must be positive")
+	}
+	var released bool
+	err := d.QueryRow(`
+		SELECT CASE
+			WHEN state.task_id IS NULL THEN COALESCE(metric.destroyed_at IS NOT NULL, FALSE)
+			WHEN metric.task_id IS NULL THEN state.runner_released
+			WHEN state.updated_at >= COALESCE(metric.destroyed_at, metric.sandbox_created_at) THEN state.runner_released
+			ELSE metric.destroyed_at IS NOT NULL
+		END
+		FROM (SELECT $1::BIGINT AS task_id) requested
+		LEFT JOIN task_sandbox_runner_state state ON state.task_id=requested.task_id
+		LEFT JOIN task_sandbox_metrics metric ON metric.task_id=requested.task_id`, taskID).Scan(&released)
+	if err != nil {
+		return false, fmt.Errorf("query task sandbox lifecycle: %w", err)
+	}
+	return released, nil
+}
+
+// SetTaskSandboxRunnerReleased persists operator controls because Runner state is lost when Supervisor restarts.
+func (d *DB) SetTaskSandboxRunnerReleased(taskID int64, released bool) error {
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+	if taskID <= 0 {
+		return fmt.Errorf("task id must be positive")
+	}
+	_, err := d.Exec(`
+		INSERT INTO task_sandbox_runner_state(task_id, runner_released, updated_at)
+		SELECT $1, $2, now() WHERE EXISTS (SELECT 1 FROM tasks WHERE id=$1)
+		ON CONFLICT (task_id) DO UPDATE SET runner_released=EXCLUDED.runner_released, updated_at=EXCLUDED.updated_at`,
+		taskID, released)
+	if err != nil {
+		return fmt.Errorf("persist task sandbox lifecycle: %w", err)
+	}
+	return nil
+}
+
 // SandboxQueueStats reads the queue aggregates without loading task details or related records.
 func (d *DB) SandboxQueueStats() (int64, time.Time, error) {
 	var count int64

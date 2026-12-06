@@ -317,6 +317,9 @@ function TaskDetailInner() {
     try {
       await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
+      if (!next) {
+        setTask((current) => (current?.id === id ? { ...current, runner_released: false } : current));
+      }
       taskLoadInFlight.current = null;
       load();
       toast.success(next ? "已暂停探索" : "已恢复探索");
@@ -331,6 +334,9 @@ function TaskDetailInner() {
     try {
       const result = await api.controlTask(id, "stop");
       setPaused(true);
+      setTask((current) =>
+        current?.id === id ? { ...current, paused: true, runner_released: result.runner_released } : current,
+      );
       taskLoadInFlight.current = null;
       load();
       toast.success(result.runner_released ? "任务已停止，执行环境已释放" : "任务已停止");
@@ -423,6 +429,11 @@ function TaskDetailInner() {
           {task.run_window_status !== "pausing" && (
             <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           )}
+          {paused && task.runner_released && (
+            <span className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
+              执行环境已释放
+            </span>
+          )}
           {canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
@@ -457,7 +468,7 @@ function TaskDetailInner() {
             {controlIcon}
             {controlLabel}
           </Button>
-          {!terminal && (
+          {!terminal && !(paused && task.runner_released) && (
             <Button
               size="sm"
               variant="destructive"

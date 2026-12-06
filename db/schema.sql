@@ -602,8 +602,20 @@ CREATE TABLE IF NOT EXISTS task_sandbox_metrics (
                         )),
     last_collected_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE task_sandbox_metrics DROP CONSTRAINT IF EXISTS task_sandbox_metrics_destruction_cause_check;
+ALTER TABLE task_sandbox_metrics ADD CONSTRAINT task_sandbox_metrics_destruction_cause_check CHECK (
+    destruction_cause IN (
+        '', 'task_closed', 'task_deleted', 'honeypot_detected', 'task_timeout',
+        'task_completed', 'task_stopped_by_user', 'task_scheduled_pause', 'supervisor_shutdown'
+    )
+);
 CREATE INDEX IF NOT EXISTS idx_task_sandbox_metrics_collected
     ON task_sandbox_metrics(last_collected_at DESC);
+CREATE TABLE IF NOT EXISTS task_sandbox_runner_state (
+    task_id          BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    runner_released  BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
