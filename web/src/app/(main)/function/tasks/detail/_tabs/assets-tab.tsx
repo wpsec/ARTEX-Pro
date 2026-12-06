@@ -461,6 +461,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [riskSaving, setRiskSaving] = React.useState(false);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [isolating, setIsolating] = React.useState(false);
+  const [retryingRiskID, setRetryingRiskID] = React.useState<number | null>(null);
   const assetsRequestRef = React.useRef(0);
   const dslMode = query.trim() !== "";
   const targetHoneypotByEndpoint = React.useMemo(
@@ -608,6 +609,19 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const retryTargetHoneypotLLMAssessment = async (risk: TaskTargetHoneypot) => {
+    setRetryingRiskID(risk.id);
+    try {
+      await api.retryTaskTargetHoneypotLLMAssessment(taskId, risk.id);
+      toast.success("已按当前规则重新提交 LLM 评估");
+      refresh();
+    } catch (reason) {
+      toast.error(`重新评估失败：${String((reason as Error)?.message ?? reason)}`);
+    } finally {
+      setRetryingRiskID(null);
+    }
+  };
+
   let reportTargetHoneypotLabel = "登记可疑线索";
   if (riskSaving) {
     reportTargetHoneypotLabel = "登记中";
@@ -732,6 +746,19 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             </TooltipTrigger>
             <TooltipContent className="max-w-sm whitespace-pre-line">{honeypotLLMAssessmentDetail(risk)}</TooltipContent>
           </Tooltip>
+        )}
+        {risk.llm_assessment_retryable && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="gap-1 px-2 text-muted-foreground"
+            disabled={retryingRiskID === risk.id}
+            onClick={() => void retryTargetHoneypotLLMAssessment(risk)}
+            title="按当前 LLM 评估规则重新提交"
+          >
+            {retryingRiskID === risk.id ? <Spinner data-icon="inline-start" /> : null}
+            重新评估
+          </Button>
         )}
         <Button
           variant="ghost"

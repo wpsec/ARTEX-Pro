@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net"
@@ -27,8 +28,14 @@ type taskTargetHoneypotReq struct {
 
 type taskTargetHoneypotDTO struct {
 	*db.TaskTargetHoneypot
-	AssetLabel    string                              `json:"asset_label"`
-	LLMAssessment *db.TaskTargetHoneypotLLMAssessment `json:"llm_assessment,omitempty"`
+	AssetLabel             string                              `json:"asset_label"`
+	LLMAssessment          *db.TaskTargetHoneypotLLMAssessment `json:"llm_assessment,omitempty"`
+	LLMAssessmentRetryable bool                                `json:"llm_assessment_retryable"`
+}
+
+func targetHoneypotLLMAssessmentRetryable(enabled bool, risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) bool {
+	return enabled && risk != nil && risk.Status == db.TaskTargetHoneypotStatusSuspected && assessment != nil &&
+		assessment.State == db.TaskTargetHoneypotLLMAssessmentFailed && assessment.PromptVersion != targetHoneypotLLMPromptVersion
 }
 
 // targetHoneypotSignalReporter records Worker signals and applies a task-local
@@ -492,10 +499,12 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]taskTargetHoneypotDTO, 0, len(risks))
 	for _, risk := range risks {
+		assessment := assessments[risk.ID]
 		items = append(items, taskTargetHoneypotDTO{
-			TaskTargetHoneypot: risk,
-			AssetLabel:         assetLabels[risk.AssetID],
-			LLMAssessment:      assessments[risk.ID],
+			TaskTargetHoneypot:     risk,
+			AssetLabel:             assetLabels[risk.AssetID],
+			LLMAssessment:          assessment,
+			LLMAssessmentRetryable: targetHoneypotLLMAssessmentRetryable(task.AntiHoneypotEnabled, risk, assessment),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -506,6 +515,78 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		"size":                       size,
 		"total":                      total,
 	})
+}
+
+// retryTaskTargetHoneypotLLMAssessment replays a failed assessment under the
+// current prompt contract without returning task-private HTTP evidence to clients.
+func (s *Server) retryTaskTargetHoneypotLLMAssessment(w http.ResponseWriter, r *http.Request) {
+	task, taskID, pg, ok := s.targetHoneypotTask(w, r)
+	if !ok {
+		return
+	}
+	if !task.AntiHoneypotEnabled {
+		writeErr(w, http.StatusConflict, "该任务未启用蜜罐识别与规避，不能重试 LLM 评估")
+		return
+	}
+	riskID, ok := pathInt(r, "riskID")
+	if !ok || riskID <= 0 {
+		writeErr(w, http.StatusBadRequest, "风险记录 id 无效")
+		return
+	}
+	assessments, err := pg.LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{riskID})
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
+	previous := assessments[riskID]
+	if previous == nil {
+		writeTaskTargetHoneypotError(w, db.ErrTaskTargetHoneypotNotFound)
+		return
+	}
+	if previous.State != db.TaskTargetHoneypotLLMAssessmentFailed {
+		writeErr(w, http.StatusConflict, "该蜜罐线索没有可重试的失败 LLM 评估")
+		return
+	}
+	if previous.PromptVersion == targetHoneypotLLMPromptVersion {
+		writeErr(w, http.StatusConflict, "当前 LLM 评估版本已尝试完成，请先检查供应商状态")
+		return
+	}
+	payload, err := pg.TaskTargetHoneypotLLMAssessmentInput(taskID, previous.ID)
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
+	var summary targetHoneypotLLMSummary
+	if err := json.Unmarshal(payload, &summary); err != nil || validateTargetHoneypotLLMSummary(summary) != nil {
+		log.Printf("[target-honeypot-llm] retry assessment task=%d risk=%d has invalid stored input", taskID, riskID)
+		writeErr(w, http.StatusInternalServerError, "蜜罐 LLM 评估记录无效")
+		return
+	}
+	summaryHash, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "蜜罐 LLM 评估记录无效")
+		return
+	}
+	record, created, err := pg.CreateTaskTargetHoneypotLLMAssessment(db.TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: riskID, TaskID: taskID, SummaryHash: summaryHash,
+		RuleVersion: targetHoneypotLLMRuleVersion, PromptVersion: targetHoneypotLLMPromptVersion, AssessmentInput: payload,
+	})
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
+	if !created || record == nil {
+		writeErr(w, http.StatusConflict, "当前版本的 LLM 评估已在进行或已完成")
+		return
+	}
+	if !s.goBackground(func() { s.runTargetHoneypotLLMAssessment(record, summary, payload) }) {
+		if err := pg.FailTaskTargetHoneypotLLMAssessment(record.ID, "provider_unavailable", 0); err != nil {
+			logTargetHoneypotLLMAssessmentFailure(riskID, "record_failed")
+		}
+		writeErr(w, http.StatusServiceUnavailable, "服务正在关闭，无法启动 LLM 评估")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"assessment": record})
 }
 
 // reportTaskTargetHoneypot accepts a fixed-category signal and requires an exact

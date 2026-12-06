@@ -875,6 +875,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/security-events", s.taskSecurityEvents)
 	mux.HandleFunc("GET /api/tasks/{id}/target-honeypots", s.taskTargetHoneypots)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots", s.reportTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/llm-assessment/retry", s.retryTaskTargetHoneypotLLMAssessment)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/isolate", s.isolateTaskTargetHoneypot)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/resolve", s.resolveTaskTargetHoneypot)
 	mux.HandleFunc("POST /api/tasks/{id}/report-recovery", s.writeTaskReports)

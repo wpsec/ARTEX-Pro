@@ -319,6 +319,10 @@ export const api = {
       confidence: TaskTargetHoneypot["confidence"];
     },
   ) => post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots`, input),
+  retryTaskTargetHoneypotLLMAssessment: (id: string, riskID: number) =>
+    post<{ assessment: TaskTargetHoneypot["llm_assessment"] }>(
+      `/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/llm-assessment/retry`,
+    ),
   isolateTaskTargetHoneypot: (id: string, riskID: number) =>
     post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/isolate`),
   resolveTaskTargetHoneypot: (id: string, riskID: number) =>

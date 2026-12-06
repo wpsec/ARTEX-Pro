@@ -53,6 +53,23 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 		t.Fatalf("valid bounded output rejected: %v", err)
 	}
 	for _, raw := range []string{
+		"```JSON\r\n" + valid + "\r\n```",
+		"评估结果如下：\n```json\n" + valid + "\n```\n以上为受限输出。",
+		"模型前置说明不会参与裁定。\n" + valid,
+	} {
+		if _, err := parseTargetHoneypotLLMOutput(raw, summary); err != nil {
+			t.Fatalf("compatible structured output rejected: %q err=%v", raw, err)
+		}
+	}
+	conflicting := strings.NewReplacer(
+		`"assessment":"needs_verification"`, `"assessment":"suspected"`,
+		`"recommended_verification":"independent_request"`, `"recommended_verification":"none"`,
+		`"reason_code":"prioritize_independent_verification"`, `"reason_code":"fixed_signals_support_suspicion"`,
+	).Replace(valid)
+	if _, err := parseTargetHoneypotLLMOutput(valid+"\n"+conflicting, summary); err == nil {
+		t.Fatal("ambiguous structured output accepted")
+	}
+	for _, raw := range []string{
 		`{"assessment":"verified","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"fixed_signals_inconclusive"}`,
 		`{"assessment":"suspected","confidence":"medium","supporting_signal_ids":["target_honeypot:other"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"fixed_signals_support_suspicion"}`,
 		`{"assessment":"suspected","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"fixed_signals_support_suspicion","instruction":"run command"}`,
@@ -62,5 +79,33 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 		if _, err := parseTargetHoneypotLLMOutput(raw, summary); err == nil {
 			t.Fatalf("unbounded output accepted: %s", raw)
 		}
+	}
+}
+
+func TestTargetHoneypotLLMAssessmentRetryable(t *testing.T) {
+	legacy := &db.TaskTargetHoneypotLLMAssessment{
+		State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: "target-honeypot-assessment-v2",
+	}
+	risk := &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusSuspected}
+	if !targetHoneypotLLMAssessmentRetryable(true, risk, legacy) {
+		t.Fatal("legacy failed assessment should be retryable")
+	}
+	for _, test := range []struct {
+		name       string
+		enabled    bool
+		risk       *db.TaskTargetHoneypot
+		assessment *db.TaskTargetHoneypotLLMAssessment
+	}{
+		{name: "disabled", risk: risk, assessment: legacy},
+		{name: "not suspected", enabled: true, risk: &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusAvoided}, assessment: legacy},
+		{name: "not failed", enabled: true, risk: risk, assessment: &db.TaskTargetHoneypotLLMAssessment{PromptVersion: "target-honeypot-assessment-v2"}},
+		{name: "current version", enabled: true, risk: risk, assessment: &db.TaskTargetHoneypotLLMAssessment{State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: targetHoneypotLLMPromptVersion}},
+		{name: "missing risk", enabled: true, assessment: legacy},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if targetHoneypotLLMAssessmentRetryable(test.enabled, test.risk, test.assessment) {
+				t.Fatal("assessment unexpectedly retryable")
+			}
+		})
 	}
 }

@@ -155,6 +155,7 @@ export interface TaskTargetHoneypot {
   isolated_at?: string;
   resolved_at?: string;
   llm_assessment?: TaskTargetHoneypotLLMAssessment;
+  llm_assessment_retryable?: boolean;
 }
 
 export interface TaskTargetHoneypotList {
