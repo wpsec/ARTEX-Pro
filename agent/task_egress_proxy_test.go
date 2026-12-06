@@ -39,22 +39,6 @@ func TestTaskServiceAllowlistUsesExplicitExecutionMode(t *testing.T) {
 	}
 }
 
-func TestTaskEgressRuntimeInfrastructureAllowsFixedDependenciesOutsideScope(t *testing.T) {
-	t.Parallel()
-	if !taskEgressRuntimeInfrastructureAllowed(false, false, true) {
-		t.Fatal("out-of-scope PyPI dependency was not recognized")
-	}
-	if taskEgressRuntimeInfrastructureAllowed(true, false, true) {
-		t.Fatal("authorized task target was relabeled as runtime infrastructure")
-	}
-	if taskEgressRuntimeInfrastructureAllowed(false, true, true) {
-		t.Fatal("approved target service was relabeled as runtime infrastructure")
-	}
-	if taskEgressRuntimeInfrastructureAllowed(false, false, false) {
-		t.Fatal("lookalike authority bypassed task scope through runtime infrastructure")
-	}
-}
-
 func TestApprovedServiceForNoSNIAcceptsExactEndpointOnly(t *testing.T) {
 	proxy := &taskEgressProxy{
 		restrictServices: true,

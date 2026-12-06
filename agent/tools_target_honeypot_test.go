@@ -67,6 +67,12 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 			}
 		})
 	}
+	maliciousFile := targetHoneypotSignalInput{
+		AssetID: 7, Port: &port, Scheme: "https", Signal: "malicious_file_delivery", Confidence: "high",
+	}
+	if got, err := normalizeTargetHoneypotSignalInput(maliciousFile); err != nil || got.Signal != "malicious_file_delivery" {
+		t.Fatalf("malicious-file delivery signal was rejected: input=%+v output=%+v err=%v", maliciousFile, got, err)
+	}
 }
 
 func TestAutomaticTargetHoneypotAvoidanceApplies(t *testing.T) {
@@ -76,7 +82,7 @@ func TestAutomaticTargetHoneypotAvoidanceApplies(t *testing.T) {
 		want       bool
 	}{
 		{confidence: "high", want: true},
-		{confidence: "medium", want: false},
+		{confidence: "medium", want: true},
 		{confidence: "low", want: false},
 	} {
 		t.Run(tt.confidence, func(t *testing.T) {
@@ -94,8 +100,7 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 		"不把产品名列表作为结论",
 		"单个产品标识",
 		"不足以确认蜜罐",
-		"high 仅用于明确、可复核的反制证据",
-		"medium 必须与另一来源、另一分类的低置信度检测线索收敛后",
+		"medium 和 high 均会立即规避该精确端点",
 		"automatic_avoidance_applied",
 		"同一资产其他未规避服务继续测试",
 	} {

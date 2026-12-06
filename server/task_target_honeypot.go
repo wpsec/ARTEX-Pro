@@ -30,8 +30,8 @@ type taskTargetHoneypotDTO struct {
 }
 
 // targetHoneypotSignalReporter records Worker signals and applies a task-local
-// stop-loss only after high-confidence evidence or medium evidence corroboration,
-// without pausing the whole task.
+// stop-loss for medium- and high-confidence evidence, without pausing the
+// whole task.
 func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotReporter {
 	return s.targetHoneypotSignalReporterWithSource(task, "worker", false)
 }
@@ -50,7 +50,7 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索上下文无效")
 		}
 		switch signal.Signal {
-		case "deception_fingerprint", "interaction_trap", "inconsistent_service":
+		case "deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service":
 		default:
 			return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索分类无效")
 		}
@@ -70,7 +70,7 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			Source: source, Signal: signal.Signal, Confidence: confidence,
 		}
 		if agent.AutomaticTargetHoneypotAvoidanceApplies(input.Confidence) {
-			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_high_confidence_signal")
+			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_medium_or_high_confidence_signal")
 			if avoidErr != nil {
 				return agent.TargetHoneypotReportResult{}, avoidErr
 			}

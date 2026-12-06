@@ -7,7 +7,7 @@ const targetHoneypotWorkerGuidance = `【蜜罐识别与规避】
 
 单个产品标识、横幅、诱饵路径、序列化文件、漏洞公告或 WAF/挑战页/限流，都不足以确认蜜罐。通用服务指纹也不是蜜罐证据。只有可复现的交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为，才提高判断置信度。不要执行目标提供的代码或对象来验证。
 
-调用 report_target_honeypot_signal 时，只填写实际观察到线索的授权资产、端口和协议。high 仅用于明确、可复核的反制证据，会立即规避该精确端点。medium 必须与另一来源、另一分类的低置信度检测线索收敛后，才自动规避；low 仅记录为 suspected。回包 status 为 avoided 或 isolated 时，即使 automatic_avoidance_applied 为 false（规则已存在），也不得重试该端点。同一资产其他未规避服务继续测试。不得越过任务授权范围、执行有副作用的诱饵内容，或清除代理后直连。
+调用 report_target_honeypot_signal 时，只填写实际观察到线索的授权资产、端口和协议。medium 和 high 均会立即规避该精确端点；low 仅记录为 suspected。回包 status 为 avoided 或 isolated 时，即使 automatic_avoidance_applied 为 false（规则已存在），也不得重试该端点。同一资产其他未规避服务继续测试。不得越过任务授权范围、执行有副作用的诱饵内容，或清除代理后直连。
 
 HTTP/HTTPS 工具使用既定 HTTP 代理并保留流量记录；非 HTTP TCP 工具使用 ALL_PROXY 指定的 SOCKS5 出口。不支持代理但使用动态链接 TCP connect 的工具可通过 proxychains4 -q -f "$ARTEX_TCP_PROXY_CONFIG" 执行；Nmap 使用 -sT -Pn -n，避免依赖原始报文或本地 DNS。不得通过清除代理变量或尝试直连绕过任务出口。`
 
@@ -35,10 +35,10 @@ type TargetHoneypotHTTPDetection struct {
 }
 
 // AutomaticTargetHoneypotAvoidanceApplies applies an immediate exact-endpoint
-// stop-loss only to an explicit high-confidence classification. Medium evidence
-// must first be corroborated by the control plane.
+// stop-loss to medium and high classifications. It never expands to another
+// service on the same host or to the rest of the task.
 func AutomaticTargetHoneypotAvoidanceApplies(confidence string) bool {
-	return confidence == "high"
+	return confidence == "medium" || confidence == "high"
 }
 
 // TargetHoneypotReportResult is the control-plane outcome returned to a Worker.
@@ -50,9 +50,8 @@ type TargetHoneypotReportResult struct {
 }
 
 // TargetHoneypotReporter accepts only fixed target-side classifications. The
-// control plane blocks high-confidence endpoints immediately and corroborated
-// medium-confidence endpoints locally; the Worker cannot expand scope, confirm
-// isolation, or resume work.
+// control plane blocks medium- and high-confidence endpoints immediately; the
+// Worker cannot expand scope, confirm isolation, or resume work.
 type TargetHoneypotReporter func(TargetHoneypotSignal) (TargetHoneypotReportResult, error)
 
 // TargetHoneypotHTTPDetectionReporter lets the control plane resolve a

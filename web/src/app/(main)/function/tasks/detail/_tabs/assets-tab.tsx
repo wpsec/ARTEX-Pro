@@ -983,6 +983,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                   <SelectItem value="operator_review">操作员复核</SelectItem>
                   <SelectItem value="deception_fingerprint">诱饵指纹</SelectItem>
                   <SelectItem value="interaction_trap">交互陷阱</SelectItem>
+                  <SelectItem value="malicious_file_delivery">恶意文件投递</SelectItem>
                   <SelectItem value="inconsistent_service">服务行为不一致</SelectItem>
                 </SelectContent>
               </Select>

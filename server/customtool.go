@@ -458,9 +458,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		}
 		if response.HoneypotSignal != nil && agent.AutomaticTargetHoneypotAvoidanceApplies(response.HoneypotSignal.Confidence) {
 			if runInfo.TargetHoneypotHTTPDetectionReporter == nil {
-				return actool.Errorf("隔离 Runner 检测到高置信度蜜罐信号，但未接入任务处置；响应已拦截"), nil
+				return actool.Errorf("隔离 Runner 检测到中高置信度蜜罐信号，但未接入任务处置；响应未返回"), nil
 			}
-			return actool.Errorf("隔离 Runner 检测到高置信度蜜罐信号并已上报处置；响应已拦截"), nil
+			return actool.Errorf("隔离 Runner 检测到中高置信度蜜罐信号并已上报端点规避；响应未返回"), nil
 		}
 		if response.IsError {
 			return actool.Errorf(response.Error), nil

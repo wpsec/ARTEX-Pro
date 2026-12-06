@@ -79,7 +79,7 @@ func TestTargetHoneypotReportResultReflectsControlPlaneOutcome(t *testing.T) {
 	}
 }
 
-func TestTargetHoneypotReporterAvoidsOnlyCorroboratedEndpoint(t *testing.T) {
+func TestTargetHoneypotReporterAvoidsMediumConfidenceEndpoint(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("PostgreSQL unavailable: %v", err)
@@ -141,12 +141,21 @@ func TestTargetHoneypotReporterAvoidsOnlyCorroboratedEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	if second.Status != db.TaskTargetHoneypotStatusAvoided || !second.AutomaticAvoidanceApplied {
-		t.Fatalf("corroborated result=%+v", second)
+		t.Fatalf("medium-confidence result=%+v", second)
 	}
 	risks, err = m.pg.ListTaskTargetHoneypots(taskID)
-	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusAvoided ||
-		risks[0].Source != "aggregator" || risks[0].Signal != "corroborated_behavior" || risks[0].Confidence != "medium" {
-		t.Fatalf("corroborated evidence did not avoid endpoint: risks=%+v err=%v", risks, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var avoided *db.TaskTargetHoneypot
+	for _, risk := range risks {
+		if risk.Status == db.TaskTargetHoneypotStatusAvoided {
+			avoided = risk
+			break
+		}
+	}
+	if avoided == nil || avoided.Source != "worker" || avoided.Signal != "interaction_trap" || avoided.Confidence != "medium" {
+		t.Fatalf("medium-confidence evidence did not immediately avoid endpoint: risks=%+v", risks)
 	}
 }
 

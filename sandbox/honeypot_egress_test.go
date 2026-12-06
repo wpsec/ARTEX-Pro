@@ -76,7 +76,7 @@ func TestEgressUpstreamWithholdsHighConfidencePickleLure(t *testing.T) {
 		t.Fatalf("honeypot reports=%d, want 1", len(policy.honeypots))
 	}
 	report := policy.honeypots[0]
-	if report.TaskID != 42 || report.IntentID != 77 || report.Host != "allowed.example.test" || report.Signal != "interaction_trap" || report.Confidence != "high" {
+	if report.TaskID != 42 || report.IntentID != 77 || report.Host != "allowed.example.test" || report.Signal != "malicious_file_delivery" || report.Confidence != "high" {
 		t.Fatalf("unexpected fixed report: %+v", report)
 	}
 }

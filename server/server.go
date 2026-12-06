@@ -1709,21 +1709,20 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
-	InterceptRules                   []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
-	RunWindow                        *db.TaskRunWindow      `json:"run_window,omitempty"`
-	CyberspaceProviderIDs            []string               `json:"cyberspace_provider_ids"`
-	CyberspaceSearchEnabled          bool                   `json:"cyberspace_search_enabled"`
-	CyberspaceAuthorizationConfirmed bool                   `json:"cyberspace_authorization_confirmed"`
-	CyberspaceAuthorizationScopes    []string               `json:"cyberspace_authorization_scopes,omitempty"`
+	InterceptRules          []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	RunWindow               *db.TaskRunWindow      `json:"run_window,omitempty"`
+	CyberspaceProviderIDs   []string               `json:"cyberspace_provider_ids"`
+	CyberspaceSearchEnabled bool                   `json:"cyberspace_search_enabled"`
+	// Deprecated compatibility fields. Red-team authorization is now derived
+	// from the task's initial target and persisted automatically.
+	CyberspaceAuthorizationConfirmed bool     `json:"cyberspace_authorization_confirmed"`
+	CyberspaceAuthorizationScopes    []string `json:"cyberspace_authorization_scopes,omitempty"`
 }
 
-func validateCyberspaceAuthorization(description, goal string, confirmed bool, rawScopes []string) error {
-	if !confirmed {
-		return fmt.Errorf("请先确认红队专项授权范围")
-	}
-	if len(rawScopes) == 0 || len(rawScopes) > db.MaxTaskCyberspaceAuthorizationScopes {
-		return fmt.Errorf("红队专项授权范围不能为空且最多 %d 条", db.MaxTaskCyberspaceAuthorizationScopes)
-	}
+// automaticCyberspaceAuthorizationScopes derives one immutable red-team
+// snapshot from the task's declared starting target. It never promotes mutable
+// discoveries or editable scope rows into authorization.
+func automaticCyberspaceAuthorizationScopes(description, goal string) ([]string, error) {
 	target := ""
 	if _, host, _, ok := parseTarget(description); ok {
 		target = host
@@ -1735,35 +1734,15 @@ func validateCyberspaceAuthorization(description, goal string, confirmed bool, r
 		target = ip.String()
 	}
 	if target == "" {
-		return fmt.Errorf("红队专项需要在描述或目标中填写可识别的域名或 IP")
+		return nil, fmt.Errorf("红队专项需要在描述或目标中填写可识别的域名或 IP，才能自动固化授权快照")
 	}
-
-	targetIP := net.ParseIP(target)
-	covered := false
-	for _, raw := range rawScopes {
-		parsed, err := db.ParseAutoScopeLine(raw)
-		if err != nil {
-			return fmt.Errorf("红队专项授权范围无效：%w", err)
-		}
-		switch parsed.Kind {
-		case "domain":
-			if targetIP == nil {
-				host := db.DomainKey(target)
-				covered = covered || host == parsed.Domain || strings.HasSuffix(host, "."+parsed.Domain)
-			}
-		case "ip", "cidr":
-			if targetIP != nil {
-				_, network, parseErr := net.ParseCIDR(parsed.Net)
-				covered = covered || (parseErr == nil && network.Contains(targetIP))
-			}
-		default:
-			return fmt.Errorf("红队专项授权范围仅接受域名、IP 或 CIDR")
-		}
+	if ip := net.ParseIP(target); ip != nil {
+		return []string{ip.String()}, nil
 	}
-	if !covered {
-		return fmt.Errorf("授权范围必须覆盖任务描述或目标中的起始域名/IP")
+	if domain := db.DomainKey(target); domain != "" {
+		return []string{domain}, nil
 	}
-	return nil
+	return nil, fmt.Errorf("红队专项起始目标无效，无法自动固化授权快照")
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1776,17 +1755,20 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "任务搜索引擎选项无效或重复")
 		return
 	}
+	var automaticCyberspaceScopes []string
 	if req.CyberspaceSearchEnabled {
 		if len(req.CyberspaceProviderIDs) == 0 {
 			writeErr(w, http.StatusBadRequest, "红队专项至少需要选择一个可用搜索来源")
 			return
 		}
-		if err := validateCyberspaceAuthorization(req.Description, req.Goal, req.CyberspaceAuthorizationConfirmed, req.CyberspaceAuthorizationScopes); err != nil {
+		var err error
+		automaticCyberspaceScopes, err = automaticCyberspaceAuthorizationScopes(req.Description, req.Goal)
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-	} else if len(req.CyberspaceProviderIDs) > 0 || req.CyberspaceAuthorizationConfirmed || len(req.CyberspaceAuthorizationScopes) > 0 {
-		writeErr(w, http.StatusBadRequest, "未启用红队专项时不能提交搜索来源或授权范围")
+	} else if len(req.CyberspaceProviderIDs) > 0 {
+		writeErr(w, http.StatusBadRequest, "未启用红队专项时不能提交搜索来源")
 		return
 	}
 	window, err := db.ValidateTaskRunWindow(req.RunWindow)
@@ -1849,8 +1831,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		InterceptRules:                   interceptRules,
 		RunWindow:                        window,
 		CyberspaceProviderIDs:            req.CyberspaceProviderIDs,
-		CyberspaceAuthorizationConfirmed: req.CyberspaceSearchEnabled && req.CyberspaceAuthorizationConfirmed,
-		CyberspaceAuthorizationScopes:    req.CyberspaceAuthorizationScopes,
+		CyberspaceAuthorizationConfirmed: req.CyberspaceSearchEnabled,
+		CyberspaceAuthorizationScopes:    automaticCyberspaceScopes,
 	})
 	if err != nil {
 		if errors.Is(err, errAntiHoneypotRunnerUnavailable) {
@@ -3751,11 +3733,6 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
-	toolchainAuthorities, err := s.m.pg.ToolchainDependencyAuthorities()
-	if err != nil {
-		log.Printf("[sandbox-egress] 读取工具链依赖源配置失败: %v", err)
-		toolchainAuthorities = []string{}
-	}
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
@@ -3788,8 +3765,6 @@ func (s *Server) settingsPayload() map[string]any {
 		"honeypot_avoidance_enabled":          s.m.AntiHoneypotEnabled(),
 		"honeypot_avoidance_runner_available": s.antiHoneypotRunnerAvailable(),
 		"honeypot_avoidance_metrics":          s.honeypotAvoidanceMetrics(),
-		// 这是控制面管理的精确主机名列表；传输层始终由出口策略固定为 HTTPS/443。
-		"toolchain_dependency_authorities": toolchainAuthorities,
 		// 兼容旧客户端；服务端持久化键暂不迁移，以免已创建任务的策略快照失效。
 		"anti_honeypot_enabled":          s.m.AntiHoneypotEnabled(),
 		"anti_honeypot_runner_available": s.antiHoneypotRunnerAvailable(),
@@ -3973,8 +3948,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 新字段表达产品语义；旧字段保留给升级前客户端。
 		HoneypotAvoidanceEnabled *bool `json:"honeypot_avoidance_enabled"`
 		AntiHoneypotEnabled      *bool `json:"anti_honeypot_enabled"`
-		// 仅接受完整 DNS 主机名，不能用通配符或协议/端口扩大服务端出口策略。
-		ToolchainDependencyAuthorities *[]string `json:"toolchain_dependency_authorities"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -3984,12 +3957,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
-	}
-	if req.ToolchainDependencyAuthorities != nil {
-		if _, err := s.m.pg.SetToolchainDependencyAuthorities(*req.ToolchainDependencyAuthorities); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
@@ -4368,6 +4335,11 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 			var hooks harness.HookRunner
 			if maTaskID > 0 {
+				if err := ensureTaskCyberspaceAuthorization(ctx, s.m, t); err != nil {
+					log.Printf("[task-authorization] task %s: 主 Agent 自动固化红队授权快照失败: %v", t.ID, err)
+					s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "红队专项授权快照不可用：" + err.Error(), MainSeg: segPtr})
+					return
+				}
 				selected, selectedErr := s.m.Assets().HasTaskCyberspaceSearchSelection(ctx, maTaskID)
 				authorized, authorizationErr := s.m.Assets().HasTaskCyberspaceAuthorization(ctx, maTaskID)
 				if selectedErr != nil || authorizationErr != nil {

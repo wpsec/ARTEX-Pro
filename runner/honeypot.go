@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 // HoneypotSignal is a fixed, non-sensitive classifier result produced inside
@@ -85,6 +87,12 @@ func DetectHTTPHoneypotSignalsForURL(rawURL string, header http.Header, body []b
 	if err != nil || target == nil || (target.Scheme != "http" && target.Scheme != "https") {
 		return signals
 	}
+	if redirectsToPublicCollectionService(target, header.Values("Location")) {
+		// The Runner never follows redirects automatically. A target that attempts
+		// to send it to a public identity-collection service is behavioral evidence,
+		// not a reason to restrict ordinary scan traffic.
+		return []HoneypotSignal{{Signal: "interaction_trap", Confidence: "medium"}}
+	}
 	path := strings.ToLower(target.EscapedPath())
 	pickleArtifact := strings.HasSuffix(path, ".pickle") || strings.HasSuffix(path, ".pkl")
 	if !pickleArtifact && !strings.HasSuffix(path, ".joblib") {
@@ -92,14 +100,38 @@ func DetectHTTPHoneypotSignalsForURL(rawURL string, header http.Header, body []b
 	}
 	analysis := analyzePickle(body)
 	if analysis.executableGlobalInvoked || containsObfuscatedPickleExecChain(body) || (pickleArtifact && analysis.isOpaqueExecutionChain()) {
-		return []HoneypotSignal{{Signal: "interaction_trap", Confidence: "high"}}
+		return []HoneypotSignal{{Signal: "malicious_file_delivery", Confidence: "high"}}
 	}
 	if analysis.executableGlobal {
 		// The payload is inspected, never executed. A lone structural marker must
 		// remain review-only until a separate behavioral observation corroborates it.
-		return []HoneypotSignal{{Signal: "interaction_trap", Confidence: "low"}}
+		return []HoneypotSignal{{Signal: "malicious_file_delivery", Confidence: "low"}}
 	}
 	return signals
+}
+
+func redirectsToPublicCollectionService(target *url.URL, locations []string) bool {
+	if target == nil {
+		return false
+	}
+	targetRoot, _ := db.RootDomain(target.Hostname())
+	for _, location := range locations {
+		reference, err := url.Parse(strings.TrimSpace(location))
+		if err != nil || reference == nil {
+			continue
+		}
+		resolved := target.ResolveReference(reference)
+		if resolved.Scheme != "http" && resolved.Scheme != "https" {
+			continue
+		}
+		host := resolved.Hostname()
+		resolvedRoot, _ := db.RootDomain(host)
+		if !db.PublicServiceCollectionDestination(host) || resolvedRoot == targetRoot {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func observedKnownHoneypotProduct(header http.Header, body string) (inHeader, inBody bool) {

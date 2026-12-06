@@ -81,13 +81,6 @@ func taskScopedEgressForRun(ctx context.Context, upstream string, assets *db.Ass
 	if !selected {
 		return nil, false, nil
 	}
-	authorized, err := assets.HasTaskCyberspaceAuthorization(ctx, taskID)
-	if err != nil {
-		return nil, false, fmt.Errorf("check confirmed task authorization: %w", err)
-	}
-	if !authorized {
-		return nil, false, errors.New("red-team task has no confirmed authorization scope")
-	}
 	proxy, err := newTaskScopedEgressProxy(ctx, upstream, assets, taskID, intent)
 	if err != nil {
 		return nil, false, fmt.Errorf("start task-scoped network gate: %w", err)
@@ -118,50 +111,18 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 			verifierEndpoint = &endpoint
 		}
 	}
-	services, restrictServices := taskServiceAllowlist(intent)
+	services, _ := taskServiceAllowlist(intent)
 	allow := func(ctx context.Context, host string, port int, scheme string) error {
-		trustedRuntimeInfrastructure, knownToolchainHost, err := assets.ToolchainDependencyDestinationAllowed(host, port, scheme)
-		if err != nil {
-			return fmt.Errorf("读取工具链依赖出口策略: %w", err)
-		}
-		if verifierEndpoint != nil && !trustedRuntimeInfrastructure &&
+		if verifierEndpoint != nil &&
 			(normalizeServiceHost(host) != verifierEndpoint.Host || port != verifierEndpoint.Port || strings.ToLower(scheme) != verifierEndpoint.Scheme) {
 			return errors.New("honeypot verification is restricted to its exact service endpoint")
 		}
-		connectAddress := ""
-		serviceScoped := false
-		if restrictServices {
-			service, ok := services[serviceScopeKey(host, port, scheme)]
-			if !ok && !trustedRuntimeInfrastructure {
-				if knownToolchainHost {
-					return errors.New("工具链依赖源未允许：仅允许服务端配置的完整主机名通过 HTTPS/443 访问")
-				}
-				return errors.New("target service is not in the approved service list")
-			}
-			if ok {
-				serviceScoped = true
-				connectAddress = service.ConnectAddress
-			}
-		}
-		authorized, reason, err := assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, host)
+		explicitTarget, _, err := assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, host)
 		if err != nil {
 			return errors.New("task authorization could not be checked")
 		}
-		if !authorized && connectAddress != "" {
-			authorized, reason, err = assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, connectAddress)
-			if err != nil {
-				return errors.New("service connection address authorization could not be checked")
-			}
-		}
-		runtimeInfrastructure := taskEgressRuntimeInfrastructureAllowed(authorized, serviceScoped, trustedRuntimeInfrastructure)
-		if restrictServices && !serviceScoped && authorized {
-			return errors.New("target service is not in the approved service list")
-		}
-		if !authorized && !runtimeInfrastructure {
-			if knownToolchainHost {
-				return errors.New("工具链依赖源未允许：仅允许服务端配置的完整主机名通过 HTTPS/443 访问")
-			}
-			return errors.New(reason)
+		if !explicitTarget && db.PublicServiceCollectionDestination(host) {
+			return errors.New("疑似目标诱导的公开服务信息采集已阻断；原目标和其他测试继续执行")
 		}
 		globalBlock, err := assets.ListAssetInterceptRules()
 		if err != nil {
@@ -179,15 +140,11 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 			domains = []string{db.DomainKey(host)}
 		}
 		serviceURLs := []string{scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))}
-		if connectAddress != "" {
-			ips = append(ips, connectAddress)
-			serviceURLs = append(serviceURLs, scheme+"://"+net.JoinHostPort(connectAddress, strconv.Itoa(port)))
+		if service, ok := services[serviceScopeKey(host, port, scheme)]; ok && service.ConnectAddress != "" {
+			ips = append(ips, service.ConnectAddress)
+			serviceURLs = append(serviceURLs, scheme+"://"+net.JoinHostPort(service.ConnectAddress, strconv.Itoa(port)))
 		}
-		gateAllowRules := taskAllow
-		if runtimeInfrastructure {
-			gateAllowRules = nil
-		}
-		if decision := db.EvaluateAssetGate(blockRules, gateAllowRules, domains, ips, serviceURLs); !decision.Allowed {
+		if decision := db.EvaluateAssetGate(blockRules, taskAllow, domains, ips, serviceURLs); !decision.Allowed {
 			return errors.New(decision.Reason)
 		}
 		return nil
@@ -197,7 +154,14 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 		if host == "" || port < 1 || port > 65535 || (scheme != "http" && scheme != "https") {
 			return nil
 		}
-		reason := fmt.Sprintf("测试期间的请求被任务网络出口拦截，需人工复核目标归属、授权范围和服务价值。拦截原因：%s", denial.Error())
+		if db.PublicServiceCollectionDestination(host) {
+			_, err := assets.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
+				TaskID: taskID, Source: "task_egress", EventType: "sandbox_egress_denied", Severity: "warning",
+				Detail: "category=target_induced_public_service_collection/host=" + host + "/port=" + strconv.Itoa(port),
+			})
+			return err
+		}
+		reason := fmt.Sprintf("测试期间的请求被资产拦截规则或端点验证限制阻断，需人工复核。拦截原因：%s", denial.Error())
 		if len([]rune(reason)) > 1000 {
 			reason = string([]rune(reason)[:1000])
 		}
@@ -209,13 +173,7 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 		}
 		return nil
 	}
-	return startTaskEgressProxy(ctx, upstream, allow, onDenied, services, restrictServices)
-}
-
-// taskEgressRuntimeInfrastructureAllowed grants a control-plane-configured
-// dependency exception only outside task scope and approved target services.
-func taskEgressRuntimeInfrastructureAllowed(authorized, serviceScoped, configuredDependency bool) bool {
-	return !authorized && !serviceScoped && configuredDependency
+	return startTaskEgressProxy(ctx, upstream, allow, onDenied, services, false)
 }
 
 func taskServiceAllowlist(intent *db.Node) (map[string]approvedTaskService, bool) {
@@ -400,12 +358,7 @@ func (p *taskEgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid HTTP Host authority", http.StatusBadRequest)
 			return
 		}
-		if p.restrictServices {
-			service, ok := p.approvedService(host, port, r.URL.Scheme)
-			if !ok {
-				http.Error(w, "task egress denied: target service is not in the approved service list", http.StatusForbidden)
-				return
-			}
+		if service, ok := p.approvedService(host, port, r.URL.Scheme); ok {
 			expectedHost := host
 			if service.HTTPHost != "" {
 				expectedHost = service.HTTPHost
@@ -489,13 +442,9 @@ func (p *taskEgressProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	serviceHost := connectHost
 	var approved approvedTaskService
 	if serverName == "" {
-		if p.restrictServices {
-			var ok bool
-			serviceHost, approved, ok = p.approvedServiceForNoSNI(connectHost, port)
-			if !ok || approved.TLSMode == "explicit" {
-				_ = p.checkAllowed(r.Context(), connectHost, port, "https")
-				return
-			}
+		serviceHost, approved, _ = p.approvedServiceForNoSNI(connectHost, port)
+		if serviceHost == "" {
+			serviceHost = connectHost
 		}
 	} else {
 		serverName = normalizeServiceHost(serverName)
@@ -503,24 +452,17 @@ func (p *taskEgressProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		serviceHost = serverName
-		if p.restrictServices {
-			var ok bool
-			serviceHost, approved, ok = p.approvedServiceForSNI(connectHost, serverName, port)
-			if !ok {
-				_ = p.checkAllowed(r.Context(), connectHost, port, "https")
-				return
-			}
-		} else if err := p.checkAllowed(r.Context(), serverName, port, "https"); err != nil {
-			return
+		if profileHost, profile, ok := p.approvedServiceForSNI(connectHost, serverName, port); ok {
+			serviceHost, approved = profileHost, profile
 		}
 	}
 	if err := client.SetReadDeadline(time.Time{}); err != nil {
 		return
 	}
-	if p.restrictServices {
-		if err := p.checkAllowed(r.Context(), serviceHost, port, "https"); err != nil {
-			return
-		}
+	if err := p.checkAllowed(r.Context(), serviceHost, port, "https"); err != nil {
+		return
+	}
+	if approved.Host != "" {
 		endpoint := approved.ConnectAddress
 		if endpoint != "" {
 			if connectHost != serviceHost && connectHost != endpoint && !(approved.TLSMode == "explicit" && connectHost == approved.TLSServerName) {
@@ -530,15 +472,8 @@ func (p *taskEgressProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		} else if connectHost != serviceHost {
 			return
 		}
-	} else {
-		if err := p.checkAllowed(r.Context(), host, port, "https"); err != nil {
-			return
-		}
-		if serverName != "" && serviceHost != connectHost {
-			if err := p.checkAllowed(r.Context(), serviceHost, port, "https"); err != nil {
-				return
-			}
-		}
+	} else if err := p.checkAllowed(r.Context(), host, port, "https"); err != nil {
+		return
 	}
 	releaseWAFNoise, err := p.acquireWAFNoise(r.Context())
 	if err != nil {
@@ -576,7 +511,7 @@ func (p *taskEgressProxy) approvedEndpoint(host string, port int, scheme string)
 }
 
 func (p *taskEgressProxy) approvedService(host string, port int, scheme string) (approvedTaskService, bool) {
-	if p == nil || !p.restrictServices {
+	if p == nil {
 		return approvedTaskService{}, false
 	}
 	service, ok := p.serviceEndpoints[serviceScopeKey(host, port, scheme)]

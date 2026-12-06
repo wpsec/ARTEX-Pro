@@ -113,6 +113,33 @@ func TestDetectHTTPHoneypotSignalsCountOneObservationPerResponse(t *testing.T) {
 	}
 }
 
+func TestDetectHTTPHoneypotTreatsPublicCollectionRedirectAsInteractionTrap(t *testing.T) {
+	t.Parallel()
+	signals := DetectHTTPHoneypotSignalsForURL(
+		"https://target.example.test/start",
+		http.Header{"Location": {"https://www.xiaohongshu.com/profile"}},
+		nil,
+	)
+	if len(signals) != 1 || signals[0] != (HoneypotSignal{Signal: "interaction_trap", Confidence: "medium"}) {
+		t.Fatalf("signals=%+v, want one medium public-collection interaction trap", signals)
+	}
+
+	for _, location := range []string{
+		"/next",
+		"https://target.example.test/other",
+		"https://subdomain.weibo.com/other",
+	} {
+		signals = DetectHTTPHoneypotSignalsForURL(
+			"https://weibo.com/start",
+			http.Header{"Location": {location}},
+			nil,
+		)
+		if len(signals) != 0 {
+			t.Fatalf("location %q incorrectly marked the explicit public target: %+v", location, signals)
+		}
+	}
+}
+
 func TestDetectHTTPHoneypotReportsSerializedArtifactsForReview(t *testing.T) {
 	got := detectHTTPHoneypot(
 		http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
@@ -155,8 +182,8 @@ func TestDetectHTTPHoneypotForURLFindsExecutablePickleLureWithoutExecutingIt(t *
 	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
 	body := []byte("\x80\x04cbuiltins\nexec\n.")
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "low" {
-		t.Fatalf("signal=%+v, want review-only interaction_trap/low for a global reference without invocation", got)
+	if got == nil || got.Signal != "malicious_file_delivery" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want review-only malicious_file_delivery/low for a global reference without invocation", got)
 	}
 	if got := DetectHTTPHoneypotForURL("http://target.example.test/download.bin", header, body); got != nil {
 		t.Fatalf("executable pickle marker outside a serialized artifact path triggered: %+v", got)
@@ -177,8 +204,8 @@ func TestDetectHTTPHoneypotForURLReportsMemoizedStackGlobalForReview(t *testing.
 		0x8c, 0x04, 'e', 'x', 'e', 'c', 0x94, 0x93, 0x94, '.',
 	}
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "low" {
-		t.Fatalf("signal=%+v, want review-only interaction_trap/low for a global reference without invocation", got)
+	if got == nil || got.Signal != "malicious_file_delivery" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want review-only malicious_file_delivery/low for a global reference without invocation", got)
 	}
 }
 
@@ -194,8 +221,8 @@ func TestDetectHTTPHoneypotForURLFindsInvokedMemoizedStackGlobal(t *testing.T) {
 		0x8c, 0x04, 'p', 'a', 's', 's', 0x94, 0x85, 0x94, 'R', 0x94, '.',
 	}
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "high" {
-		t.Fatalf("signal=%+v, want interaction_trap/high for an invoked executable global", got)
+	if got == nil || got.Signal != "malicious_file_delivery" || got.Confidence != "high" {
+		t.Fatalf("signal=%+v, want malicious_file_delivery/high for an invoked executable global", got)
 	}
 }
 
@@ -205,8 +232,8 @@ func TestDetectHTTPHoneypotForURLDoesNotMarkUnrelatedReduceAsExecInvocation(t *t
 	// operator.neg is reduced; the earlier exec reference remains unused.
 	body := []byte("cbuiltins\nexec\ncoperator\nneg\n(I1\ntR.")
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "low" {
-		t.Fatalf("signal=%+v, want review-only interaction_trap/low for an unused executable global", got)
+	if got == nil || got.Signal != "malicious_file_delivery" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want review-only malicious_file_delivery/low for an unused executable global", got)
 	}
 }
 
@@ -260,8 +287,8 @@ func TestDetectHTTPHoneypotForURLFindsObfuscatedPickleLoader(t *testing.T) {
 
 	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "high" {
-		t.Fatalf("signal=%+v, want interaction_trap/high", got)
+	if got == nil || got.Signal != "malicious_file_delivery" || got.Confidence != "high" {
+		t.Fatalf("signal=%+v, want malicious_file_delivery/high", got)
 	}
 	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, []byte("ordinary pickle data")); got != nil {
 		t.Fatalf("ordinary pickle data triggered: %+v", got)
@@ -282,8 +309,8 @@ func TestDetectHTTPHoneypotForURLFindsOpaquePickleExecutionGraph(t *testing.T) {
 
 	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "high" {
-		t.Fatalf("signal=%+v, want interaction_trap/high", got)
+	if got == nil || got.Signal != "malicious_file_delivery" || got.Confidence != "high" {
+		t.Fatalf("signal=%+v, want malicious_file_delivery/high", got)
 	}
 	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.joblib", header, body); got != nil {
 		t.Fatalf("generic joblib payload triggered opaque pickle containment: %+v", got)

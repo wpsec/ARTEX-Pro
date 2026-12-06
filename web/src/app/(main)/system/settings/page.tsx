@@ -11,7 +11,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { HoneypotAvoidanceMetrics, Settings } from "@/lib/types";
@@ -47,8 +46,6 @@ export default function SystemSettingsPage() {
   const [honeypotAvoidance, setHoneypotAvoidance] = React.useState(false);
   const [honeypotAvoidanceRunnerAvailable, setHoneypotAvoidanceRunnerAvailable] = React.useState(false);
   const [honeypotAvoidanceMetrics, setHoneypotAvoidanceMetrics] = React.useState<HoneypotAvoidanceMetrics | null>(null);
-  const [toolchainAuthorities, setToolchainAuthorities] = React.useState("");
-  const [savingToolchainAuthorities, setSavingToolchainAuthorities] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
   const honeypotAvoidanceStatusLabel = (() => {
@@ -74,7 +71,6 @@ export default function SystemSettingsPage() {
     setHoneypotAvoidance(!!(s.honeypot_avoidance_enabled ?? s.anti_honeypot_enabled));
     setHoneypotAvoidanceRunnerAvailable(!!(s.honeypot_avoidance_runner_available ?? s.anti_honeypot_runner_available));
     setHoneypotAvoidanceMetrics(s.honeypot_avoidance_metrics ?? null);
-    setToolchainAuthorities((s.toolchain_dependency_authorities ?? []).join("\n"));
   }, []);
 
   const saveWorkers = () => {
@@ -106,21 +102,6 @@ export default function SystemSettingsPage() {
       .finally(() => setSaving(false));
   };
 
-  const saveToolchainAuthorities = () => {
-    const authorities = toolchainAuthorities
-      .split("\n")
-      .map((authority) => authority.trim())
-      .filter(Boolean);
-    setSavingToolchainAuthorities(true);
-    api
-      .setSettings({ toolchain_dependency_authorities: authorities })
-      .then((s) => {
-        apply(s);
-        toast.success("已保存工具链依赖出口策略");
-      })
-      .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
-      .finally(() => setSavingToolchainAuthorities(false));
-  };
   const detectPython = () => {
     setSaving(true);
     api
@@ -353,7 +334,7 @@ export default function SystemSettingsPage() {
               蜜罐识别与规避
             </CardTitle>
             <CardDescription id="honeypot-avoidance-description">
-              对目标响应中的明确蜜罐指纹、交互陷阱等高置信线索自动记录风险。自动识别高置信度蜜罐，自动规避蜜罐资产，任务的命令、文件操作和目标访问放到每任务独立的非 root Runner；目标流量强制经过 Supervisor、egress 策略与流量记录链路，隔离运行。发现蜜罐资产提醒，开启后会给每个并发受保护任务占用独立容器及其 CPU、内存、网络资源，性能将会降低。
+              对目标响应中的恶意文件投递、交互陷阱等中高置信线索自动记录风险并规避精确端点；低置信线索等待复核。任务的命令、文件操作和目标访问放到每任务独立的非 root Runner；目标流量强制经过 Supervisor、egress 策略与流量记录链路，隔离运行。开启后会给每个并发受保护任务占用独立容器及其 CPU、内存、网络资源，性能将会降低。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
@@ -737,33 +718,6 @@ export default function SystemSettingsPage() {
               </Button>
               <Button onClick={savePython} disabled={!loaded || saving}>
                 保存
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <ShieldAlertIcon className="size-4" />
-              工具链依赖出口
-            </CardTitle>
-            <CardDescription>
-              每行一个完整 DNS 主机名。出口仅允许这些主机名通过 HTTPS/443 访问；不接受通配符、协议、端口、路径或 IP。
-              客户端应把镜像地址配置为对应的 HTTPS 地址，例如 https://mirrors.ustc.edu.cn。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <Textarea
-              className="min-h-36 font-mono text-sm"
-              placeholder={"mirrors.ustc.edu.cn\\nmirrors.bfsu.edu.cn"}
-              value={toolchainAuthorities}
-              disabled={!loaded || savingToolchainAuthorities}
-              onChange={(e) => setToolchainAuthorities(e.target.value)}
-            />
-            <div>
-              <Button onClick={saveToolchainAuthorities} disabled={!loaded || savingToolchainAuthorities}>
-                保存出口策略
               </Button>
             </div>
           </CardContent>

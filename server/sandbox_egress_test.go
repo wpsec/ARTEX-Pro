@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,53 +76,241 @@ func TestValidSandboxEgressHoneypotReportKeepsLowRulesReviewOnly(t *testing.T) {
 	if validSandboxEgressHoneypotReport(invalid) {
 		t.Fatal("unsupported confidence was accepted")
 	}
-}
-
-func TestSandboxEgressIntentServiceKeepsOrdinaryIntentInTaskScopeMode(t *testing.T) {
-	intent := &db.Node{Kind: "intent", Payload: []byte(`{"source":"agent","summary":"常规任务意图"}`)}
-	_, matched, restricted := sandboxEgressIntentService(intent, sandbox.EgressPolicyRequest{
-		Host: "target.example.test", Port: 443, Scheme: "https",
-	})
-	if matched || restricted {
-		t.Fatalf("普通意图不应启用服务画像限制 matched=%v restricted=%v", matched, restricted)
+	maliciousFile := base
+	maliciousFile.Signal = "malicious_file_delivery"
+	maliciousFile.Confidence = "high"
+	if !validSandboxEgressHoneypotReport(maliciousFile) {
+		t.Fatal("malicious-file delivery signal was rejected")
 	}
 }
 
-func TestSandboxEgressIntentServiceRestrictsExplicitProfiles(t *testing.T) {
-	intent := &db.Node{Kind: "intent", Payload: []byte(`{
-		"source":"cyberspace_search","execution_mode":"approved_services","scope_host":"target.example.test",
-		"service_hints":[{"host":"target.example.test","protocol":"https","port":"443"}]
-	}`)}
-	service, matched, restricted := sandboxEgressIntentService(intent, sandbox.EgressPolicyRequest{
-		Host: "target.example.test", Port: 443, Scheme: "https",
-	})
-	if !restricted || !matched || service.Host != "target.example.test" {
-		t.Fatalf("精确服务画像未命中 service=%+v matched=%v restricted=%v", service, matched, restricted)
+func TestSandboxEgressAllowsManualTaskLinkedIPWithoutCyberspaceSelection(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
 	}
-	_, matched, restricted = sandboxEgressIntentService(intent, sandbox.EgressPolicyRequest{
-		Host: "target.example.test", Port: 8443, Scheme: "https",
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
 	})
-	if !restricted || matched {
-		t.Fatalf("画像模式必须拒绝未声明端点 matched=%v restricted=%v", matched, restricted)
+	task, err := m.CreateTask("手工靶场", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetID, err := m.Assets().UpsertIP(db.UpsertIPReq{IP: "198.51.100.32", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.pg.DeleteTask(taskID); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+		if _, err := m.pg.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+			t.Errorf("cleanup asset: %v", err)
+		}
+	})
+
+	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
+	requestBody, err := json.Marshal(sandbox.EgressPolicyRequest{
+		TaskID: taskID, Host: "198.51.100.32", Port: 80, Scheme: "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(requestBody)))
+	request.Header.Set("Authorization", "Bearer fixture-policy")
+	response := httptest.NewRecorder()
+	s.authorizeSandboxEgress(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var decision sandbox.EgressPolicyResponse
+	if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+		t.Fatal(err)
+	}
+	if !decision.Allowed {
+		t.Fatalf("manual linked target denied: %+v", decision)
+	}
+
+	requestBody, err = json.Marshal(sandbox.EgressPolicyRequest{
+		TaskID: taskID, Host: "pypi.org", Port: 443, Scheme: "https",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(requestBody)))
+	request.Header.Set("Authorization", "Bearer fixture-policy")
+	response = httptest.NewRecorder()
+	s.authorizeSandboxEgress(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("dependency status=%d body=%s", response.Code, response.Body.String())
+	}
+	if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+		t.Fatal(err)
+	}
+	if !decision.Allowed {
+		t.Fatalf("dependency request was treated as target scope: %+v", decision)
+	}
+
+	requestBody, err = json.Marshal(sandbox.EgressPolicyRequest{
+		TaskID: taskID, Host: "cdn.example.test", Port: 443, Scheme: "https",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(requestBody)))
+	request.Header.Set("Authorization", "Bearer fixture-policy")
+	response = httptest.NewRecorder()
+	s.authorizeSandboxEgress(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("unrelated outbound status=%d body=%s", response.Code, response.Body.String())
+	}
+	if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+		t.Fatal(err)
+	}
+	if !decision.Allowed {
+		t.Fatalf("unrelated outbound request denied: %+v", decision)
 	}
 }
 
-func TestSandboxEgressRuntimeInfrastructureAllowsBoundDependencyOutsideScope(t *testing.T) {
-	t.Parallel()
-	if !sandboxEgressRuntimeInfrastructureAllowed(false, false, true) {
-		t.Fatal("out-of-scope PyPI dependency request was not recognized")
+func TestSandboxEgressDoesNotRequireCyberspaceScopeAtConnectionTime(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
 	}
-	if !sandboxEgressRuntimeInfrastructureAllowed(false, false, true) {
-		t.Fatal("valid bound intent could not obtain a fixed runtime dependency")
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	task, err := m.CreateTaskWithOptions("198.51.100.33", "fixture", db.TaskCreateOptions{CyberspaceProviderIDs: []string{"fixture"}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if sandboxEgressRuntimeInfrastructureAllowed(true, false, true) {
-		t.Fatal("authorized target scope was relabeled as runtime infrastructure")
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if sandboxEgressRuntimeInfrastructureAllowed(false, true, true) {
-		t.Fatal("approved target service was relabeled as runtime infrastructure")
+	assetID, err := m.Assets().UpsertIP(db.UpsertIPReq{IP: "198.51.100.33", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if sandboxEgressRuntimeInfrastructureAllowed(false, false, false) {
-		t.Fatal("lookalike authority bypassed task scope through runtime infrastructure")
+	t.Cleanup(func() {
+		if err := m.pg.DeleteTask(taskID); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+		if _, err := m.pg.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+			t.Errorf("cleanup asset: %v", err)
+		}
+	})
+
+	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
+	requestBody, err := json.Marshal(sandbox.EgressPolicyRequest{
+		TaskID: taskID, Host: "198.51.100.33", Port: 80, Scheme: "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(requestBody)))
+	request.Header.Set("Authorization", "Bearer fixture-policy")
+	response := httptest.NewRecorder()
+	s.authorizeSandboxEgress(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var decision sandbox.EgressPolicyResponse
+	if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+		t.Fatal(err)
+	}
+	if !decision.Allowed {
+		t.Fatalf("declared target was denied by connection policy: %+v", decision)
+	}
+}
+
+func TestSandboxEgressAllowsScanningAndBlocksOnlyUnscopedPublicCollection(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	task, err := m.CreateTask("https://httpbin.org", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.pg.DeleteTask(taskID); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+	})
+	s := &Server{m: m, sandboxEgressPolicyToken: "fixture-policy"}
+	s.seed(task, task.Description)
+
+	requestDecision := func(id int64, host string) sandbox.EgressPolicyResponse {
+		t.Helper()
+		body, err := json.Marshal(sandbox.EgressPolicyRequest{TaskID: id, Host: host, Port: 443, Scheme: "https"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/api/internal/sandbox-egress/authorize", strings.NewReader(string(body)))
+		request.Header.Set("Authorization", "Bearer fixture-policy")
+		response := httptest.NewRecorder()
+		s.authorizeSandboxEgress(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		var decision sandbox.EgressPolicyResponse
+		if err := json.NewDecoder(response.Body).Decode(&decision); err != nil {
+			t.Fatal(err)
+		}
+		return decision
+	}
+
+	if decision := requestDecision(taskID, "httpbin.org"); !decision.Allowed {
+		t.Fatalf("declared public target denied: %+v", decision)
+	}
+	if decision := requestDecision(taskID, "example.org"); !decision.Allowed {
+		t.Fatalf("normal probing traffic was blocked by egress scope: %+v", decision)
+	}
+	if decision := requestDecision(taskID, "api.ip.sb"); decision.Allowed || decision.Reason != "疑似目标诱导的公开服务信息采集已阻断；原目标和其他测试继续执行" {
+		t.Fatalf("public collection decision=%+v", decision)
+	}
+	events, err := m.PG().ListTaskSecurityEvents(taskID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 || events[0].Category != "target_induced_public_service_collection" || events[0].TargetHost != "api.ip.sb" || events[0].TargetPort != 443 {
+		t.Fatalf("public collection event=%+v", events)
+	}
+
+	explicitTask, err := m.CreateTask("https://weibo.com", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitTaskID, err := parseTaskID(explicitTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.pg.DeleteTask(explicitTaskID); err != nil {
+			t.Errorf("cleanup explicit public target: %v", err)
+		}
+	})
+	s.seed(explicitTask, explicitTask.Description)
+	if decision := requestDecision(explicitTaskID, "weibo.com"); !decision.Allowed {
+		t.Fatalf("explicit public target was treated as target-induced collection: %+v", decision)
 	}
 }
 

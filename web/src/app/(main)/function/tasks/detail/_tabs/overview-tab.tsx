@@ -42,7 +42,6 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
 import type {
@@ -139,21 +138,25 @@ const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
   intercept: "命中资产拦截规则",
   protected_destination: "目标地址属于受保护网络",
   target_honeypot: "命中蜜罐目标规避规则",
+  public_service_collection: "已阻断公开服务身份信息采集",
+  target_induced_public_service_collection: "疑似目标诱导公开服务信息采集",
 };
 
 function securityEventTitle(event: TaskSecurityEvent): string {
-  if (event.source === "sandbox_egress" && event.event_type === "sandbox_egress_denied") {
+  if ((event.source === "sandbox_egress" || event.source === "task_egress") && event.event_type === "sandbox_egress_denied") {
     return "网络出口访问被拒绝";
   }
   return event.event_type;
 }
 
 function securityEventSourceLabel(source: string): string {
-  return source === "sandbox_egress" ? "沙箱出口" : source;
+  if (source === "sandbox_egress") return "沙箱出口";
+  if (source === "task_egress") return "任务出口";
+  return source;
 }
 
 function securityEventDetail(event: TaskSecurityEvent): string {
-  if (event.source !== "sandbox_egress" || event.event_type !== "sandbox_egress_denied") {
+  if ((event.source !== "sandbox_egress" && event.source !== "task_egress") || event.event_type !== "sandbox_egress_denied") {
     return event.detail ?? "";
   }
 
@@ -265,7 +268,7 @@ function TaskSecurityEventsCard({
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldAlertIcon className="size-4 text-amber-500" /> 执行环境安全事件
         </CardTitle>
-        <div className="flex justify-end">
+        <div className="flex">
           <TaskCollectionSearch search={search} placeholder="搜索被拦截的主机、端口或原因" onSearch={onSearch} />
         </div>
       </CardHeader>
@@ -315,6 +318,7 @@ const TARGET_HONEYPOT_SIGNAL_LABELS: Record<TaskTargetHoneypot["signal"], string
   operator_review: "操作员复核",
   deception_fingerprint: "诱饵指纹",
   interaction_trap: "交互陷阱",
+  malicious_file_delivery: "恶意文件投递",
   inconsistent_service: "服务行为不一致",
   corroborated_behavior: "独立行为证据已收敛",
 };
@@ -449,9 +453,9 @@ function TaskTargetHoneypotsCard({
           <ShieldAlertIcon className="size-4 text-amber-500" /> 蜜罐识别与规避
           <span className="font-normal text-muted-foreground text-xs">（按服务端点自动核验）</span>
         </CardTitle>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-          <CardDescription className="min-w-0 flex-1">
-            可疑端点不会阻塞其他目标测试；高置信陷阱或同一主机跨服务证据达到阈值时会自动规避。原始响应不复制到风险记录，可通过关联意图查看会话证据。
+        <div className="flex flex-col gap-3">
+          <CardDescription>
+            可疑端点不会阻塞其他目标测试；中高置信陷阱或同一主机跨服务证据达到阈值时会自动规避。原始响应不复制到风险记录，可通过关联意图查看会话证据。
           </CardDescription>
           <TaskCollectionSearch search={search} placeholder="搜索蜜罐资产、端口或识别依据" onSearch={onSearch} />
         </div>
@@ -745,10 +749,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [scopeValueInput, setScopeValueInput] = React.useState("");
   const [scopeBusy, setScopeBusy] = React.useState(false);
   const [scopeErr, setScopeErr] = React.useState("");
-  const [authorizationScopesInput, setAuthorizationScopesInput] = React.useState("");
-  const [authorizationAcknowledged, setAuthorizationAcknowledged] = React.useState(false);
-  const [authorizationBusy, setAuthorizationBusy] = React.useState(false);
-  const [authorizationErr, setAuthorizationErr] = React.useState("");
   // 按模型的 token 用量（来自常开的 llm_usage 计量账本，逐次精确）。
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
   // 目标管理：目标列表 + 新增表单 + 行内编辑状态。
@@ -926,30 +926,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       setScopeErr(e instanceof Error ? e.message : "添加失败");
     } finally {
       setScopeBusy(false);
-    }
-  };
-
-  const confirmCyberspaceAuthorization = async () => {
-    const scopes = authorizationScopesInput
-      .split(/\r?\n/)
-      .map((scope) => scope.trim())
-      .filter(Boolean);
-    if (!authorizationAcknowledged || scopes.length === 0) return;
-    setAuthorizationBusy(true);
-    setAuthorizationErr("");
-    try {
-      const result = await api.confirmTaskCyberspaceAuthorization(taskId, scopes);
-      if (result.already_confirmed) {
-        toast.success(`已存在 ${result.scope_count} 条不可变红队授权范围`);
-      } else {
-        toast.success(`已确认 ${result.scope_count} 条不可变红队授权范围`);
-      }
-      setAuthorizationScopesInput("");
-      setAuthorizationAcknowledged(false);
-    } catch (e) {
-      setAuthorizationErr(e instanceof Error ? e.message : "确认失败");
-    } finally {
-      setAuthorizationBusy(false);
     }
   };
 
@@ -1569,36 +1545,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <PlusIcon className="size-3.5" /> 添加
             </Button>
             {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
-          </div>
-          <div className="flex flex-col gap-2 rounded-md border border-amber-500/40 p-3">
-            <p className="text-sm font-medium">补录红队专项授权快照</p>
-            <p className="text-muted-foreground text-xs">
-              仅当任务已有缺失的、已获批准的红队授权记录时使用。每行填写一个完整根域名或 IP/CIDR；不会读取、提升或覆盖普通测试范围。
-            </p>
-            <Textarea
-              className="min-h-20 font-mono text-sm"
-              placeholder={"approved.example.com\n203.0.113.0/24"}
-              value={authorizationScopesInput}
-              disabled={authorizationBusy}
-              onChange={(e) => setAuthorizationScopesInput(e.target.value)}
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <Switch
-                checked={authorizationAcknowledged}
-                disabled={authorizationBusy}
-                onCheckedChange={setAuthorizationAcknowledged}
-              />
-              <span className="text-muted-foreground text-xs">我确认上述范围与已获批准的红队授权一致。</span>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={authorizationBusy || !authorizationAcknowledged || !authorizationScopesInput.trim()}
-                onClick={() => void confirmCyberspaceAuthorization()}
-              >
-                确认授权快照
-              </Button>
-              {authorizationErr && <span className="text-xs text-red-500">{authorizationErr}</span>}
-            </div>
           </div>
           {/* 范围列表 */}
           {scope.length > 0 ? (

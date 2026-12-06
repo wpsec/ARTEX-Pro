@@ -95,6 +95,15 @@ func (d *DB) Assets() *AssetStore {
 	return &AssetStore{db: d, company: d.Companies()}
 }
 
+// AppendTaskSecurityEvent lets task-scoped execution guards retain a classified
+// boundary event without exposing the underlying database handle to callers.
+func (s *AssetStore) AppendTaskSecurityEvent(input TaskSecurityEventInput) (*TaskSecurityEvent, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("asset store is unavailable")
+	}
+	return s.db.AppendTaskSecurityEvent(input)
+}
+
 // Companies returns the company store associated with this asset store.
 func (s *AssetStore) Companies() *CompanyStore { return s.company }
 

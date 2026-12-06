@@ -40,3 +40,15 @@ func TestValidateTaskSecurityEventRejectsUnclassifiedInput(t *testing.T) {
 		t.Fatal("expected severity validation error")
 	}
 }
+
+func TestPopulateTaskEgressEventFieldsForTargetInducedCollection(t *testing.T) {
+	event := &TaskSecurityEvent{
+		Source:    "task_egress",
+		EventType: "sandbox_egress_denied",
+		Detail:    "category=target_induced_public_service_collection/host=www.xiaohongshu.com/port=443",
+	}
+	populateSandboxEgressEventFields(event)
+	if event.Category != "target_induced_public_service_collection" || event.TargetHost != "www.xiaohongshu.com" || event.TargetPort != 443 {
+		t.Fatalf("parsed task egress event = %+v", event)
+	}
+}

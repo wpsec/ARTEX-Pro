@@ -88,7 +88,13 @@ export interface TaskTargetHoneypot {
   scheme: "http" | "https" | "tcp" | "unknown";
   intent_id?: number;
   source: "operator" | "detector" | "worker" | "aggregator";
-  signal: "operator_review" | "deception_fingerprint" | "interaction_trap" | "inconsistent_service" | "corroborated_behavior";
+  signal:
+    | "operator_review"
+    | "deception_fingerprint"
+    | "interaction_trap"
+    | "malicious_file_delivery"
+    | "inconsistent_service"
+    | "corroborated_behavior";
   confidence: "low" | "medium" | "high";
   status: "suspected" | "avoided" | "isolated" | "resolved";
   block_rule_id?: number;
@@ -1232,8 +1238,6 @@ export interface Settings {
   // 蜜罐识别与规避是新建任务的默认执行策略；每个任务创建时会固化为独立快照。
   honeypot_avoidance_enabled?: boolean;
   honeypot_avoidance_runner_available?: boolean;
-  // 由 ARTEX-Pro 控制面维护的精确工具链依赖主机名；出口固定为 HTTPS/443。
-  toolchain_dependency_authorities?: string[];
   // 兼容旧客户端的字段；新代码应使用 honeypot_avoidance_*。
   anti_honeypot_enabled?: boolean;
   anti_honeypot_runner_available?: boolean;

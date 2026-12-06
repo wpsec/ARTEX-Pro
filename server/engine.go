@@ -1194,6 +1194,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
+		if err := ensureTaskCyberspaceAuthorization(ectx, e.m, t); err != nil {
+			log.Printf("[planner] task %s: 自动固化红队授权快照失败: %v", t.ID, err)
+			return
+		}
 		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
 		// UI can separate rounds in the transcript (kind='round').
@@ -1365,36 +1369,45 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		authorized, authorizationErr := e.m.assets.HasTaskCyberspaceAuthorization(workCtx, wTaskID)
 		if selectErr != nil || authorizationErr != nil {
 			log.Printf("[waf-pause] task %s: 无法确认红队专项状态: selection=%v authorization=%v", t.ID, selectErr, authorizationErr)
-		} else if selected && authorized {
-			var detectionNoted sync.Once
-			var defenseDetected atomic.Bool
-			handleWAF = func(tool string, signal wafSignal) {
-				if signal.Detected {
-					defenseDetected.Store(true)
+		} else {
+			if selected && !authorized {
+				if err := ensureTaskCyberspaceAuthorization(workCtx, e.m, t); err != nil {
+					log.Printf("[waf-pause] task %s: 自动固化红队授权快照失败: %v", t.ID, err)
+				} else {
+					authorized = true
 				}
-				if !signal.Confirmed && signal.BlockingResponse && defenseDetected.Load() {
-					signal.Confirmed = true
-					signal.Detected = true
-					signal.Status = db.TaskCyberspaceWAFStatusBlocked
-				}
-				if db.ValidTaskCyberspaceWAFStatus(signal.Status) {
-					e.persistCandidateWAFSignal(t, iid, tool, signal)
-				}
-				if !signal.Detected {
-					return
-				}
-				if signal.Confirmed {
-					e.pauseWorkForWAF(t, iid, tool, signal)
-					return
-				}
-				detectionNoted.Do(func() {
-					e.noteWAFRisk(t, iid, tool, signal)
-					if err := e.SteerWork(iid, "已识别目标存在 WAF 或防护特征。继续已授权的测试时降低重复和并发请求，优先记录已获取的证据与成果；不要试图绕过防护。确认实际封禁前不要暂停整项任务。"); err != nil {
-						log.Printf("[waf-risk] task %s intent #%d: 写入降噪提示失败: %v", t.ID, iid, err)
-					}
-				})
 			}
-			hooks.onWAF = handleWAF
+			if selected && authorized {
+				var detectionNoted sync.Once
+				var defenseDetected atomic.Bool
+				handleWAF = func(tool string, signal wafSignal) {
+					if signal.Detected {
+						defenseDetected.Store(true)
+					}
+					if !signal.Confirmed && signal.BlockingResponse && defenseDetected.Load() {
+						signal.Confirmed = true
+						signal.Detected = true
+						signal.Status = db.TaskCyberspaceWAFStatusBlocked
+					}
+					if db.ValidTaskCyberspaceWAFStatus(signal.Status) {
+						e.persistCandidateWAFSignal(t, iid, tool, signal)
+					}
+					if !signal.Detected {
+						return
+					}
+					if signal.Confirmed {
+						e.pauseWorkForWAF(t, iid, tool, signal)
+						return
+					}
+					detectionNoted.Do(func() {
+						e.noteWAFRisk(t, iid, tool, signal)
+						if err := e.SteerWork(iid, "已识别目标存在 WAF 或防护特征。继续已授权的测试时降低重复和并发请求，优先记录已获取的证据与成果；不要试图绕过防护。确认实际封禁前不要暂停整项任务。"); err != nil {
+							log.Printf("[waf-risk] task %s intent #%d: 写入降噪提示失败: %v", t.ID, iid, err)
+						}
+					})
+				}
+				hooks.onWAF = handleWAF
+			}
 		}
 	}
 	e.BeginLLMCall(t.ID)

@@ -281,11 +281,6 @@ export const api = {
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   taskReportFindings: (id: string, signal?: AbortSignal) =>
     http<Finding[]>(`/tasks/${encodeURIComponent(id)}/report-findings`, { signal }).then(arr),
-  confirmTaskCyberspaceAuthorization: (id: string, scopes: string[]) =>
-    post<{ confirmed: boolean; already_confirmed: boolean; scope_count: number }>(
-      `/tasks/${encodeURIComponent(id)}/cyberspace-authorization/confirm`,
-      { confirmed: true, scopes },
-    ),
   taskSecurityEvents: (id: string, input: { page?: number; size?: number; environmentOnly?: boolean; search?: string } = {}) => {
     const page = input.page ?? 0;
     const size = input.size ?? 25;
@@ -340,8 +335,6 @@ export const api = {
     companyIds?: number[];
     cyberspaceProviderIDs?: string[];
     cyberspaceSearchEnabled?: boolean;
-    cyberspaceAuthorizationConfirmed?: boolean;
-    cyberspaceAuthorizationScopes?: string[];
     timeoutSeconds?: number;
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
@@ -359,8 +352,6 @@ export const api = {
       company_ids: input.companyIds ?? [],
       cyberspace_provider_ids: input.cyberspaceProviderIDs,
       cyberspace_search_enabled: input.cyberspaceSearchEnabled ?? false,
-      cyberspace_authorization_confirmed: input.cyberspaceAuthorizationConfirmed ?? false,
-      cyberspace_authorization_scopes: input.cyberspaceAuthorizationScopes ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)

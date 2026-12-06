@@ -3176,8 +3176,6 @@ function CreateTaskSheet({
   const [cyberspaceProviders, setCyberspaceProviders] = React.useState<CyberspaceSearchProvider[] | null>(null);
   const [redTeamSpecialEnabled, setRedTeamSpecialEnabled] = React.useState(false);
   const [cyberspaceProviderIDs, setCyberspaceProviderIDs] = React.useState<string[]>([]);
-  const [cyberspaceAuthorizationScopes, setCyberspaceAuthorizationScopes] = React.useState("");
-  const [cyberspaceAuthorizationConfirmed, setCyberspaceAuthorizationConfirmed] = React.useState(false);
   const [cyberspaceProviderError, setCyberspaceProviderError] = React.useState(false);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
   const [creating, setCreating] = React.useState(false);
@@ -3259,14 +3257,6 @@ function CreateTaskSheet({
         toast.error("红队专项至少需要选择一个可用搜索来源");
         return;
       }
-      if (!cyberspaceAuthorizationConfirmed) {
-        toast.error("请确认红队专项授权范围");
-        return;
-      }
-      if (!cyberspaceAuthorizationScopes.trim()) {
-        toast.error("请填写红队专项授权范围");
-        return;
-      }
     }
     if (
       runWindowEnabled &&
@@ -3289,10 +3279,6 @@ function CreateTaskSheet({
         companyIds: companyIDs,
         cyberspaceProviderIDs: redTeamSpecialEnabled ? cyberspaceProviderIDs : [],
         cyberspaceSearchEnabled: redTeamSpecialEnabled,
-        cyberspaceAuthorizationConfirmed: redTeamSpecialEnabled && cyberspaceAuthorizationConfirmed,
-        cyberspaceAuthorizationScopes: redTeamSpecialEnabled
-          ? cyberspaceAuthorizationScopes.split(/\r?\n/).map((scope) => scope.trim()).filter(Boolean)
-          : [],
         timeoutSeconds: timeoutSec,
         seedFirstIntent,
         runWindow: runWindowEnabled ? runWindow : undefined,
@@ -3312,8 +3298,6 @@ function CreateTaskSheet({
       setCompanyIDs([]);
       setRedTeamSpecialEnabled(false);
       setCyberspaceProviderIDs([]);
-      setCyberspaceAuthorizationScopes("");
-      setCyberspaceAuthorizationConfirmed(false);
       setLLMProfileIDs([]);
       setTimeoutMin("");
       setRunWindowEnabled(false);
@@ -3341,8 +3325,6 @@ function CreateTaskSheet({
           setCyberspaceProviders(null);
           setRedTeamSpecialEnabled(false);
           setCyberspaceProviderIDs([]);
-          setCyberspaceAuthorizationScopes("");
-          setCyberspaceAuthorizationConfirmed(false);
           setCyberspaceProviderError(false);
         }
         setOpen(nextOpen);
@@ -3496,7 +3478,7 @@ function CreateTaskSheet({
             <FieldSet className="gap-3">
               <FieldLegend variant="label">红队专项</FieldLegend>
               <FieldDescription className="text-destructive">
-                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。
+                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。系统会从任务起始目标自动固化红队授权快照；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。
               </FieldDescription>
               <label htmlFor="task-redteam-special" className="flex items-center gap-2 text-sm">
                 <Checkbox
@@ -3511,36 +3493,6 @@ function CreateTaskSheet({
                 />
                 网络空间搜索引擎（实验功能）
               </label>
-              {redTeamSpecialEnabled && (
-                <div className="grid gap-3 rounded-md border p-3">
-                  <div className="grid gap-2">
-                    <Label htmlFor="task-cyberspace-authorization-scopes">授权范围</Label>
-                    <Textarea
-                      id="task-cyberspace-authorization-scopes"
-                      rows={4}
-                      value={cyberspaceAuthorizationScopes}
-                      disabled={creating}
-                      onChange={(event) => setCyberspaceAuthorizationScopes(event.target.value)}
-                      placeholder={"已授权域名\n已授权 IP\n已授权 CIDR"}
-                      className="font-mono text-sm"
-                    />
-                    <FieldDescription>
-                      每行一项，仅填写已获授权的域名、IP 或 CIDR。范围必须覆盖描述或目标中的起始域名/IP；CDN、WAF 和共享入口地址只作为关联信息。
-                    </FieldDescription>
-                  </div>
-                  <label htmlFor="task-cyberspace-authorization-confirmed" className="flex items-start gap-2 text-sm">
-                    <Checkbox
-                      id="task-cyberspace-authorization-confirmed"
-                      checked={cyberspaceAuthorizationConfirmed}
-                      disabled={creating}
-                      onCheckedChange={(checked) => setCyberspaceAuthorizationConfirmed(checked === true)}
-                    />
-                    <span>
-                      我确认以上范围已获授权，允许 ARTEX-Pro 自动测试范围内归属明确的资产；归属证据不足的疑似资产需人工确认。
-                    </span>
-                  </label>
-                </div>
-              )}
               <FieldDescription>
                 每个来源每次最多发现 100 条（VirusTotal 最多 40 条），本任务最多保存 500 个候选。FOFA 还提供 ICP、
                 证书组织及被动服务信息。范围内归属明确的资产会自动安排测试；其余有价值线索由人工逐项复核。

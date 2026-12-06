@@ -101,7 +101,7 @@ func scanTaskSecurityEvent(sc interface{ Scan(...any) error }) (*TaskSecurityEve
 }
 
 func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
-	if event == nil || event.Source != "sandbox_egress" || event.EventType != "sandbox_egress_denied" {
+	if event == nil || (event.Source != "sandbox_egress" && event.Source != "task_egress") || event.EventType != "sandbox_egress_denied" {
 		return
 	}
 	for _, field := range strings.Split(event.Detail, "/") {
@@ -111,7 +111,7 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		}
 		switch key {
 		case "category":
-			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" {
+			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" {
 				event.Category = value
 			}
 		case "host":
@@ -182,11 +182,14 @@ func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, e
 			strpos(COALESCE(intent_id::text, ''), %[1]s) > 0 OR
 			strpos('网络出口访问被拒绝', %[1]s) > 0 OR
 			strpos('沙箱出口', %[1]s) > 0 OR
+			strpos('任务出口', %[1]s) > 0 OR
 			strpos(lower(CASE
 				WHEN strpos(detail, 'category=scope') > 0 THEN '未命中任务授权范围'
 				WHEN strpos(detail, 'category=intercept') > 0 THEN '命中资产拦截规则'
 				WHEN strpos(detail, 'category=protected_destination') > 0 THEN '目标地址属于受保护网络'
 				WHEN strpos(detail, 'category=target_honeypot') > 0 THEN '命中蜜罐目标规避规则'
+				WHEN strpos(detail, 'category=target_induced_public_service_collection') > 0 THEN '疑似目标诱导公开服务信息采集'
+				WHEN strpos(detail, 'category=public_service_collection') > 0 THEN '已阻断公开服务身份信息采集'
 				ELSE ''
 			END), lower(%[1]s)) > 0
 		)`, searchArg)

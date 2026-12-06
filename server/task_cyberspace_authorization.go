@@ -1,20 +1,57 @@
 package server
 
 import (
-	"encoding/json"
-	"errors"
-	"log"
+	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 
 	"github.com/wpsec/ARTEX-local/db"
 )
 
-// confirmTaskCyberspaceAuthorization repairs legacy tasks that were created
-// before their explicit authorization snapshot was persisted. The caller must
-// repeat the approved scope; ordinary editable task scopes are never promoted.
+// ensureTaskCyberspaceAuthorization repairs legacy red-team tasks from their
+// immutable task declaration. It intentionally never reads ordinary task_scope
+// rows, because discoveries made after task creation must not expand the
+// snapshot.
+func ensureTaskCyberspaceAuthorization(ctx context.Context, m *Manager, task *Task) error {
+	if m == nil || m.PG() == nil || m.Assets() == nil || task == nil {
+		return fmt.Errorf("任务授权数据源不可用")
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		return err
+	}
+	selected, err := m.Assets().HasTaskCyberspaceSearchSelection(ctx, taskID)
+	if err != nil || !selected {
+		return err
+	}
+	confirmed, err := m.Assets().HasTaskCyberspaceAuthorization(ctx, taskID)
+	if err != nil || confirmed {
+		return err
+	}
+	scopes, err := automaticCyberspaceAuthorizationScopes(task.Description, task.Goal)
+	if err != nil {
+		return err
+	}
+	result, err := m.PG().ConfirmTaskCyberspaceAuthorization(ctx, taskID, scopes)
+	if err != nil || result.AlreadyConfirmed {
+		return err
+	}
+	if _, err := m.PG().AppendTaskSecurityEvent(db.TaskSecurityEventInput{
+		TaskID: taskID, Source: "task_authorization", EventType: "cyberspace_authorization_auto_snapshotted",
+		Severity: "info", Detail: "scope_count=" + strconv.Itoa(result.ScopeCount),
+	}); err != nil {
+		return fmt.Errorf("记录自动授权快照事件: %w", err)
+	}
+	task.Notify()
+	return nil
+}
+
+// confirmTaskCyberspaceAuthorization remains as a compatibility trigger for
+// legacy clients. Scope input is intentionally ignored: the immutable task
+// declaration is the only source from which an absent snapshot may be rebuilt.
 func (s *Server) confirmTaskCyberspaceAuthorization(w http.ResponseWriter, r *http.Request) {
-	if s == nil || s.m == nil || s.m.PG() == nil {
+	if s == nil || s.m == nil {
 		writeErr(w, http.StatusServiceUnavailable, "任务授权数据源不可用")
 		return
 	}
@@ -23,45 +60,14 @@ func (s *Server) confirmTaskCyberspaceAuthorization(w http.ResponseWriter, r *ht
 		writeErr(w, http.StatusBadRequest, "任务 ID 无效")
 		return
 	}
-	if _, ok := s.m.Task(strconv.FormatInt(taskID, 10)); !ok {
+	task, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || task == nil {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	var input struct {
-		Confirmed bool     `json:"confirmed"`
-		Scopes    []string `json:"scopes"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式无效")
-		return
-	}
-	if !input.Confirmed {
-		writeErr(w, http.StatusBadRequest, "必须显式确认红队专项授权范围")
-		return
-	}
-	result, err := s.m.PG().ConfirmTaskCyberspaceAuthorization(r.Context(), taskID, input.Scopes)
-	if err != nil {
-		if errors.Is(err, db.ErrTaskCyberspaceAuthorizationUnavailable) {
-			writeErr(w, http.StatusNotFound, "任务不存在或已归档")
-			return
-		}
+	if err := ensureTaskCyberspaceAuthorization(r.Context(), s.m, task); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !result.AlreadyConfirmed {
-		if _, err := s.m.PG().AppendTaskSecurityEvent(db.TaskSecurityEventInput{
-			TaskID: taskID, Source: "task_authorization", EventType: "cyberspace_authorization_confirmed",
-			Severity: "info", Detail: "scope_count=" + strconv.Itoa(result.ScopeCount),
-		}); err != nil {
-			// The immutable authorization transaction has already committed; reporting a
-			// failure here would invite a duplicate operator confirmation without
-			// improving the boundary. Keep the task usable and surface the audit issue.
-			log.Printf("[task-authorization] task %d 写入确认审计失败: %v", taskID, err)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"confirmed":         true,
-		"already_confirmed": result.AlreadyConfirmed,
-		"scope_count":       result.ScopeCount,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"confirmed": true, "automatic": true})
 }

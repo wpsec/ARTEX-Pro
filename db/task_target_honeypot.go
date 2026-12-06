@@ -93,7 +93,7 @@ func validTargetHoneypotSource(value string) bool {
 
 func validTargetHoneypotSignal(value string) bool {
 	switch value {
-	case "operator_review", "deception_fingerprint", "interaction_trap", "inconsistent_service", "corroborated_behavior":
+	case "operator_review", "deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service", "corroborated_behavior":
 		return true
 	default:
 		return false
@@ -235,6 +235,7 @@ func (d *DB) ListTaskTargetHoneypotsSearchPage(taskID int64, assetIDs []int64, o
 				WHEN 'operator_review' THEN '操作员复核'
 				WHEN 'deception_fingerprint' THEN '诱饵指纹'
 				WHEN 'interaction_trap' THEN '交互陷阱'
+				WHEN 'malicious_file_delivery' THEN '恶意文件投递'
 				WHEN 'inconsistent_service' THEN '服务行为不一致'
 				WHEN 'corroborated_behavior' THEN '独立行为证据已收敛'
 				ELSE ''
@@ -308,6 +309,8 @@ type taskTargetHoneypotQueryer interface {
 // asset belongs to the task in the INSERT itself, avoiding accidental global labels.
 // A completed avoidance or isolation retains its original trigger classification,
 // so lower-confidence follow-up signals cannot downgrade an applied stop-loss.
+// Reviewable endpoint records may be replaced by the latest signal that triggers
+// an immediate stop-loss, preserving the reason visible to the operator.
 // Callers applying an immediate endpoint rule should use RecordAndAvoidTaskTargetHoneypot instead.
 func (d *DB) RecordTaskTargetHoneypot(input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
 	input, err := normalizeTaskTargetHoneypotInput(input)
@@ -428,7 +431,7 @@ func taskTargetHoneypotAssetClusterCorroborated(queryer interface {
 		WHERE risk.task_id=$1 AND risk.source='detector' AND risk.target_port IS NOT NULL
 		  AND (
 			(risk.confidence='medium' AND risk.status IN ('suspected','avoided')) OR
-			(risk.confidence='high' AND risk.signal='interaction_trap' AND risk.status IN ('suspected','avoided','isolated'))
+			(risk.confidence='high' AND risk.signal IN ('interaction_trap','malicious_file_delivery') AND risk.status IN ('suspected','avoided','isolated'))
 		  )`, taskID)
 	if err != nil {
 		return false, err
@@ -453,7 +456,7 @@ func taskTargetHoneypotAssetClusterCorroborated(queryer interface {
 		if rowHostKey != hostKey {
 			continue
 		}
-		if confidence == "high" && signal == "interaction_trap" {
+		if confidence == "high" && (signal == "interaction_trap" || signal == "malicious_file_delivery") {
 			highInteractionTrapPorts[port] = struct{}{}
 			continue
 		}
@@ -508,17 +511,13 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 	  ))
 		ON CONFLICT (task_id, asset_id, target_port, target_scheme) DO UPDATE
 	SET intent_id=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
-		                       OR (task_target_honeypots.status='suspected' AND task_target_honeypots.source='detector' AND EXCLUDED.source='worker')
 	                       THEN task_target_honeypots.intent_id
 	                       ELSE COALESCE(EXCLUDED.intent_id, task_target_honeypots.intent_id) END,
 	    source=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
-		                  OR (task_target_honeypots.status='suspected' AND task_target_honeypots.source='detector' AND EXCLUDED.source='worker')
 	                  THEN task_target_honeypots.source ELSE EXCLUDED.source END,
 	    signal=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
-		                  OR (task_target_honeypots.status='suspected' AND task_target_honeypots.source='detector' AND EXCLUDED.source='worker')
 	                  THEN task_target_honeypots.signal ELSE EXCLUDED.signal END,
 	    confidence=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
-		                      OR (task_target_honeypots.status='suspected' AND task_target_honeypots.source='detector' AND EXCLUDED.source='worker')
 	                      THEN task_target_honeypots.confidence ELSE EXCLUDED.confidence END,
 	    status=CASE WHEN task_target_honeypots.status='resolved' THEN 'suspected' ELSE task_target_honeypots.status END,
 	    block_rule_id=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.block_rule_id END,
@@ -600,7 +599,7 @@ type targetHoneypotContainment struct {
 var (
 	automaticTargetHoneypotAvoidance = targetHoneypotContainment{
 		status:    TaskTargetHoneypotStatusAvoided,
-		blockNote: "蜜罐识别与规避：明确蜜罐自动规避服务端点",
+		blockNote: "蜜罐识别与规避：中高置信蜜罐自动规避服务端点",
 	}
 	operatorTargetHoneypotIsolation = targetHoneypotContainment{
 		status:    TaskTargetHoneypotStatusIsolated,

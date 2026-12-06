@@ -77,7 +77,7 @@ func TestAutomaticTargetHoneypotAvoidanceUsesTaskLocalBlock(t *testing.T) {
 	if automaticTargetHoneypotAvoidance.blockNote == operatorTargetHoneypotIsolation.blockNote {
 		t.Fatal("automatic avoidance must remain distinguishable from operator isolation")
 	}
-	if automaticTargetHoneypotAvoidance.blockNote != "蜜罐识别与规避：明确蜜罐自动规避服务端点" {
+	if automaticTargetHoneypotAvoidance.blockNote != "蜜罐识别与规避：中高置信蜜罐自动规避服务端点" {
 		t.Fatalf("automatic avoidance note = %q", automaticTargetHoneypotAvoidance.blockNote)
 	}
 }

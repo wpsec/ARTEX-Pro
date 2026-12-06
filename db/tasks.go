@@ -162,7 +162,8 @@ type TaskCreateOptions struct {
 	AntiHoneypotEnabled bool
 	// A nil provider list retains the behavior of tasks created before per-task selection.
 	CyberspaceProviderIDs []string
-	// CyberspaceAuthorizationConfirmed records the create-time acknowledgement.
+	// CyberspaceAuthorizationConfirmed asks the storage layer to persist the
+	// control-plane-derived creation-time snapshot.
 	CyberspaceAuthorizationConfirmed bool
 	CyberspaceAuthorizationScopes    []string
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
@@ -240,7 +241,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		CoverageEnabled: coverageEnabled, AntiHoneypotEnabled: opts.AntiHoneypotEnabled,
-		RunWindow:       window,
+		RunWindow: window,
 	}
 	if err := tx.QueryRow(`
 INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, anti_honeypot_enabled, cyberspace_provider_ids)
@@ -301,7 +302,7 @@ func insertTaskCyberspaceAuthorizationScopes(tx *sql.Tx, d *DB, taskID int64, in
 		if err != nil {
 			return fmt.Errorf("红队专项授权范围无效：%w", err)
 		}
-		scope := TaskScope{TaskID: taskID, Source: "manual", Reason: cyberspaceAuthorizationReason}
+		scope := TaskScope{TaskID: taskID, Source: "cyberspace", Reason: cyberspaceAuthorizationReason}
 		var authorizationKind, authorizationDomain, authorizationNet string
 		switch parsed.Kind {
 		case "domain":

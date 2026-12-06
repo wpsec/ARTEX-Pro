@@ -15,7 +15,7 @@ func TestShouldContainHoneypotResponse(t *testing.T) {
 	}{
 		{
 			name:    "high confidence",
-			signals: []runner.HoneypotSignal{{Signal: "interaction_trap", Confidence: "high"}},
+			signals: []runner.HoneypotSignal{{Signal: "malicious_file_delivery", Confidence: "high"}},
 			want:    true,
 		},
 		{

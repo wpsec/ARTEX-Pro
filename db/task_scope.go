@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const cyberspaceAuthorizationReason = "红队专项创建时确认的授权范围"
+const cyberspaceAuthorizationReason = "红队专项根据任务起始目标自动固化的授权范围"
 
 var ErrTaskCyberspaceAuthorizationUnavailable = errors.New("任务不存在或不再允许确认红队专项授权")
 
@@ -21,10 +21,9 @@ type TaskCyberspaceAuthorizationConfirmation struct {
 	ScopeCount       int
 }
 
-// ConfirmTaskCyberspaceAuthorization adds a missing immutable authorization
-// snapshot after an operator explicitly re-confirms the precise scope. It does
-// not derive authorization from the mutable task_scope table, so adding a
-// regular task scope can never unlock red-team egress.
+// ConfirmTaskCyberspaceAuthorization persists a control-plane-derived immutable
+// authorization snapshot. It does not derive authorization from mutable
+// task_scope rows, so ordinary discovery can never unlock red-team egress.
 func (d *DB) ConfirmTaskCyberspaceAuthorization(ctx context.Context, taskID int64, scopes []string) (TaskCyberspaceAuthorizationConfirmation, error) {
 	if d == nil || d.DB == nil || taskID <= 0 {
 		return TaskCyberspaceAuthorizationConfirmation{}, ErrTaskCyberspaceAuthorizationUnavailable

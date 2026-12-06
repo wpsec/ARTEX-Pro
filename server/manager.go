@@ -375,10 +375,6 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := pg.EnsureToolchainDependencyAuthorities(); err != nil {
-		_ = pg.Close()
-		return nil, fmt.Errorf("初始化工具链依赖出口策略: %w", err)
-	}
 	if err := pg.RecoverFindingRetests(); err != nil {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)
