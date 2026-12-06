@@ -279,6 +279,8 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  taskReportFindings: (id: string, signal?: AbortSignal) =>
+    http<Finding[]>(`/tasks/${encodeURIComponent(id)}/report-findings`, { signal }).then(arr),
   confirmTaskCyberspaceAuthorization: (id: string, scopes: string[]) =>
     post<{ confirmed: boolean; already_confirmed: boolean; scope_count: number }>(
       `/tasks/${encodeURIComponent(id)}/cyberspace-authorization/confirm`,

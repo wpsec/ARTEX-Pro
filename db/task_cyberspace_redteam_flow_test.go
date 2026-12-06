@@ -12,7 +12,11 @@ func TestConfirmTaskCyberspaceAuthorizationCreatesOnlyMissingSnapshot(t *testing
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close database: %v", err)
+		}
+	})
 	task, err := d.CreateTaskWithOptions("authorization repair", "confirm legacy authorization", TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)

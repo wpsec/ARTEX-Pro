@@ -101,14 +101,10 @@ async function loadTaskDeliveryReport(
   }
 
   const findings = new Map<string, Finding>();
-  for (let page = 1; ; page++) {
-    const response = await api.findingsPage({ task: taskId, page, pageSize: 100, sort: "severity" }, signal);
-    for (const item of response.items ?? []) {
-      if (item.task_id === taskId && item.finding_id && /^[1-9]\d*$/.test(item.finding_id)) {
-        findings.set(item.finding_id, item);
-      }
+  for (const item of await api.taskReportFindings(taskId, signal)) {
+    if (item.finding_id && /^[1-9]\d*$/.test(item.finding_id)) {
+      findings.set(item.finding_id, item);
     }
-    if (!response.items?.length || page * response.page_size >= response.total) break;
   }
 
   const items = [...findings];

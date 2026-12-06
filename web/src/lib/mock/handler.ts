@@ -1012,6 +1012,19 @@ export async function mockHandle<T>(method: string, rawPath: string, body?: Body
 function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Record<string, unknown>): unknown {
   const task = q.get("task") ?? undefined;
 
+  if (m === "GET" && seg[0] === "tasks" && seg.length === 3 && seg[2] === "report-findings") {
+    const taskID = seg[1];
+    if (!mockTasks.some((item) => item.id === taskID)) throw new Error("任务不存在");
+    return mockFindings
+      .filter((finding) => finding.task_id === taskID)
+      .map((finding) => ({
+        ...finding,
+        report: undefined,
+        finding_id: finding.id,
+        traffic_count: mockTrafficCount(finding.id),
+      }));
+  }
+
   if (path === "/chat/mentions" && m === "GET") {
     const kind = q.get("kind") ?? "";
     const query = (q.get("q") ?? "").trim().toLowerCase();

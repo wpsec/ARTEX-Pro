@@ -53,7 +53,7 @@ test("CVSS-B scoring follows FIRST's reference lookup for a conflicting example"
   expect(scoreCVSS4Base(vector)).toMatchObject({ score: 9.2, severity: "严重" });
 });
 
-test("task report aggregates only this task's delivery reports across pages", async ({ context, page, baseURL }) => {
+test("task report uses only report-scoped findings", async ({ context, page, baseURL }) => {
   if (!baseURL) throw new Error("Playwright baseURL is required");
   const token = randomUUID();
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
@@ -71,7 +71,8 @@ test("task report aggregates only this task's delivery reports across pages", as
     severity: "high",
     summary: "目录显示范围超出预期。",
   });
-  const requestedPages = new Set<string>();
+  let reportFindingsRequests = 0;
+  let legacyFindingsRequested = false;
   const requestedReports = new Set<string>();
   let legacyRequested = false;
   let reportUnavailable = true;
@@ -84,14 +85,19 @@ test("task report aggregates only this task's delivery reports across pages", as
       legacyRequested = true;
       return route.fulfill({ body: "旧任务原稿标记" });
     }
-    if (path === "/api/exploration/findings" && url.searchParams.get("task_id") === task.id) {
-      const pageNumber = url.searchParams.get("page") ?? "";
-      requestedPages.add(pageNumber);
-      const items =
-        pageNumber === "1"
-          ? [finding("1001", "文档预览范围异常"), finding("1002", "附件预览范围异常")]
-          : [finding("1003", "目录展示 | 范围异常"), finding("1004", "其他任务记录", "74")];
-      return route.fulfill({ json: { items, total: 4, page_size: 2 } });
+    if (path === "/api/tasks/73/report-findings") {
+      reportFindingsRequests++;
+      return route.fulfill({
+        json: [
+          finding("1001", "文档预览范围异常"),
+          finding("1002", "附件预览范围异常"),
+          finding("1003", "目录展示 | 范围异常"),
+        ],
+      });
+    }
+    if (path === "/api/exploration/findings") {
+      legacyFindingsRequested = true;
+      return route.fulfill({ json: { items: [], total: 0, page_size: 100 } });
     }
     const id = /^\/api\/tasks\/73\/findings\/(\d+)\/delivery-report$/.exec(path)?.[1];
     if (id) {
@@ -191,7 +197,8 @@ test("task report aggregates only this task's delivery reports across pages", as
   expect(copied).toContain("- 无权限时应拒绝访问。");
   expect(copied).toContain("测试记录有更新");
   expect(copied).not.toMatch(/旧任务原稿标记|其他任务记录|内部台账的处理结果/);
-  expect([...requestedPages].sort()).toEqual(["1", "2"]);
+  expect(reportFindingsRequests).toBeGreaterThan(0);
+  expect(legacyFindingsRequested).toBe(false);
   expect([...requestedReports].sort()).toEqual(["1001", "1002", "1003"]);
   expect(legacyRequested).toBe(false);
 
@@ -233,7 +240,7 @@ test("the report tab refreshes at window closure and can be copied before saved 
         },
       });
     }
-    if (pathname === "/api/exploration/findings") {
+    if (pathname === "/api/tasks/74/report-findings") {
       const items = closed
         ? [
             {
@@ -250,7 +257,7 @@ test("the report tab refreshes at window closure and can be copied before saved 
             },
           ]
         : [];
-      return route.fulfill({ json: { items, total: items.length, page_size: 100 } });
+      return route.fulfill({ json: items });
     }
     if (pathname === "/api/tasks/74/findings/1005/delivery-report") {
       await savedReportPending;

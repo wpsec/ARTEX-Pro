@@ -869,6 +869,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/task-templates/{id}", s.pgUpdateTaskTemplate)
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/report-findings", s.taskReportFindings)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	mux.HandleFunc("GET /api/tasks/{id}/security-events", s.taskSecurityEvents)
@@ -2326,27 +2327,12 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	f, err := t.Store.ListByKind(db.KindFinding, 200)
+	out, err := s.taskReportableFindingDTOs(t, 200)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("[findings] task=%s: %v", t.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法加载任务发现")
 		return
 	}
-	f, err = s.reportableTaskFindings(t.ID, f)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "无法确认发现是否命中蜜罐规避规则")
-		return
-	}
-	tid, _ := strconv.ParseInt(t.ID, 10, 64)
-	meta, err := s.m.pg.FindingMetaByNodeID(tid)
-	if err != nil {
-		log.Printf("[findings] task=%s meta: %v", t.ID, err)
-	}
-	var aidSet []int64
-	for _, m := range meta {
-		aidSet = append(aidSet, m.AssetIDs...)
-	}
-	assets := s.resolveAssetIDs(aidSet)
-	out := findingDTOsForTask(t, f, meta, assets)
 
 	// Related-task findings are a live, read-only view. Provenance metadata lets
 	// the task UI suppress mutation affordances while retaining stable ids.
@@ -2387,6 +2373,48 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		)...)
 	}
 	writeJSON(w, 200, out)
+}
+
+// taskReportFindings is intentionally narrower than the task Findings tab: a
+// report is an attestation for this task, while related-task findings are only
+// read-only investigation context and must never become report evidence.
+func (s *Server) taskReportFindings(w http.ResponseWriter, r *http.Request) {
+	t := s.m.ResolveTask(r.PathValue("id"))
+	if t == nil {
+		writeErr(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	out, err := s.taskReportableFindingDTOs(t, 1000)
+	if err != nil {
+		log.Printf("[report-findings] task=%s: %v", t.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法加载报告范围内的发现")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) taskReportableFindingDTOs(t *Task, limit int) ([]FindingDTO, error) {
+	findings, err := t.Store.ListByKind(db.KindFinding, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list findings: %w", err)
+	}
+	findings, err = s.reportableTaskFindings(t.ID, findings)
+	if err != nil {
+		return nil, fmt.Errorf("filter reportable findings: %w", err)
+	}
+	taskID, err := parseTaskID(t.ID)
+	if err != nil {
+		return nil, err
+	}
+	meta, err := s.m.pg.FindingMetaByNodeID(taskID)
+	if err != nil {
+		log.Printf("[findings] task=%s meta: %v", t.ID, err)
+	}
+	assetIDs := make([]int64, 0)
+	for _, item := range meta {
+		assetIDs = append(assetIDs, item.AssetIDs...)
+	}
+	return findingDTOsForTask(t, findings, meta, s.resolveAssetIDs(assetIDs)), nil
 }
 
 // normFilter maps the frontend's "all" sentinel (and empty) to "" so the DB layer

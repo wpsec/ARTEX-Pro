@@ -239,7 +239,7 @@ func TestFindingReportRecoverySkipsAvoidedTarget(t *testing.T) {
 	if err := d.QueryRow(`SELECT state,last_error FROM finding_report_recoveries WHERE finding_id=$1`, finding.FindingID).Scan(&state, &lastError); err != nil {
 		t.Fatal(err)
 	}
-	if state != findingReportRecoveryComplete || lastError != "目标端点已规避，不生成报告" {
+	if state != findingReportRecoveryComplete || lastError != "目标端点存在未解除的蜜罐风险，不生成报告" {
 		t.Fatalf("recovery state=%q last_error=%q", state, lastError)
 	}
 	if _, err := d.Exec(`UPDATE finding_report_recoveries SET state='running',attempts=1,evidence_version=0 WHERE finding_id=$1`, finding.FindingID); err != nil {

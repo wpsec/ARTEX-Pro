@@ -53,7 +53,7 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	const legacySummary = "synthetic legacy finding without endpoint provenance"
 	if _, err := task.Store.AddNode(db.KindFinding, map[string]any{
 		"summary": legacySummary,
-	}, 0, "pending", "fixture", []int64{assetID}); err != nil {
+	}, 0, "confirmed", "fixture", []int64{assetID}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.pg.RecordAndAvoidTaskTargetHoneypot(db.TaskTargetHoneypotInput{
