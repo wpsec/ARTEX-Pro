@@ -545,25 +545,15 @@ func (s *sink) Response(f *mproxy.Flow) {
 	}
 }
 
-// shouldContainHoneypotResponse mirrors the control-plane threshold for one
-// response. Suppressing a corroborated response prevents target-controlled trap
-// content from reaching a Worker before the endpoint rule takes effect.
+// One response cannot corroborate itself; only an independently strong signal
+// can be withheld before the control plane applies a service-level rule.
 func shouldContainHoneypotResponse(signals []runner.HoneypotSignal) bool {
-	mediumKinds := make(map[string]struct{}, len(signals))
 	for _, signal := range signals {
 		if signal.Confidence == "high" {
 			return true
 		}
-		if signal.Confidence == "medium" {
-			mediumKinds[signal.Signal] = struct{}{}
-		}
 	}
-	if _, fingerprint := mediumKinds["deception_fingerprint"]; !fingerprint {
-		return false
-	}
-	_, trap := mediumKinds["interaction_trap"]
-	_, inconsistent := mediumKinds["inconsistent_service"]
-	return trap || inconsistent
+	return false
 }
 
 func (s *sink) ClientDisconnected(client *mproxy.ClientConn) {

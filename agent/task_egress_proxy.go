@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,6 @@ import (
 	"time"
 
 	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
 const (
@@ -99,15 +99,49 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 	if assets == nil || taskID <= 0 {
 		return nil, errors.New("task authorization context is unavailable")
 	}
+	var verifierEndpoint *db.TaskTargetHoneypotVerificationEndpoint
+	if intent != nil && len(intent.Payload) > 0 {
+		var payload struct {
+			TargetHoneypotRiskID int64 `json:"target_honeypot_risk_id"`
+		}
+		if err := json.Unmarshal(intent.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("read honeypot verification scope: %w", err)
+		}
+		if payload.TargetHoneypotRiskID < 0 {
+			return nil, errors.New("honeypot verification risk id is invalid")
+		}
+		if payload.TargetHoneypotRiskID > 0 {
+			endpoint, err := assets.TargetHoneypotVerificationEndpoint(taskID, payload.TargetHoneypotRiskID)
+			if err != nil {
+				return nil, fmt.Errorf("load exact honeypot verification endpoint: %w", err)
+			}
+			verifierEndpoint = &endpoint
+		}
+	}
 	services, restrictServices := taskServiceAllowlist(intent)
 	allow := func(ctx context.Context, host string, port int, scheme string) error {
+		trustedRuntimeInfrastructure, knownToolchainHost, err := assets.ToolchainDependencyDestinationAllowed(host, port, scheme)
+		if err != nil {
+			return fmt.Errorf("读取工具链依赖出口策略: %w", err)
+		}
+		if verifierEndpoint != nil && !trustedRuntimeInfrastructure &&
+			(normalizeServiceHost(host) != verifierEndpoint.Host || port != verifierEndpoint.Port || strings.ToLower(scheme) != verifierEndpoint.Scheme) {
+			return errors.New("honeypot verification is restricted to its exact service endpoint")
+		}
 		connectAddress := ""
+		serviceScoped := false
 		if restrictServices {
 			service, ok := services[serviceScopeKey(host, port, scheme)]
-			if !ok {
+			if !ok && !trustedRuntimeInfrastructure {
+				if knownToolchainHost {
+					return errors.New("工具链依赖源未允许：仅允许服务端配置的完整主机名通过 HTTPS/443 访问")
+				}
 				return errors.New("target service is not in the approved service list")
 			}
-			connectAddress = service.ConnectAddress
+			if ok {
+				serviceScoped = true
+				connectAddress = service.ConnectAddress
+			}
 		}
 		authorized, reason, err := assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, host)
 		if err != nil {
@@ -119,8 +153,14 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 				return errors.New("service connection address authorization could not be checked")
 			}
 		}
-		runtimeInfrastructure := taskEgressRuntimeInfrastructureAllowed(authorized, restrictServices, host, port, scheme)
+		runtimeInfrastructure := taskEgressRuntimeInfrastructureAllowed(authorized, serviceScoped, trustedRuntimeInfrastructure)
+		if restrictServices && !serviceScoped && authorized {
+			return errors.New("target service is not in the approved service list")
+		}
 		if !authorized && !runtimeInfrastructure {
+			if knownToolchainHost {
+				return errors.New("工具链依赖源未允许：仅允许服务端配置的完整主机名通过 HTTPS/443 访问")
+			}
 			return errors.New(reason)
 		}
 		globalBlock, err := assets.ListAssetInterceptRules()
@@ -143,7 +183,11 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 			ips = append(ips, connectAddress)
 			serviceURLs = append(serviceURLs, scheme+"://"+net.JoinHostPort(connectAddress, strconv.Itoa(port)))
 		}
-		if decision := db.EvaluateAssetGate(blockRules, taskAllow, domains, ips, serviceURLs); !decision.Allowed {
+		gateAllowRules := taskAllow
+		if runtimeInfrastructure {
+			gateAllowRules = nil
+		}
+		if decision := db.EvaluateAssetGate(blockRules, gateAllowRules, domains, ips, serviceURLs); !decision.Allowed {
 			return errors.New(decision.Reason)
 		}
 		return nil
@@ -168,10 +212,10 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 	return startTaskEgressProxy(ctx, upstream, allow, onDenied, services, restrictServices)
 }
 
-// taskEgressRuntimeInfrastructureAllowed preserves explicit service profiles
-// while allowing the Worker to obtain its own dependencies from fixed sources.
-func taskEgressRuntimeInfrastructureAllowed(authorized, restrictServices bool, host string, port int, scheme string) bool {
-	return !authorized && !restrictServices && sandbox.IsTrustedRuntimeInfrastructureDestination(host, port, scheme)
+// taskEgressRuntimeInfrastructureAllowed grants a control-plane-configured
+// dependency exception only outside task scope and approved target services.
+func taskEgressRuntimeInfrastructureAllowed(authorized, serviceScoped, configuredDependency bool) bool {
+	return !authorized && !serviceScoped && configuredDependency
 }
 
 func taskServiceAllowlist(intent *db.Node) (map[string]approvedTaskService, bool) {

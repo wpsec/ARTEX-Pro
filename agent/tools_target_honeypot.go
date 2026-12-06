@@ -47,12 +47,12 @@ func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (target
 
 // reportTargetHoneypotSignal lets a worker submit a bounded, auditable clue.
 // It deliberately excludes free text so a target cannot inject its content into
-// the operator view. The control plane may corroborate distinct medium signal categories
-// for the same exact endpoint, but the Worker never chooses containment scope.
+// the operator view. The control plane owns exact-endpoint containment; the
+// Worker never chooses or expands its scope.
 func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
-		"登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。high 表示明确反制证据；medium/low 自动记录为 suspected，无需等待人工复核。status 为 suspected 时只继续该端点的低影响只读核验；status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。",
+		"登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。high 表示明确反制证据，会立即规避该精确端点；medium 必须已有另一来源、另一分类的低置信度检测线索才会自动规避，low 仅记录为 suspected。status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。",
 		obj(map[string]any{
 			"asset_id":   idp("当前意图锚定的目标资产 id"),
 			"port":       intp("确认线索发生的目标服务端口"),

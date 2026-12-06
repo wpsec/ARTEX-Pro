@@ -1548,8 +1548,8 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
     intent_id     BIGINT,
     target_port   INTEGER NOT NULL DEFAULT 0 CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535),
     target_scheme TEXT NOT NULL DEFAULT 'unknown' CHECK (target_scheme IN ('http','https','tcp','unknown')),
-    source        TEXT NOT NULL CHECK (source IN ('operator','detector')),
-    signal        TEXT NOT NULL CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service')),
+    source        TEXT NOT NULL CHECK (source IN ('operator','detector','worker','aggregator')),
+    signal        TEXT NOT NULL CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service','corroborated_behavior')),
     confidence    TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
     status        TEXT NOT NULL DEFAULT 'suspected' CONSTRAINT task_target_honeypots_status_check CHECK (status IN ('suspected','avoided','isolated','resolved')),
     block_rule_id BIGINT REFERENCES task_intercept_rules(id) ON DELETE SET NULL,
@@ -1570,6 +1570,12 @@ ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET DEFAULT 0;
 ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET NOT NULL;
 ALTER TABLE task_target_honeypots ALTER COLUMN target_scheme SET DEFAULT 'unknown';
 ALTER TABLE task_target_honeypots ALTER COLUMN target_scheme SET NOT NULL;
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_source_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_source_check
+    CHECK (source IN ('operator','detector','worker','aggregator'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_signal_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_signal_check
+    CHECK (signal IN ('operator_review','deception_fingerprint','interaction_trap','inconsistent_service','corroborated_behavior'));
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_port_check
     CHECK (target_port = 0 OR target_port BETWEEN 1 AND 65535);
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_target_scheme_check

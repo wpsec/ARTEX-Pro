@@ -95,13 +95,13 @@ func (s *Server) deliveryReportAccess(w http.ResponseWriter, r *http.Request) (d
 		writeErr(w, http.StatusNotFound, "漏洞不属于当前任务或其继承范围")
 		return deliveryReportAccess{}, false
 	}
-	avoided, err := s.m.pg.FindingTargetHoneypotAvoided(findingID)
+	suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(findingID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return deliveryReportAccess{}, false
 	}
-	if avoided {
-		writeErr(w, http.StatusConflict, "该漏洞绑定的服务端点已被标记为蜜罐并规避，不能读取、保存或生成交付报告")
+	if suppressed {
+		writeErr(w, http.StatusConflict, "该漏洞绑定的服务端点存在未解除的蜜罐风险，不能读取、保存或生成交付报告")
 		return deliveryReportAccess{}, false
 	}
 	return deliveryReportAccess{task: task, taskID: taskID, finding: finding, findingID: findingID}, true

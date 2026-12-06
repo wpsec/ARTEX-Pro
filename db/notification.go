@@ -388,7 +388,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	)
 	for _, ev := range queuedEvents {
 		if ev.FindingID != nil {
-			avoided, err := findingTargetHoneypotAvoided(tx, *ev.FindingID)
+			suppressed, err := findingTargetHoneypotSuppressed(tx, *ev.FindingID)
 			if err != nil {
 				if errors.Is(err, ErrFindingTargetEndpointInvalid) {
 					// 无法验证来源的历史漏洞不能当作普通漏洞外发；同时完成该事件，
@@ -398,9 +398,9 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 				}
 				// 蜜罐状态是漏洞通知的安全门。数据库短暂故障时保留事件等待下轮
 				// 重试，绝不能把“未知”降级成可发送。
-				return 0, 0, fmt.Errorf("检查漏洞 %d 的蜜罐规避状态: %w", *ev.FindingID, err)
+				return 0, 0, fmt.Errorf("检查漏洞 %d 的蜜罐风险状态: %w", *ev.FindingID, err)
 			}
-			if avoided {
+			if suppressed {
 				continue
 			}
 		}
@@ -458,11 +458,11 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	return len(eventIDs), len(toInsert), tx.Commit()
 }
 
-const honeypotSuppressedDeliveryReason = "目标端点已标记为蜜罐，漏洞通知已取消"
+const honeypotSuppressedDeliveryReason = "目标端点存在未解除的蜜罐风险，漏洞通知已取消"
 
 // SkipFindingNotificationsForTargetHoneypot cancels uncompleted finding
-// deliveries for one exact avoided endpoint. Sent messages remain immutable, so
-// callers also emit the task safety alert that explains the new classification.
+// deliveries for one exact endpoint with an active honeypot risk. Sent messages
+// remain immutable.
 func (d *DB) SkipFindingNotificationsForTargetHoneypot(ctx context.Context, taskID, assetID int64, port int, scheme string) (int64, error) {
 	endpoint, err := normalizeFindingTargetEndpoint(&FindingTargetEndpoint{AssetID: assetID, Port: port, Scheme: scheme})
 	if err != nil {

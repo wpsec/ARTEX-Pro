@@ -15,6 +15,7 @@ import {
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
+  SearchIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   TargetIcon,
@@ -41,6 +42,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
 import type {
@@ -136,6 +138,7 @@ const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
   scope: "未命中任务授权范围",
   intercept: "命中资产拦截规则",
   protected_destination: "目标地址属于受保护网络",
+  target_honeypot: "命中蜜罐目标规避规则",
 };
 
 function securityEventTitle(event: TaskSecurityEvent): string {
@@ -201,29 +204,76 @@ function TaskCollectionPager({
   );
 }
 
+function TaskCollectionSearch({
+  search,
+  placeholder,
+  onSearch,
+}: {
+  search: string;
+  placeholder: string;
+  onSearch: (search: string) => void;
+}) {
+  const [value, setValue] = React.useState(search);
+
+  React.useEffect(() => setValue(search), [search]);
+
+  return (
+    <search className="w-full sm:max-w-sm">
+      <form
+        className="flex w-full items-center gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onSearch(value.trim());
+        }}
+      >
+        <Input
+          type="search"
+          maxLength={128}
+          value={value}
+          aria-label={placeholder}
+          placeholder={placeholder}
+          onChange={(event) => setValue(event.target.value)}
+        />
+        <Button type="submit" size="sm" variant="outline">
+          <SearchIcon data-icon="inline-start" /> 搜索
+        </Button>
+      </form>
+    </search>
+  );
+}
+
 function TaskSecurityEventsCard({
   events,
+  search,
   page,
   size,
   total,
   onPageChange,
+  onSearch,
 }: {
   events: TaskSecurityEvent[];
   page: number;
   size: number;
   total: number;
+  search: string;
   onPageChange: (page: number) => void;
+  onSearch: (search: string) => void;
 }) {
   return (
     <Card>
-      <CardHeader>
+      <CardHeader className="gap-3">
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldAlertIcon className="size-4 text-amber-500" /> 执行环境安全事件
         </CardTitle>
+        <div className="flex justify-end">
+          <TaskCollectionSearch search={search} placeholder="搜索被拦截的主机、端口或原因" onSearch={onSearch} />
+        </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         {events.length === 0 ? (
-          <p className="text-muted-foreground text-sm">尚未记录环境异常或熔断事件。</p>
+          <p className="text-muted-foreground text-sm">
+            {search ? "没有匹配的执行环境安全事件。" : "尚未记录环境异常或熔断事件。"}
+          </p>
         ) : (
           <div className="flex flex-col gap-2">
             {events.map((event) => (
@@ -266,11 +316,14 @@ const TARGET_HONEYPOT_SIGNAL_LABELS: Record<TaskTargetHoneypot["signal"], string
   deception_fingerprint: "诱饵指纹",
   interaction_trap: "交互陷阱",
   inconsistent_service: "服务行为不一致",
+  corroborated_behavior: "独立行为证据已收敛",
 };
 
 const TARGET_HONEYPOT_SOURCE_LABELS: Record<TaskTargetHoneypot["source"], string> = {
   operator: "操作员登记",
-  detector: "自动线索",
+  detector: "行为检测器",
+  worker: "Worker 线索",
+  aggregator: "行为证据聚合",
 };
 
 const TARGET_HONEYPOT_CONFIDENCE_LABELS: Record<TaskTargetHoneypot["confidence"], string> = {
@@ -281,7 +334,7 @@ const TARGET_HONEYPOT_CONFIDENCE_LABELS: Record<TaskTargetHoneypot["confidence"]
 
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
   if (risk.status === "avoided") {
-    if (risk.source === "detector" && risk.confidence === "high") {
+    if (risk.source !== "operator") {
       return {
         label: "自动规避",
         className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400",
@@ -299,7 +352,7 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
     return { label: "已解除", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
   }
   return {
-    label: "待复核",
+    label: "可疑",
     className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
   };
 }
@@ -318,11 +371,13 @@ function targetHoneypotResolveLabel(risk: TaskTargetHoneypot): string {
 function TaskTargetHoneypotsCard({
   taskId,
   risks,
+  search,
   enabled,
   page,
   size,
   total,
   onPageChange,
+  onSearch,
 }: {
   taskId: string;
   risks: TaskTargetHoneypot[];
@@ -330,7 +385,9 @@ function TaskTargetHoneypotsCard({
   page: number;
   size: number;
   total: number;
+  search: string;
   onPageChange: (page: number) => void;
+  onSearch: (search: string) => void;
 }) {
   const [currentRisks, setCurrentRisks] = React.useState(risks);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
@@ -340,7 +397,7 @@ function TaskTargetHoneypotsCard({
   React.useEffect(() => setCurrentRisks(risks), [risks]);
 
   const avoidedCount = currentRisks.filter((risk) => risk.status === "avoided").length;
-  const reviewCount = currentRisks.filter((risk) => risk.status === "suspected").length;
+  const suspectedCount = currentRisks.filter((risk) => risk.status === "suspected").length;
   const isolatedCount = currentRisks.filter((risk) => risk.status === "isolated").length;
   const identifiedAssetCount = new Set(
     currentRisks.filter((risk) => risk.status !== "resolved").map((risk) => risk.asset_id),
@@ -387,29 +444,37 @@ function TaskTargetHoneypotsCard({
 
   return (
     <Card>
-      <CardHeader>
+      <CardHeader className="gap-3">
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldAlertIcon className="size-4 text-amber-500" /> 蜜罐识别与规避
-          <span className="font-normal text-muted-foreground text-xs">（按服务端点复核）</span>
+          <span className="font-normal text-muted-foreground text-xs">（按服务端点自动核验）</span>
         </CardTitle>
-        <CardDescription>
-          列出被标记的资产、规避状态和识别依据。原始响应不复制到风险记录，可通过关联意图查看会话证据。
-        </CardDescription>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <CardDescription className="min-w-0 flex-1">
+            可疑端点不会阻塞其他目标测试；高置信陷阱或同一主机跨服务证据达到阈值时会自动规避。原始响应不复制到风险记录，可通过关联意图查看会话证据。
+          </CardDescription>
+          <TaskCollectionSearch search={search} placeholder="搜索蜜罐资产、端口或识别依据" onSearch={onSearch} />
+        </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         {currentRisks.length === 0 ? (
           <p className="text-muted-foreground text-sm">
-            {enabled ? "当前任务尚无蜜罐识别线索。" : "当前任务未启用蜜罐识别与规避。"}
+            {search
+              ? "没有匹配的蜜罐资产线索。"
+              : enabled
+                ? "当前任务尚无蜜罐识别线索。"
+                : "当前任务未启用蜜罐识别与规避。"}
           </p>
         ) : (
           <div className="flex flex-col gap-3">
-            <div className="flex flex-wrap gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-muted-foreground">当前页统计</span>
               <span className="rounded bg-muted px-2 py-1">标记资产 {identifiedAssetCount}</span>
               <span className="rounded bg-red-500/10 px-2 py-1 text-red-700 dark:text-red-300">
                 已规避端点 {avoidedCount}
               </span>
               <span className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
-                待复核 {reviewCount}
+                可疑端点 {suspectedCount}
               </span>
               <span className="rounded bg-muted px-2 py-1">已隔离端点 {isolatedCount}</span>
             </div>
@@ -425,7 +490,7 @@ function TaskTargetHoneypotsCard({
               const endpoint = legacy
                 ? `${risk.asset_label || "资产信息不可用"} · 历史记录（${missingEndpointFields}未记录）`
                 : `${risk.asset_label || "资产信息不可用"} · ${risk.port}/${risk.scheme}`;
-              const autoAvoided = risk.status === "avoided" && risk.source === "detector" && risk.confidence === "high";
+              const autoAvoided = risk.status === "avoided" && risk.source !== "operator";
               const intentHref =
                 risk.intent_id == null
                   ? null
@@ -654,9 +719,11 @@ function ExpandableTaskText({ text }: { text: string }) {
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
   const [securityEvents, setSecurityEvents] = React.useState<TaskSecurityEvent[]>([]);
+  const [securityEventsSearch, setSecurityEventsSearch] = React.useState("");
   const [securityEventsPage, setSecurityEventsPage] = React.useState(0);
   const [securityEventsTotal, setSecurityEventsTotal] = React.useState(0);
   const [targetHoneypots, setTargetHoneypots] = React.useState<TaskTargetHoneypot[]>([]);
+  const [targetHoneypotsSearch, setTargetHoneypotsSearch] = React.useState("");
   const [targetHoneypotsPage, setTargetHoneypotsPage] = React.useState(0);
   const [targetHoneypotsTotal, setTargetHoneypotsTotal] = React.useState(0);
   const [stats, setStats] = React.useState<Stats | null>(null);
@@ -678,6 +745,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [scopeValueInput, setScopeValueInput] = React.useState("");
   const [scopeBusy, setScopeBusy] = React.useState(false);
   const [scopeErr, setScopeErr] = React.useState("");
+  const [authorizationScopesInput, setAuthorizationScopesInput] = React.useState("");
+  const [authorizationAcknowledged, setAuthorizationAcknowledged] = React.useState(false);
+  const [authorizationBusy, setAuthorizationBusy] = React.useState(false);
+  const [authorizationErr, setAuthorizationErr] = React.useState("");
   // 按模型的 token 用量（来自常开的 llm_usage 计量账本，逐次精确）。
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
   // 目标管理：目标列表 + 新增表单 + 行内编辑状态。
@@ -858,6 +929,30 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const confirmCyberspaceAuthorization = async () => {
+    const scopes = authorizationScopesInput
+      .split(/\r?\n/)
+      .map((scope) => scope.trim())
+      .filter(Boolean);
+    if (!authorizationAcknowledged || scopes.length === 0) return;
+    setAuthorizationBusy(true);
+    setAuthorizationErr("");
+    try {
+      const result = await api.confirmTaskCyberspaceAuthorization(taskId, scopes);
+      if (result.already_confirmed) {
+        toast.success(`已存在 ${result.scope_count} 条不可变红队授权范围`);
+      } else {
+        toast.success(`已确认 ${result.scope_count} 条不可变红队授权范围`);
+      }
+      setAuthorizationScopesInput("");
+      setAuthorizationAcknowledged(false);
+    } catch (e) {
+      setAuthorizationErr(e instanceof Error ? e.message : "确认失败");
+    } finally {
+      setAuthorizationBusy(false);
+    }
+  };
+
   const removeScope = async (row: TaskScopeRow) => {
     setScope((prev) => prev.filter((s) => s.id !== row.id));
     try {
@@ -914,8 +1009,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           api.stats(taskId),
           api.intents(taskId),
           api.findings(taskId),
-          api.taskSecurityEvents(taskId, { page: securityEventsPage, environmentOnly: true }).catch(() => null),
-          api.taskTargetHoneypots(taskId, { page: targetHoneypotsPage }).catch(() => null),
+          api.taskSecurityEvents(taskId, {
+            page: securityEventsPage,
+            environmentOnly: true,
+            search: securityEventsSearch,
+          }).catch(() => null),
+          api.taskTargetHoneypots(taskId, { page: targetHoneypotsPage, search: targetHoneypotsSearch }).catch(() => null),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -980,7 +1079,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       clearInterval(timer);
       clearInterval(metadataTimer);
     };
-  }, [taskId, securityEventsPage, targetHoneypotsPage, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [
+    taskId,
+    securityEventsPage,
+    securityEventsSearch,
+    targetHoneypotsPage,
+    targetHoneypotsSearch,
+    loadScope,
+    loadTokens,
+    loadGoals,
+    loadConstraints,
+  ]);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
@@ -1020,24 +1129,34 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
         </CardContent>
       </Card>
-	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || securityEvents.some((event) => event.source !== "target_asset")) && (
+	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || securityEventsTotal > 0 || securityEventsSearch) && (
         <TaskSecurityEventsCard
           events={securityEvents}
+          search={securityEventsSearch}
           page={securityEventsPage}
           size={25}
           total={securityEventsTotal}
           onPageChange={setSecurityEventsPage}
+          onSearch={(search) => {
+            setSecurityEventsSearch(search);
+            setSecurityEventsPage(0);
+          }}
         />
       )}
-      {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || targetHoneypots.length > 0) && (
+	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || targetHoneypotsTotal > 0 || targetHoneypotsSearch) && (
         <TaskTargetHoneypotsCard
           taskId={taskId}
           risks={targetHoneypots}
+          search={targetHoneypotsSearch}
           enabled={task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled ?? false}
           page={targetHoneypotsPage}
           size={25}
           total={targetHoneypotsTotal}
           onPageChange={setTargetHoneypotsPage}
+          onSearch={(search) => {
+            setTargetHoneypotsSearch(search);
+            setTargetHoneypotsPage(0);
+          }}
         />
       )}
       {/* 目标管理：查看/新增/修改/删除本任务的探索目标。新增与修改会通知规划者并复活任务，
@@ -1450,6 +1569,36 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <PlusIcon className="size-3.5" /> 添加
             </Button>
             {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
+          </div>
+          <div className="flex flex-col gap-2 rounded-md border border-amber-500/40 p-3">
+            <p className="text-sm font-medium">补录红队专项授权快照</p>
+            <p className="text-muted-foreground text-xs">
+              仅当任务已有缺失的、已获批准的红队授权记录时使用。每行填写一个完整根域名或 IP/CIDR；不会读取、提升或覆盖普通测试范围。
+            </p>
+            <Textarea
+              className="min-h-20 font-mono text-sm"
+              placeholder={"approved.example.com\n203.0.113.0/24"}
+              value={authorizationScopesInput}
+              disabled={authorizationBusy}
+              onChange={(e) => setAuthorizationScopesInput(e.target.value)}
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Switch
+                checked={authorizationAcknowledged}
+                disabled={authorizationBusy}
+                onCheckedChange={setAuthorizationAcknowledged}
+              />
+              <span className="text-muted-foreground text-xs">我确认上述范围与已获批准的红队授权一致。</span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={authorizationBusy || !authorizationAcknowledged || !authorizationScopesInput.trim()}
+                onClick={() => void confirmCyberspaceAuthorization()}
+              >
+                确认授权快照
+              </Button>
+              {authorizationErr && <span className="text-xs text-red-500">{authorizationErr}</span>}
+            </div>
           </div>
           {/* 范围列表 */}
           {scope.length > 0 ? (

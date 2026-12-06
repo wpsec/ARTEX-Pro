@@ -31,7 +31,7 @@ func (s *Server) authorizeSandboxNetworkPool(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusUnauthorized, "未授权")
 		return
 	}
-	if s == nil || s.m == nil || s.m.Assets() == nil {
+	if s == nil || s.m == nil || s.m.Assets() == nil || s.m.PG() == nil {
 		writeErr(w, http.StatusServiceUnavailable, "数据源不可用")
 		return
 	}
@@ -62,7 +62,7 @@ func (s *Server) sandboxEgressPolicyHealth(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusUnauthorized, "未授权")
 		return
 	}
-	if s == nil || s.m == nil || s.m.Assets() == nil {
+	if s == nil || s.m == nil || s.m.Assets() == nil || s.m.PG() == nil {
 		writeErr(w, http.StatusServiceUnavailable, "数据源不可用")
 		return
 	}
@@ -77,7 +77,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusUnauthorized, "未授权")
 		return
 	}
-	if s == nil || s.m == nil || s.m.Assets() == nil {
+	if s == nil || s.m == nil || s.m.Assets() == nil || s.m.PG() == nil {
 		writeErr(w, http.StatusServiceUnavailable, "数据源不可用")
 		return
 	}
@@ -93,13 +93,38 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	request.Host = host
-	service, serviceScoped, serviceRestricted, err := s.sandboxEgressApprovedService(request)
+	taskAuthorized, err := s.m.Assets().HasTaskCyberspaceAuthorization(r.Context(), request.TaskID)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "任务授权范围检查失败")
+		return
+	}
+	if !taskAuthorized {
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "scope", request.Host, request.Port)
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务没有已确认的授权范围"})
+		return
+	}
+	service, serviceScoped, serviceRestricted, serviceContextValid, err := s.sandboxEgressApprovedService(request)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "已批准服务画像读取失败")
 		return
 	}
-	if serviceRestricted && !serviceScoped {
-		s.writeSandboxEgressDenied(request.TaskID, "service_profile", request.Host, request.Port)
+	if !serviceContextValid {
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "service_profile", request.Host, request.Port)
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "当前意图无效"})
+		return
+	}
+	trustedRuntimeInfrastructure, knownToolchainHost, err := s.m.PG().ToolchainDependencyDestinationAllowed(request.Host, request.Port, request.Scheme)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "工具链依赖出口策略读取失败")
+		return
+	}
+	if serviceRestricted && !serviceScoped && !trustedRuntimeInfrastructure {
+		if knownToolchainHost {
+			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "toolchain_dependency_source_not_allowed", request.Host, request.Port)
+			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "工具链依赖源未允许：请将客户端依赖源改为服务端配置的完整镜像主机名，并使用 HTTPS/443"})
+			return
+		}
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "service_profile", request.Host, request.Port)
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "未命中当前意图的已批准服务画像"})
 		return
 	}
@@ -125,14 +150,49 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	runtimeInfrastructure := !allowed && sandboxEgressRuntimeInfrastructureAllowed(request, serviceRestricted)
+	runtimeInfrastructure := sandboxEgressRuntimeInfrastructureAllowed(allowed, serviceScoped, trustedRuntimeInfrastructure)
+	if serviceRestricted && !serviceScoped && allowed {
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "service_profile", request.Host, request.Port)
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "未命中当前意图的已批准服务画像"})
+		return
+	}
 	if !allowed && !runtimeInfrastructure {
-		s.writeSandboxEgressDenied(request.TaskID, "scope", request.Host, request.Port)
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "未命中任务授权范围"})
+		if knownToolchainHost {
+			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "toolchain_dependency_source_not_allowed", request.Host, request.Port)
+			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "工具链依赖源未允许：请将客户端依赖源改为服务端配置的完整镜像主机名，并使用 HTTPS/443"})
+			return
+		}
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "scope", request.Host, request.Port)
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标超出授权范围"})
 		return
 	}
 	if runtimeInfrastructure {
 		reason = "受控工具链基础设施"
+	}
+	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
+	if !runtimeInfrastructure && taskFound && task.AntiHoneypotEnabled {
+		candidates := []string{request.Host}
+		if serviceScoped {
+			candidates = append(candidates, service.Host, service.ConnectAddress)
+		}
+		for _, candidate := range candidates {
+			if candidate == "" {
+				continue
+			}
+			avoided, err := s.m.Assets().TargetHoneypotAvoidedAtEndpoint(request.TaskID, candidate, request.Port, request.Scheme)
+			if err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "蜜罐规避状态读取失败")
+				return
+			}
+			if avoided {
+				s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_honeypot", request.Host, request.Port)
+				writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{
+					Allowed: false,
+					Reason:  "该服务端点已自动规避，停止对此端点的请求并转向其他授权目标",
+				})
+				return
+			}
+		}
 	}
 	globalBlock, err := s.m.Assets().ListAssetInterceptRules()
 	if err != nil {
@@ -163,37 +223,40 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	} else {
 		addEndpoint(request.Host)
 	}
-	if decision := sandboxEgressAssetGate(blockRules, taskAllow, domains, ips, serviceURLs, request); !decision.Allowed {
-		s.writeSandboxEgressDenied(request.TaskID, "intercept", request.Host, request.Port)
+	gateAllowRules := taskAllow
+	if runtimeInfrastructure {
+		gateAllowRules = nil
+	}
+	if decision := sandboxEgressAssetGate(blockRules, gateAllowRules, domains, ips, serviceURLs, request); !decision.Allowed {
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "intercept", request.Host, request.Port)
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
 		return
 	}
-	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
 	writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{
 		Allowed: true, Reason: reason,
 		DetectHoneypot: !runtimeInfrastructure && taskFound && task.AntiHoneypotEnabled,
 	})
 }
 
-// sandboxEgressRuntimeInfrastructureAllowed only applies to connections that
-// have no bound execution intent. Explicit service profiles stay task-scoped.
-func sandboxEgressRuntimeInfrastructureAllowed(request sandbox.EgressPolicyRequest, serviceRestricted bool) bool {
-	return request.IntentID == 0 && !serviceRestricted && sandbox.IsTrustedRuntimeInfrastructureDestination(request.Host, request.Port, request.Scheme)
+// sandboxEgressRuntimeInfrastructureAllowed grants a control-plane-configured
+// dependency exception only outside task scope and approved target services.
+func sandboxEgressRuntimeInfrastructureAllowed(targetAuthorized, serviceScoped, configuredDependency bool) bool {
+	return !targetAuthorized && !serviceScoped && configuredDependency
 }
 
 // sandboxEgressApprovedService resolves a capability-bound intent locally. It
 // never accepts a profile selected by the Runner; only the persisted intent may
 // widen a connection address to its approved virtual-host identity.
-func (s *Server) sandboxEgressApprovedService(request sandbox.EgressPolicyRequest) (db.TaskCyberspaceApprovedService, bool, bool, error) {
+func (s *Server) sandboxEgressApprovedService(request sandbox.EgressPolicyRequest) (db.TaskCyberspaceApprovedService, bool, bool, bool, error) {
 	if request.IntentID == 0 {
-		return db.TaskCyberspaceApprovedService{}, false, false, nil
+		return db.TaskCyberspaceApprovedService{}, false, false, true, nil
 	}
 	if s == nil || s.m == nil || s.m.PG() == nil {
-		return db.TaskCyberspaceApprovedService{}, false, true, errors.New("task store is unavailable")
+		return db.TaskCyberspaceApprovedService{}, false, true, false, errors.New("task store is unavailable")
 	}
 	task, ok := s.m.Task(strconv.FormatInt(request.TaskID, 10))
 	if !ok || task == nil || task.ExpID <= 0 {
-		return db.TaskCyberspaceApprovedService{}, false, true, nil
+		return db.TaskCyberspaceApprovedService{}, false, true, false, nil
 	}
 	store := task.Store
 	if store == nil {
@@ -201,13 +264,13 @@ func (s *Server) sandboxEgressApprovedService(request sandbox.EgressPolicyReques
 	}
 	intent, err := store.GetNode(request.IntentID)
 	if err != nil {
-		return db.TaskCyberspaceApprovedService{}, false, true, err
+		return db.TaskCyberspaceApprovedService{}, false, true, false, err
 	}
 	if intent == nil || intent.Kind != "intent" {
-		return db.TaskCyberspaceApprovedService{}, false, true, nil
+		return db.TaskCyberspaceApprovedService{}, false, true, false, nil
 	}
 	service, matched, restricted := sandboxEgressIntentService(intent, request)
-	return service, matched, restricted, nil
+	return service, matched, restricted, true, nil
 }
 
 // sandboxEgressIntentService keeps explicit approved-service mode fail-closed,
@@ -244,7 +307,7 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	host, err := normalizeSandboxEgressHost(report.Host)
-	if err != nil || report.TaskID <= 0 || report.Port < 1 || report.Port > 65535 || (report.Scheme != "http" && report.Scheme != "https") || !validSandboxEgressHoneypotReport(report) {
+	if err != nil || report.TaskID <= 0 || report.IntentID < 0 || report.Port < 1 || report.Port > 65535 || (report.Scheme != "http" && report.Scheme != "https") || !validSandboxEgressHoneypotReport(report) {
 		writeErr(w, http.StatusBadRequest, "蜜罐检测结果无效")
 		return
 	}
@@ -283,7 +346,7 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	input := db.TaskTargetHoneypotInput{
-		TaskID: report.TaskID, AssetID: assetID, Port: report.Port, Scheme: report.Scheme, Source: "detector",
+		TaskID: report.TaskID, IntentID: report.IntentID, AssetID: assetID, Port: report.Port, Scheme: report.Scheme, Source: "detector",
 		Signal: report.Signal, Confidence: report.Confidence,
 	}
 	if report.Confidence == "high" {
@@ -292,18 +355,27 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	} else {
-		if _, err := s.m.PG().RecordTaskTargetHoneypot(input); err != nil {
+		decision, err := s.m.PG().RecordTaskTargetHoneypotWithDecision(input)
+		if err != nil {
 			writeTaskTargetHoneypotError(w, err)
 			return
 		}
-		task.Notify()
+		if decision.EndpointCorroborated {
+			input = corroboratedTargetHoneypotInput(input)
+			if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "automatic_corroborated_independent_evidence"); err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "中置信蜜罐资产规避失败")
+				return
+			}
+		} else {
+			task.Notify()
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func validSandboxEgressHoneypotReport(report sandbox.EgressHoneypotReport) bool {
 	validSignal := report.Signal == "deception_fingerprint" || report.Signal == "interaction_trap" || report.Signal == "inconsistent_service"
-	validConfidence := report.Confidence == "medium" || report.Confidence == "high"
+	validConfidence := report.Confidence == "low" || report.Confidence == "medium" || report.Confidence == "high"
 	return validSignal && validConfidence
 }
 
@@ -333,7 +405,7 @@ func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	s.writeSandboxEgressDenied(report.TaskID, report.Category, report.Host, report.Port)
+	s.writeSandboxEgressDenied(report.TaskID, 0, report.Category, report.Host, report.Port)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -367,7 +439,7 @@ func normalizeSandboxEgressHost(value string) (string, error) {
 	return domain, nil
 }
 
-func (s *Server) writeSandboxEgressDenied(taskID int64, category, host string, port int) {
+func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, host string, port int) {
 	if taskID <= 0 || s == nil || s.m == nil || s.m.PG() == nil {
 		return
 	}
@@ -376,7 +448,7 @@ func (s *Server) writeSandboxEgressDenied(taskID int64, category, host string, p
 		detail += "/host=" + host + "/port=" + strconv.Itoa(port)
 	}
 	if _, err := s.m.PG().AppendTaskSecurityEvent(db.TaskSecurityEventInput{
-		TaskID: taskID, Source: "sandbox_egress", EventType: "sandbox_egress_denied", Severity: "warning", Detail: detail,
+		TaskID: taskID, IntentID: intentID, Source: "sandbox_egress", EventType: "sandbox_egress_denied", Severity: "warning", Detail: detail,
 	}); err != nil {
 		// A denial remains fail-closed even if the audit datastore is temporarily unavailable.
 		log.Printf("[sandbox-egress] task %d 写入拒绝审计事件失败: %v", taskID, err)

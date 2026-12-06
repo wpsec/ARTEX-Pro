@@ -9,8 +9,9 @@ import (
 )
 
 var (
-	ErrFindingTargetEndpointInvalid = errors.New("漏洞目标端点无效")
-	ErrFindingTargetHoneypotAvoided = errors.New("漏洞目标服务已被标记为蜜罐并规避")
+	ErrFindingTargetEndpointInvalid    = errors.New("漏洞目标端点无效")
+	ErrFindingTargetHoneypotSuppressed = errors.New("漏洞目标端点存在未解除的蜜罐风险，交付已阻止")
+	ErrFindingTargetHoneypotAvoided    = ErrFindingTargetHoneypotSuppressed
 )
 
 // FindingTargetEndpoint preserves the service-level provenance needed to keep a
@@ -54,20 +55,21 @@ type findingTargetHoneypotQueryer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-// findingTargetHoneypotAvoidedSQL is used by report recovery and task metrics.
-// It compares JSON text instead of casting payload supplied by older deployments.
-const findingTargetHoneypotAvoidedSQL = `EXISTS (
+// findingTargetHoneypotSuppressedSQL hides findings while their exact endpoint
+// has an unresolved honeypot assessment. It compares JSON text instead of
+// casting payload supplied by older deployments.
+const findingTargetHoneypotSuppressedSQL = `EXISTS (
 	SELECT 1
 	FROM task_target_honeypots risk
 	JOIN exploration_nodes node ON node.id=f.node_id
 	WHERE risk.task_id=f.task_id
-	  AND risk.status IN ('avoided','isolated')
+	  AND risk.status IN ('suspected','avoided','isolated')
 	  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
 	  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
 	  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
 )`
 
-const findingTargetHoneypotNotAvoidedSQL = `NOT ` + findingTargetHoneypotAvoidedSQL
+const findingTargetHoneypotNotSuppressedSQL = `NOT ` + findingTargetHoneypotSuppressedSQL
 
 func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
 	if taskID <= 0 || endpoint == nil {
@@ -81,6 +83,37 @@ func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID i
 		  AND status IN ('avoided','isolated')
 	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&avoided)
 	return avoided, err
+}
+
+func findingTargetEndpointSuppressed(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
+	if taskID <= 0 || endpoint == nil {
+		return false, nil
+	}
+	var suppressed bool
+	err := queryer.QueryRow(`SELECT EXISTS(
+		SELECT 1
+		FROM task_target_honeypots
+		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
+		  AND status IN ('suspected','avoided','isolated')
+	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&suppressed)
+	return suppressed, err
+}
+
+func findingTargetHostBehaviorCorroborated(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
+	if taskID <= 0 || endpoint == nil {
+		return false, nil
+	}
+	rowsQueryer, ok := queryer.(interface {
+		Query(string, ...any) (*sql.Rows, error)
+	})
+	if !ok {
+		return false, errors.New("蜜罐行为聚集查询不可用")
+	}
+	hostKey, err := taskTargetHoneypotAssetHostKey(queryer, taskID, endpoint.AssetID)
+	if err != nil {
+		return false, err
+	}
+	return taskTargetHoneypotAssetClusterCorroborated(rowsQueryer, taskID, hostKey)
 }
 
 func findingTargetEndpointForFinding(queryer findingTargetHoneypotQueryer, findingID int64) (int64, *FindingTargetEndpoint, error) {
@@ -117,6 +150,18 @@ func findingTargetHoneypotAvoided(queryer findingTargetHoneypotQueryer, findingI
 	return findingTargetEndpointAvoided(queryer, taskID, endpoint)
 }
 
+func findingTargetHoneypotSuppressed(queryer findingTargetHoneypotQueryer, findingID int64) (bool, error) {
+	taskID, endpoint, err := findingTargetEndpointForFinding(queryer, findingID)
+	if err != nil || endpoint == nil {
+		return false, err
+	}
+	suppressed, err := findingTargetEndpointSuppressed(queryer, taskID, endpoint)
+	if err != nil || suppressed {
+		return suppressed, err
+	}
+	return findingTargetHostBehaviorCorroborated(queryer, taskID, endpoint)
+}
+
 // FindingTargetHoneypotAvoided reports whether this finding's recorded endpoint
 // is currently avoided or isolated. Legacy findings without endpoint provenance
 // deliberately remain readable rather than being guessed from asset membership.
@@ -127,6 +172,15 @@ func (d *DB) FindingTargetHoneypotAvoided(findingID int64) (bool, error) {
 	return findingTargetHoneypotAvoided(d, findingID)
 }
 
+// FindingTargetHoneypotSuppressed reports an unresolved endpoint assessment or
+// a corroborated multi-service honeypot verdict for the task-scoped host.
+func (d *DB) FindingTargetHoneypotSuppressed(findingID int64) (bool, error) {
+	if findingID <= 0 {
+		return false, fmt.Errorf("%w: finding_id 必须为正整数", ErrFindingTargetEndpointInvalid)
+	}
+	return findingTargetHoneypotSuppressed(d, findingID)
+}
+
 // ReportableFindingNodeIDs returns findings that may appear in a task report.
 // Findings without endpoint provenance are deliberately handled by callers as
 // legacy records, because asset-only matching would hide unrelated services.
@@ -135,19 +189,44 @@ func (d *DB) ReportableFindingNodeIDs(taskID int64) (map[int64]struct{}, error) 
 	if taskID <= 0 {
 		return result, nil
 	}
-	rows, err := d.Query(`SELECT f.node_id
+	rows, err := d.Query(`SELECT f.id, f.node_id
 		FROM findings f
-		WHERE f.task_id=$1 AND f.node_id IS NOT NULL AND `+findingTargetHoneypotNotAvoidedSQL, taskID)
+		WHERE f.task_id=$1 AND f.node_id IS NOT NULL AND `+findingTargetHoneypotNotSuppressedSQL, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	type findingNode struct {
+		findingID int64
+		nodeID    int64
+	}
+	findings := make([]findingNode, 0)
 	for rows.Next() {
-		var nodeID int64
-		if err := rows.Scan(&nodeID); err != nil {
+		var finding findingNode
+		if err := rows.Scan(&finding.findingID, &finding.nodeID); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		result[nodeID] = struct{}{}
+		findings = append(findings, finding)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for _, finding := range findings {
+		taskID, endpoint, err := findingTargetEndpointForFinding(d, finding.findingID)
+		if err != nil {
+			return nil, err
+		}
+		corroborated, err := findingTargetHostBehaviorCorroborated(d, taskID, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		if !corroborated {
+			result[finding.nodeID] = struct{}{}
+		}
+	}
+	return result, nil
 }

@@ -111,7 +111,7 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		}
 		switch key {
 		case "category":
-			if value == "scope" || value == "intercept" || value == "protected_destination" {
+			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" {
 				event.Category = value
 			}
 		case "host":
@@ -144,16 +144,18 @@ func (d *DB) AppendTaskSecurityEvent(input TaskSecurityEventInput) (*TaskSecurit
 
 // ListTaskSecurityEventsPage returns one newest-first page and the matching total.
 func (d *DB) ListTaskSecurityEventsPage(taskID int64, offset, limit int) ([]*TaskSecurityEvent, int64, error) {
-	return d.listTaskSecurityEventsPage(taskID, offset, limit, false)
+	return d.ListTaskSecurityEventsSearchPage(taskID, offset, limit, false, "")
 }
 
 // ListTaskEnvironmentSecurityEventsPage excludes target-side events so an
 // execution-boundary view is not mixed with target assessment records.
 func (d *DB) ListTaskEnvironmentSecurityEventsPage(taskID int64, offset, limit int) ([]*TaskSecurityEvent, int64, error) {
-	return d.listTaskSecurityEventsPage(taskID, offset, limit, true)
+	return d.ListTaskSecurityEventsSearchPage(taskID, offset, limit, true, "")
 }
 
-func (d *DB) listTaskSecurityEventsPage(taskID int64, offset, limit int, environmentOnly bool) ([]*TaskSecurityEvent, int64, error) {
+// ListTaskSecurityEventsSearchPage adds a literal substring search to the
+// task-scoped page without exposing unclassified execution data.
+func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, environmentOnly bool, search string) ([]*TaskSecurityEvent, int64, error) {
 	if taskID <= 0 {
 		return nil, 0, fmt.Errorf("task id must be positive")
 	}
@@ -164,19 +166,43 @@ func (d *DB) listTaskSecurityEventsPage(taskID int64, offset, limit int, environ
 		return nil, 0, fmt.Errorf("event offset must not be negative")
 	}
 	where := "task_id=$1"
+	args := []any{taskID}
 	if environmentOnly {
 		where += " AND source <> 'target_asset'"
 	}
+	search = strings.TrimSpace(search)
+	if search != "" {
+		args = append(args, search)
+		searchArg := fmt.Sprintf("$%d", len(args))
+		where += fmt.Sprintf(` AND (
+			strpos(lower(source), lower(%[1]s)) > 0 OR
+			strpos(lower(event_type), lower(%[1]s)) > 0 OR
+			strpos(lower(severity), lower(%[1]s)) > 0 OR
+			strpos(lower(detail), lower(%[1]s)) > 0 OR
+			strpos(COALESCE(intent_id::text, ''), %[1]s) > 0 OR
+			strpos('网络出口访问被拒绝', %[1]s) > 0 OR
+			strpos('沙箱出口', %[1]s) > 0 OR
+			strpos(lower(CASE
+				WHEN strpos(detail, 'category=scope') > 0 THEN '未命中任务授权范围'
+				WHEN strpos(detail, 'category=intercept') > 0 THEN '命中资产拦截规则'
+				WHEN strpos(detail, 'category=protected_destination') > 0 THEN '目标地址属于受保护网络'
+				WHEN strpos(detail, 'category=target_honeypot') > 0 THEN '命中蜜罐目标规避规则'
+				ELSE ''
+			END), lower(%[1]s)) > 0
+		)`, searchArg)
+	}
 	var total int64
-	if err := d.QueryRow("SELECT COUNT(*) FROM task_security_events WHERE "+where, taskID).Scan(&total); err != nil {
+	if err := d.QueryRow("SELECT COUNT(*) FROM task_security_events WHERE "+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
+	args = append(args, limit, offset)
+	limitArg, offsetArg := len(args)-1, len(args)
 	rows, err := d.Query(`
 	SELECT id, task_id, intent_id, source, event_type, severity, detail, created_at
 	FROM task_security_events
 		WHERE `+where+`
 	ORDER BY created_at DESC, id DESC
-		LIMIT $2 OFFSET $3`, taskID, limit, offset)
+		LIMIT $`+strconv.Itoa(limitArg)+` OFFSET $`+strconv.Itoa(offsetArg), args...)
 	if err != nil {
 		return nil, 0, err
 	}

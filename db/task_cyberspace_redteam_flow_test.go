@@ -7,6 +7,45 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestConfirmTaskCyberspaceAuthorizationCreatesOnlyMissingSnapshot(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer d.Close()
+	task, err := d.CreateTaskWithOptions("authorization repair", "confirm legacy authorization", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.DeleteTaskCascade(task.ID, true, false); err != nil {
+			t.Errorf("cleanup task: %v", err)
+		}
+	})
+	confirmed, err := d.Assets().HasTaskCyberspaceAuthorization(t.Context(), task.ID)
+	if err != nil || confirmed {
+		t.Fatalf("initial authorization = %v, err=%v", confirmed, err)
+	}
+	result, err := d.ConfirmTaskCyberspaceAuthorization(t.Context(), task.ID, []string{"repair.example.invalid", "198.51.100.9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AlreadyConfirmed || result.ScopeCount != 2 {
+		t.Fatalf("confirmation result = %+v", result)
+	}
+	confirmed, err = d.Assets().HasTaskCyberspaceAuthorization(t.Context(), task.ID)
+	if err != nil || !confirmed {
+		t.Fatalf("confirmed authorization = %v, err=%v", confirmed, err)
+	}
+	result, err = d.ConfirmTaskCyberspaceAuthorization(t.Context(), task.ID, []string{"other.example.invalid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.AlreadyConfirmed || result.ScopeCount != 2 {
+		t.Fatalf("existing confirmation was unexpectedly changed: %+v", result)
+	}
+}
+
 func TestTaskCyberspaceRedteamResultAndEgressFlow(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

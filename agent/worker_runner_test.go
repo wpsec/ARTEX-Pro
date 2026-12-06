@@ -270,7 +270,7 @@ func TestRemoteRunnerReportsHTTPHoneypotDetection(t *testing.T) {
 	}
 }
 
-func TestRemoteRunnerReportsCorroboratingHTTPHoneypotSignals(t *testing.T) {
+func TestRemoteRunnerReportsBehavioralHTTPHoneypotSignal(t *testing.T) {
 	base := t.TempDir()
 	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
 	if err != nil {
@@ -305,20 +305,17 @@ func TestRemoteRunnerReportsCorroboratingHTTPHoneypotSignals(t *testing.T) {
 		TaskID: 12, IntentID: 34,
 		TargetHoneypotDetectionReporter: func(detection TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error) {
 			detections = append(detections, detection)
-			if len(detections) == 2 {
-				return TargetHoneypotReportResult{Status: "avoided", AutomaticAvoidanceApplied: true}, nil
-			}
 			return TargetHoneypotReportResult{Status: "suspected"}, nil
 		},
 	}, runnerpkg.HTTPRequest{Method: http.MethodGet, URL: target.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !response.HoneypotAvoided {
-		t.Fatal("corroborated signals did not preserve endpoint avoidance")
+	if response.HoneypotAvoided {
+		t.Fatal("a single response signal must not avoid the endpoint")
 	}
-	if len(detections) != 2 || detections[0].Signal != "deception_fingerprint" || detections[1].Signal != "inconsistent_service" {
-		t.Fatalf("detections=%+v, want ordered corroborating classifications", detections)
+	if len(detections) != 1 || detections[0].Signal != "inconsistent_service" || detections[0].Confidence != "low" {
+		t.Fatalf("detections=%+v, want one review-only classification", detections)
 	}
 }
 

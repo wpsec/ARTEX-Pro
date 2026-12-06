@@ -47,7 +47,7 @@ WHERE f.node_id IS NOT NULL AND f.created_at < $1
       WHERE c.agent_key='reporter' AND c.created_at < $1 AND ca.kind='user'
         AND position(('finding recorded: ' || f.node_id::text || E'\n') in COALESCE(ca.detail,'')) > 0
   )
-	  AND `+findingTargetHoneypotNotAvoidedSQL+`
+	  AND `+findingTargetHoneypotNotSuppressedSQL+`
 ORDER BY f.created_at, f.id`, before)
 	if err != nil {
 		return nil, err
@@ -67,10 +67,10 @@ ORDER BY f.created_at, f.id`, before)
 }
 
 func (d *DB) GetFindingDeliveryReport(taskID, findingID int64) (*FindingDeliveryReport, error) {
-	if avoided, err := d.FindingTargetHoneypotAvoided(findingID); err != nil {
+	if suppressed, err := d.FindingTargetHoneypotSuppressed(findingID); err != nil {
 		return nil, err
-	} else if avoided {
-		return nil, ErrFindingTargetHoneypotAvoided
+	} else if suppressed {
+		return nil, ErrFindingTargetHoneypotSuppressed
 	}
 	out := &FindingDeliveryReport{TaskID: taskID, FindingID: findingID}
 	var updatedAt sql.NullTime
@@ -106,9 +106,9 @@ func (d *DB) SaveFindingDeliveryReport(ctx context.Context, taskID, findingID, e
 	if err := LockFindingEvidenceTx(tx, findingID, &evidenceVersion); err != nil {
 		return err
 	}
-	if avoided, err := findingTargetHoneypotAvoided(tx, findingID); err != nil {
+	if suppressed, err := findingTargetHoneypotSuppressed(tx, findingID); err != nil {
 		return err
-	} else if avoided {
+	} else if suppressed {
 		return ErrFindingTargetHoneypotAvoided
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO finding_delivery_reports
@@ -139,10 +139,10 @@ func (d *DB) SetFindingReportsByNodeID(ctx context.Context, nodeID int64, report
 		if err := LockFindingEvidenceTx(tx, findingID, &evidenceVersion); err != nil {
 			return err
 		}
-		if avoided, err := findingTargetHoneypotAvoided(tx, findingID); err != nil {
+		if suppressed, err := findingTargetHoneypotSuppressed(tx, findingID); err != nil {
 			return err
-		} else if avoided {
-			return ErrFindingTargetHoneypotAvoided
+		} else if suppressed {
+			return ErrFindingTargetHoneypotSuppressed
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE findings SET report=$2,report_evidence_version=$3 WHERE id=$1`, findingID, report, evidenceVersion)
 		if err != nil {
@@ -172,7 +172,7 @@ FROM findings f
 JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
 LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
 WHERE t.exploration_id=$1
-	  AND `+findingTargetHoneypotNotAvoidedSQL+`
+	  AND `+findingTargetHoneypotNotSuppressedSQL+`
   AND (
       NULLIF(btrim(COALESCE(f.report,'')), '') IS NULL
       OR f.report_evidence_version IS DISTINCT FROM f.evidence_version

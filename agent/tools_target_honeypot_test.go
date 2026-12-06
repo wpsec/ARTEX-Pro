@@ -95,8 +95,7 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 		"单个产品标识",
 		"不足以确认蜜罐",
 		"high 仅用于明确、可复核的反制证据",
-		"medium/low 自动记录为 suspected",
-		"不要求等待操作员",
+		"medium 必须与另一来源、另一分类的低置信度检测线索收敛后",
 		"automatic_avoidance_applied",
 		"同一资产其他未规避服务继续测试",
 	} {

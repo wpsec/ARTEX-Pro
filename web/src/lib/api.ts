@@ -279,11 +279,17 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
-  taskSecurityEvents: (id: string, input: { page?: number; size?: number; environmentOnly?: boolean } = {}) => {
+  confirmTaskCyberspaceAuthorization: (id: string, scopes: string[]) =>
+    post<{ confirmed: boolean; already_confirmed: boolean; scope_count: number }>(
+      `/tasks/${encodeURIComponent(id)}/cyberspace-authorization/confirm`,
+      { confirmed: true, scopes },
+    ),
+  taskSecurityEvents: (id: string, input: { page?: number; size?: number; environmentOnly?: boolean; search?: string } = {}) => {
     const page = input.page ?? 0;
     const size = input.size ?? 25;
     const query = new URLSearchParams({ page: String(page), size: String(size) });
     if (input.environmentOnly) query.set("environment_only", "true");
+    if (input.search?.trim()) query.set("q", input.search.trim());
     return get<TaskSecurityEventPage>(`/tasks/${encodeURIComponent(id)}/security-events?${query}`).then((r) => ({
       events: arr(r.events),
       page: r.page ?? page,
@@ -291,11 +297,12 @@ export const api = {
       total: r.total ?? 0,
     }));
   },
-  taskTargetHoneypots: (id: string, input: { page?: number; size?: number; assetIds?: number[] } = {}) => {
+  taskTargetHoneypots: (id: string, input: { page?: number; size?: number; assetIds?: number[]; search?: string } = {}) => {
     const page = input.page ?? 0;
     const size = input.size ?? 25;
     const query = new URLSearchParams({ page: String(page), size: String(size) });
     if (input.assetIds && input.assetIds.length > 0) query.set("asset_ids", input.assetIds.join(","));
+    if (input.search?.trim()) query.set("q", input.search.trim());
     return get<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots?${query}`).then((r) => ({
       enabled: Boolean(r.honeypot_avoidance_enabled ?? r.enabled),
       items: arr(r.items),

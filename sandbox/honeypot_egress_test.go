@@ -52,7 +52,7 @@ func TestEgressUpstreamWithholdsHighConfidencePickleLure(t *testing.T) {
 	})
 
 	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{
-		TaskID: 42, RunnerIP: "192.0.2.10", Generation: registration.generation,
+		TaskID: 42, IntentID: 77, RunnerIP: "192.0.2.10", Generation: registration.generation,
 		Host: "allowed.example.test", Port: 80, Scheme: "http", Method: http.MethodGet,
 		HTTPHost: "allowed.example.test", DetectHoneypot: true,
 	})
@@ -76,7 +76,7 @@ func TestEgressUpstreamWithholdsHighConfidencePickleLure(t *testing.T) {
 		t.Fatalf("honeypot reports=%d, want 1", len(policy.honeypots))
 	}
 	report := policy.honeypots[0]
-	if report.TaskID != 42 || report.Host != "allowed.example.test" || report.Signal != "interaction_trap" || report.Confidence != "high" {
+	if report.TaskID != 42 || report.IntentID != 77 || report.Host != "allowed.example.test" || report.Signal != "interaction_trap" || report.Confidence != "high" {
 		t.Fatalf("unexpected fixed report: %+v", report)
 	}
 }
@@ -91,7 +91,7 @@ func obfuscatedPickleTestBody() []byte {
 	return body
 }
 
-func TestEgressUpstreamReportsMediumSignalAndPassesResponse(t *testing.T) {
+func TestEgressUpstreamReportsLowStaticRuleSignalAndPassesResponse(t *testing.T) {
 	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true, DetectHoneypot: true}}
 	proxy := newTestEgressProxy(t, policy)
 	proxy.resolver = func(context.Context, string) ([]netip.Addr, error) {
@@ -120,7 +120,7 @@ func TestEgressUpstreamReportsMediumSignalAndPassesResponse(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, targetAddress)
 	})
 	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{
-		TaskID: 42, RunnerIP: "192.0.2.10", Generation: registration.generation,
+		TaskID: 42, IntentID: 78, RunnerIP: "192.0.2.10", Generation: registration.generation,
 		Host: "allowed.example.test", Port: 80, Scheme: "http", Method: http.MethodGet,
 		HTTPHost: "allowed.example.test", DetectHoneypot: true,
 	})
@@ -132,12 +132,12 @@ func TestEgressUpstreamReportsMediumSignalAndPassesResponse(t *testing.T) {
 	response := httptest.NewRecorder()
 	proxy.UpstreamHandler().ServeHTTP(response, request)
 	if response.Code != http.StatusOK || response.Body.String() != advisory {
-		t.Fatalf("medium signal response status=%d body=%q, want original 200 response", response.Code, response.Body.String())
+		t.Fatalf("low static-rule response status=%d body=%q, want original 200 response", response.Code, response.Body.String())
 	}
 	policy.mu.Lock()
 	defer policy.mu.Unlock()
-	if len(policy.honeypots) != 1 || policy.honeypots[0].Confidence != "medium" {
-		t.Fatalf("reports=%+v, want one medium-confidence report", policy.honeypots)
+	if len(policy.honeypots) != 1 || policy.honeypots[0].IntentID != 78 || policy.honeypots[0].Signal != "deception_fingerprint" || policy.honeypots[0].Confidence != "low" {
+		t.Fatalf("reports=%+v, want one low-confidence static-rule report", policy.honeypots)
 	}
 }
 

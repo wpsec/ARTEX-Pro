@@ -29,10 +29,14 @@ type taskTargetHoneypotDTO struct {
 	AssetLabel string `json:"asset_label"`
 }
 
-// targetHoneypotSignalReporter records every Worker signal and turns corroborated
-// behavior evidence into a task-local stop-loss. Uncertain evidence stays in
-// automatic assessment; it never pauses the whole task or waits for operator review.
+// targetHoneypotSignalReporter records Worker signals and applies a task-local
+// stop-loss only after high-confidence evidence or medium evidence corroboration,
+// without pausing the whole task.
 func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotReporter {
+	return s.targetHoneypotSignalReporterWithSource(task, "worker", false)
+}
+
+func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source string, preserveHighConfidence bool) agent.TargetHoneypotReporter {
 	if task == nil || !task.AntiHoneypotEnabled || s.m.pg == nil {
 		return nil
 	}
@@ -55,38 +59,45 @@ func (s *Server) targetHoneypotSignalReporter(task *Task) agent.TargetHoneypotRe
 		default:
 			return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索置信度无效")
 		}
+		confidence := signal.Confidence
+		if !preserveHighConfidence && confidence == "high" {
+			confidence = "medium"
+		}
 		input := db.TaskTargetHoneypotInput{
 			TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
 			Port:   signal.Port,
 			Scheme: signal.Scheme,
-			Source: "detector", Signal: signal.Signal, Confidence: signal.Confidence,
+			Source: source, Signal: signal.Signal, Confidence: confidence,
 		}
 		if agent.AutomaticTargetHoneypotAvoidanceApplies(input.Confidence) {
 			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_high_confidence_signal")
+			if avoidErr != nil {
+				return agent.TargetHoneypotReportResult{}, avoidErr
+			}
 			return targetHoneypotReportResult(result), avoidErr
 		}
 		decision, recordErr := s.m.pg.RecordTaskTargetHoneypotWithDecision(input)
 		if recordErr != nil {
 			return agent.TargetHoneypotReportResult{}, recordErr
 		}
-		if decision.AssetClusterCorroborated {
-			triggered, applied, clusterErr := s.avoidTaskTargetHoneypotAssetBehaviorCluster(task, taskID, s.m.pg, input)
-			if clusterErr != nil {
-				return agent.TargetHoneypotReportResult{}, clusterErr
-			}
-			if triggered {
-				return agent.TargetHoneypotReportResult{
-					Status:                    db.TaskTargetHoneypotStatusAvoided,
-					AutomaticAvoidanceApplied: applied,
-				}, nil
-			}
-		}
 		if decision.EndpointCorroborated {
-			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_corroborated_medium_categories")
+			input = corroboratedTargetHoneypotInput(input)
+			result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_corroborated_independent_evidence")
 			return targetHoneypotReportResult(result), avoidErr
 		}
+		s.skipFindingNotificationsForTargetHoneypot(taskID, input)
 		return agent.TargetHoneypotReportResult{Status: db.TaskTargetHoneypotStatusSuspected}, nil
 	}
+}
+
+// corroboratedTargetHoneypotInput records the control-plane conclusion, rather
+// than attributing the automatic stop-loss to either contributing observation.
+func corroboratedTargetHoneypotInput(input db.TaskTargetHoneypotInput) db.TaskTargetHoneypotInput {
+	input.IntentID = 0
+	input.Source = "aggregator"
+	input.Signal = "corroborated_behavior"
+	input.Confidence = "medium"
+	return input
 }
 
 func targetHoneypotReportResult(result *db.TaskTargetHoneypotIsolation) agent.TargetHoneypotReportResult {
@@ -107,7 +118,7 @@ func corroboratesTargetHoneypotSignal(previous *db.TaskTargetHoneypot, current d
 // into a task-local assessment only after exact intent-asset resolution. The
 // detector never contributes target body, headers or request content.
 func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHoneypotHTTPDetectionReporter {
-	reportSignal := s.targetHoneypotSignalReporter(task)
+	reportSignal := s.targetHoneypotSignalReporterWithSource(task, "detector", true)
 	if task == nil || reportSignal == nil {
 		return nil
 	}
@@ -184,18 +195,16 @@ func (s *Server) avoidTaskTargetHoneypot(task *Task, taskID int64, pg *db.DB, in
 		}); err != nil {
 			log.Printf("[honeypot-avoidance] task %d 写入规避审计事件失败: %v", taskID, err)
 		}
+		s.skipFindingNotificationsForTargetHoneypot(taskID, input)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := pg.SkipFindingNotificationsForTargetHoneypot(ctx, taskID, input.AssetID, input.Port, input.Scheme); err != nil {
-			log.Printf("[honeypot-avoidance] task %d 取消蜜罐漏洞通知失败: %v", taskID, err)
-		}
 		if _, err := pg.AddNotificationEvent(ctx, notify.EventTaskHoneypotDetected, 0, notify.Snapshot{
 			Kind:      notify.EventTaskHoneypotDetected,
 			TaskID:    taskID,
 			Name:      "已识别目标蜜罐并规避",
 			VulnClass: "目标蜜罐规避",
 			Severity:  "critical",
-			Summary:   "已停止对疑似蜜罐服务的后续访问，请在任务安全事件中复核。",
+			Summary:   "该服务端点已自动规避，后续漏洞通知与报告已抑制；处置记录见任务安全事件。",
 			AssetIDs:  []int64{input.AssetID},
 		}); err != nil {
 			log.Printf("[honeypot-avoidance] task %d 登记蜜罐通知失败: %v", taskID, err)
@@ -203,6 +212,17 @@ func (s *Server) avoidTaskTargetHoneypot(task *Task, taskID int64, pg *db.DB, in
 	}
 	task.Notify()
 	return result, nil
+}
+
+func (s *Server) skipFindingNotificationsForTargetHoneypot(taskID int64, input db.TaskTargetHoneypotInput) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := s.m.pg.SkipFindingNotificationsForTargetHoneypot(ctx, taskID, input.AssetID, input.Port, input.Scheme); err != nil {
+		log.Printf("[honeypot-avoidance] task %d 取消活动蜜罐端点漏洞通知失败: %v", taskID, err)
+	}
 }
 
 func (s *Server) avoidTaskTargetHoneypotAssetBehaviorCluster(task *Task, taskID int64, pg *db.DB, input db.TaskTargetHoneypotInput) (bool, bool, error) {
@@ -241,10 +261,10 @@ func (s *Server) avoidTaskTargetHoneypotAssetBehaviorCluster(task *Task, taskID 
 		if _, err := pg.AddNotificationEvent(ctx, notify.EventTaskHoneypotDetected, 0, notify.Snapshot{
 			Kind:      notify.EventTaskHoneypotDetected,
 			TaskID:    taskID,
-			Name:      "已识别多协议蜜罐并自动规避",
+			Name:      "已识别多服务蜜罐并自动规避",
 			VulnClass: "目标蜜罐规避",
 			Severity:  "critical",
-			Summary:   "同一任务范围内的主机在多个服务和协议上出现行为异常，系统已自动规避有异常证据的端点。",
+			Summary:   "同一任务范围内的主机在多个服务端点出现相互印证的行为异常，系统已自动规避有风险证据的端点，并抑制该主机的漏洞报告。",
 			AssetIDs:  assetIDs,
 		}); err != nil {
 			log.Printf("[honeypot-avoidance] task %d 登记跨服务蜜罐通知失败: %v", taskID, err)
@@ -319,7 +339,12 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	risks, total, err := pg.ListTaskTargetHoneypotsPage(taskID, assetIDs, offset, size)
+	search, err := taskCollectionSearch(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	risks, total, err := pg.ListTaskTargetHoneypotsSearchPage(taskID, assetIDs, offset, size, search)
 	if err != nil {
 		writeTaskTargetHoneypotError(w, err)
 		return

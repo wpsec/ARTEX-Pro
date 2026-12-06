@@ -43,6 +43,8 @@ scripts/deploy.sh config
 scripts/deploy.sh
 ```
 
+发布镜像必须先通过 `build.sh` 生成：该脚本会执行前端静态构建并以 `-tags embedui` 编译二进制。不要直接以普通 `go build ./cmd/artex` 产物构建发布容器；该二进制只适合搭配 Next.js 开发服务器，会使容器内的页面路由返回“前端未内嵌”。
+
 该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。四者位于固定控制网络：Supervisor 仅负责创建和回收任务 Runner，egress 是 Runner 唯一的目标访问出口；每个 Runner 另外使用独立内部网络，不能直接访问控制面。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
 
 本地直接运行后端时，需通过 `ARTEX_PG_DSN` 或 `config.json` 指向隔离数据库；不要将数据库凭据、LLM Key 或 Token 写入源码和文档。

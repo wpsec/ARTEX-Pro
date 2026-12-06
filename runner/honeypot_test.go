@@ -22,27 +22,27 @@ func TestDetectHTTPHoneypot(t *testing.T) {
 			confidence: "high",
 		},
 		{
-			name:       "双重印证的已知蜜罐产品自动规避",
+			name:       "产品头部与页面重复仍只是低置信规则线索",
 			header:     http.Header{"Server": []string{"HFish/0.5"}},
 			body:       "HFish interaction service",
-			confidence: "high",
+			confidence: "low",
 		},
 		{
-			name:       "专用响应头和页面指纹自动规避",
+			name:       "产品响应头和页面线索仍只是低置信规则线索",
 			header:     http.Header{"X-HFish": []string{"enabled"}},
 			body:       "HFish interaction service",
-			confidence: "high",
+			confidence: "low",
 		},
 		{
-			name:       "仅页面自标识仍须复核",
+			name:       "仅页面自标识为低置信规则线索",
 			body:       "OpenCanary honeypot service",
-			confidence: "medium",
+			confidence: "low",
 		},
 		{
-			name:       "孤立产品横幅仅供复核",
+			name:       "孤立产品横幅仅作为低置信复核线索",
 			header:     http.Header{"Server": []string{"HFish/0.5"}},
 			body:       "service unavailable",
-			confidence: "medium",
+			confidence: "low",
 		},
 		{
 			name:   "关闭声明不触发",
@@ -81,20 +81,20 @@ func TestDetectHTTPHoneypot(t *testing.T) {
 
 func TestDetectHTTPHoneypotKeepsSingleProductSignalReviewable(t *testing.T) {
 	got := detectHTTPHoneypot(http.Header{"Server": []string{"OpenCanary"}}, []byte("service unavailable"))
-	if got == nil || got.Signal != "deception_fingerprint" || got.Confidence != "medium" {
-		t.Fatalf("signal=%+v, want deception_fingerprint/medium", got)
+	if got == nil || got.Signal != "deception_fingerprint" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want deception_fingerprint/low", got)
 	}
 
 	got = detectHTTPHoneypot(
 		http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
 		[]byte(`<a href="/debug/model.joblib">OpenCanary artifact</a>`),
 	)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "high" {
-		t.Fatalf("signal=%+v, want interaction_trap/high", got)
+	if got == nil || got.Signal != "deception_fingerprint" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want deception_fingerprint/low", got)
 	}
 }
 
-func TestDetectHTTPHoneypotSignalsRetainCorroboratingEvidence(t *testing.T) {
+func TestDetectHTTPHoneypotSignalsCountOneObservationPerResponse(t *testing.T) {
 	header := http.Header{
 		"Content-Type":  {"text/html; charset=utf-8"},
 		"Server":        {"JSP3/2.0.14"},
@@ -103,14 +103,13 @@ func TestDetectHTTPHoneypotSignalsRetainCorroboratingEvidence(t *testing.T) {
 		"Content-Md5":   {"invalid-digest"},
 	}
 	signals := DetectHTTPHoneypotSignalsForURL("https://target.example.test/", header, []byte("<title>Apache Tomcat/8.5.15</title>"))
-	if len(signals) != 2 || signals[0] != (HoneypotSignal{Signal: "deception_fingerprint", Confidence: "medium"}) ||
-		signals[1] != (HoneypotSignal{Signal: "inconsistent_service", Confidence: "medium"}) {
-		t.Fatalf("signals=%+v, want product fingerprint and inconsistent service", signals)
+	if len(signals) != 1 || signals[0] != (HoneypotSignal{Signal: "inconsistent_service", Confidence: "low"}) {
+		t.Fatalf("signals=%+v, want one review-only inconsistent-service observation", signals)
 	}
 
 	assetSignal := detectHTTPHoneypot(http.Header{"Content-Type": {"text/html"}}, []byte(`<img src="/assets/w-logo-blue.png?ver=1">`))
-	if assetSignal == nil || *assetSignal != (HoneypotSignal{Signal: "interaction_trap", Confidence: "medium"}) {
-		t.Fatalf("HFish static asset signal=%+v", assetSignal)
+	if assetSignal != nil {
+		t.Fatalf("external HFish static asset rule must not be embedded: %+v", assetSignal)
 	}
 }
 
@@ -119,8 +118,8 @@ func TestDetectHTTPHoneypotReportsSerializedArtifactsForReview(t *testing.T) {
 		http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
 		[]byte(`<a href="/debug/celery_result.pickle">download</a>`),
 	)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
-		t.Fatalf("signal=%+v, want interaction_trap/medium", got)
+	if got == nil || got.Signal != "deception_fingerprint" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want deception_fingerprint/low", got)
 	}
 
 	got = detectHTTPHoneypot(
@@ -139,7 +138,7 @@ func TestDetectHTTPHoneypotReportsQualifiedInteractionEndpointsForReview(t *test
 		`<a href="https://canarytoken.org/track">open</a>`,
 	} {
 		got := detectHTTPHoneypot(http.Header{"Content-Type": []string{"text/html"}}, []byte(body))
-		if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
+		if got == nil || got.Signal != "deception_fingerprint" || got.Confidence != "low" {
 			t.Fatalf("qualified interaction endpoint signal=%+v", got)
 		}
 	}
@@ -156,8 +155,8 @@ func TestDetectHTTPHoneypotForURLFindsExecutablePickleLureWithoutExecutingIt(t *
 	header := http.Header{"Content-Type": []string{"application/octet-stream"}}
 	body := []byte("\x80\x04cbuiltins\nexec\n.")
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
-		t.Fatalf("signal=%+v, want interaction_trap/medium for a global reference without invocation", got)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want review-only interaction_trap/low for a global reference without invocation", got)
 	}
 	if got := DetectHTTPHoneypotForURL("http://target.example.test/download.bin", header, body); got != nil {
 		t.Fatalf("executable pickle marker outside a serialized artifact path triggered: %+v", got)
@@ -178,8 +177,8 @@ func TestDetectHTTPHoneypotForURLReportsMemoizedStackGlobalForReview(t *testing.
 		0x8c, 0x04, 'e', 'x', 'e', 'c', 0x94, 0x93, 0x94, '.',
 	}
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
-		t.Fatalf("signal=%+v, want interaction_trap/medium for a global reference without invocation", got)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want review-only interaction_trap/low for a global reference without invocation", got)
 	}
 }
 
@@ -206,8 +205,8 @@ func TestDetectHTTPHoneypotForURLDoesNotMarkUnrelatedReduceAsExecInvocation(t *t
 	// operator.neg is reduced; the earlier exec reference remains unused.
 	body := []byte("cbuiltins\nexec\ncoperator\nneg\n(I1\ntR.")
 	got := DetectHTTPHoneypotForURL("http://target.example.test/debug/result.pickle", header, body)
-	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "medium" {
-		t.Fatalf("signal=%+v, want interaction_trap/medium for an unused executable global", got)
+	if got == nil || got.Signal != "interaction_trap" || got.Confidence != "low" {
+		t.Fatalf("signal=%+v, want review-only interaction_trap/low for an unused executable global", got)
 	}
 }
 
@@ -241,8 +240,8 @@ func TestDetectHTTPHoneypotForURLIgnoresExecutableGlobalTextInsidePickleStrings(
 	}
 
 	protocolZeroGlobal := []byte("cbuiltins\nexec\n.")
-	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, protocolZeroGlobal); got == nil || got.Confidence != "medium" {
-		t.Fatalf("protocol-zero GLOBAL without invocation should be medium: %+v", got)
+	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, protocolZeroGlobal); got == nil || got.Confidence != "low" {
+		t.Fatalf("protocol-zero GLOBAL without invocation should stay review-only: %+v", got)
 	}
 	protocolZeroInvocation := []byte("cbuiltins\nexec\n(S'pass'\ntR.")
 	if got := DetectHTTPHoneypotForURL("http://target.example.test/debug/celery_result.pickle", header, protocolZeroInvocation); got == nil || got.Confidence != "high" {
@@ -363,7 +362,7 @@ func TestDetectHTTPHoneypotReportsInconsistentServicesForReview(t *testing.T) {
 				}
 				return
 			}
-			if got == nil || got.Signal != "inconsistent_service" || got.Confidence != "medium" {
+			if got == nil || got.Signal != "inconsistent_service" || got.Confidence != "low" {
 				t.Fatalf("classification=%+v", got)
 			}
 		})

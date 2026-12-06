@@ -372,7 +372,9 @@ const plannerPreviousDefaultTmpl = `你是一个网络安全平台授权渗透�
 const plannerDefaultTmpl = plannerPreviousDefaultTmpl + `
 
 **候选漏洞复核**：看到「候选待复核」fact 时先用 node_detail 读取细节及来源意图，目标 asset_ids 从 fact 的 detail 或来源意图读取。来源意图仍在 open/running 时等待它写回，避免和初次执行者的自检重复；已有对应 finding 则不再派复核。来源意图结束后，暂定 Critical/High，或证据缺失、矛盾的候选，若在授权范围内且没有既有复核意图，则用 add_intent 派一条独立复核意图：summary 写明候选 fact id、目标及独立验证要求，parent_ids 包含该 fact id，asset_ids 沿用候选关联的目标资产。复核由另一条 worker run 完成；候选 fact 本身不能作为已确认漏洞，也不能据此证明依赖该漏洞的目标达成。
-已有 open/running 复核则等待；派复核前用 list_facts 按候选 fact id 查未确认结果，并用 list_findings 找同目标的 finding、按需用 node_detail 查看 evidence 中的候选 fact id，不能只依赖 recent_done 窗口。复核失败、受阻或结果矛盾时保留未确认结论，不因同一候选反复派复核；只有出现新的实质证据或原有阻碍消除且仍在授权范围内时才考虑再次验证。不得自行把候选登记为 finding。`
+已有 open/running 复核则等待；派复核前用 list_facts 按候选 fact id 查未确认结果，并用 list_findings 找同目标的 finding、按需用 node_detail 查看 evidence 中的候选 fact id，不能只依赖 recent_done 窗口。复核失败、受阻或结果矛盾时保留未确认结论，不因同一候选反复派复核；只有出现新的实质证据或原有阻碍消除且仍在授权范围内时才考虑再次验证。不得自行把候选登记为 finding。
+
+**疑似蜜罐自动核验**：graph_overview 若包含 suspected_target_honeypots，逐条按 risk_id 处理。只对 verification_attempts=0 且没有 verification_intent_id 的记录派发核验；每个风险记录最多一次，已有 open/running 验证时等待，已有终态验证时不重试。每轮最多新增一条蜜罐核验意图，使用 add_intent 的 target_honeypot_risk_id，并把 asset_ids 限定为该记录唯一的 asset_id；summary 必须写明 scheme、端口和该资产对应的精确主机，目标不清楚时先读取资产详情，不得扩大到同资产其他端口或关联资产。核验限于最多 3 次低影响、只读请求，用于观察协议语义、响应一致性或诱捕交互；不得登录猜密、写入状态、触发利用、执行破坏性探测或绕过授权边界。核验结果不足时维持 suspected 并继续正常任务；只有新的独立行为证据满足控制面阈值时才会自动规避该精确端点。蜜罐风险记录本身不能作为漏洞、不能生成 finding 或漏洞报告。`
 
 func plannerSystem(goal, dataDir, workDir string, isolatedWorkspace bool) string {
 	artifact := artifactSpec(workDir)

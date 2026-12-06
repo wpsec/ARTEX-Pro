@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -10,6 +11,62 @@ import (
 )
 
 const cyberspaceAuthorizationReason = "红队专项创建时确认的授权范围"
+
+var ErrTaskCyberspaceAuthorizationUnavailable = errors.New("任务不存在或不再允许确认红队专项授权")
+
+// TaskCyberspaceAuthorizationConfirmation records the immutable authorization
+// snapshot result. Existing snapshots are intentionally left unchanged.
+type TaskCyberspaceAuthorizationConfirmation struct {
+	AlreadyConfirmed bool
+	ScopeCount       int
+}
+
+// ConfirmTaskCyberspaceAuthorization adds a missing immutable authorization
+// snapshot after an operator explicitly re-confirms the precise scope. It does
+// not derive authorization from the mutable task_scope table, so adding a
+// regular task scope can never unlock red-team egress.
+func (d *DB) ConfirmTaskCyberspaceAuthorization(ctx context.Context, taskID int64, scopes []string) (TaskCyberspaceAuthorizationConfirmation, error) {
+	if d == nil || d.DB == nil || taskID <= 0 {
+		return TaskCyberspaceAuthorizationConfirmation{}, ErrTaskCyberspaceAuthorizationUnavailable
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var lockedID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM tasks
+		WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL FOR UPDATE`, taskID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return TaskCyberspaceAuthorizationConfirmation{}, ErrTaskCyberspaceAuthorizationUnavailable
+		}
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	var existing int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_redteam_authorization_scopes WHERE task_id=$1`, taskID).Scan(&existing); err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	if existing > 0 {
+		if err := tx.Commit(); err != nil {
+			return TaskCyberspaceAuthorizationConfirmation{}, err
+		}
+		return TaskCyberspaceAuthorizationConfirmation{AlreadyConfirmed: true, ScopeCount: existing}, nil
+	}
+	if err := insertTaskCyberspaceAuthorizationScopes(tx, d, taskID, scopes); err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_redteam_authorization_scopes WHERE task_id=$1`, taskID).Scan(&count); err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	if count == 0 {
+		return TaskCyberspaceAuthorizationConfirmation{}, errors.New("红队专项授权确认未生成范围快照")
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskCyberspaceAuthorizationConfirmation{}, err
+	}
+	return TaskCyberspaceAuthorizationConfirmation{ScopeCount: count}, nil
+}
 
 func (d *DB) TaskCyberspaceAuthorizationMatch(ctx context.Context, taskID int64, asset string) (bool, string, error) {
 	if taskID <= 0 || strings.TrimSpace(asset) == "" {

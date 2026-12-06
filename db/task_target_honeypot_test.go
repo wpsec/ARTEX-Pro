@@ -14,6 +14,16 @@ func TestNormalizeTaskTargetHoneypotInput(t *testing.T) {
 		t.Fatalf("unexpected normalized input: %#v", valid)
 	}
 	if _, err := normalizeTaskTargetHoneypotInput(TaskTargetHoneypotInput{
+		TaskID: 1, AssetID: 2, Port: 8443, Scheme: "https", Source: "worker", Signal: "interaction_trap", Confidence: "medium",
+	}); err != nil {
+		t.Fatalf("normalize Worker source: %v", err)
+	}
+	if _, err := normalizeTaskTargetHoneypotInput(TaskTargetHoneypotInput{
+		TaskID: 1, AssetID: 2, Port: 8443, Scheme: "https", Source: "aggregator", Signal: "corroborated_behavior", Confidence: "medium",
+	}); err != nil {
+		t.Fatalf("normalize aggregated conclusion: %v", err)
+	}
+	if _, err := normalizeTaskTargetHoneypotInput(TaskTargetHoneypotInput{
 		TaskID: 1, AssetID: 2, Port: 65536, Source: "operator", Signal: "interaction_trap", Confidence: "high",
 	}); err == nil {
 		t.Fatal("port outside the valid range must be rejected")

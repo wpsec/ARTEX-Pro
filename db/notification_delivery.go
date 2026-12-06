@@ -132,7 +132,7 @@ JOIN notification_events e ON e.id = dd.event_id
 LEFT JOIN findings f ON f.id = e.finding_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
   AND c.enabled AND c.mode = $4
-	  AND (f.id IS NULL OR ` + findingTargetHoneypotNotAvoidedSQL + `)
+		  AND (f.id IS NULL OR ` + findingTargetHoneypotNotSuppressedSQL + `)
 ORDER BY dd.next_attempt_at, dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $5`,
@@ -226,7 +226,7 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
   LEFT JOIN findings f ON f.id = e.finding_id
   WHERE d.channel_id = $1 AND d.state IN ($2,$3) AND c.enabled
 		  AND e.kind NOT IN ('task_llm_error','task_honeypot_detected')
-		  AND (f.id IS NULL OR `+findingTargetHoneypotNotAvoidedSQL+`)
+			  AND (f.id IS NULL OR `+findingTargetHoneypotNotSuppressedSQL+`)
   GROUP BY d.channel_id
   HAVING min(d.created_at) <= now() - make_interval(secs => $4)
 )`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds())).Scan(&due)
@@ -265,7 +265,7 @@ JOIN notification_events e ON e.id = dd.event_id
 LEFT JOIN findings f ON f.id = e.finding_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now() AND c.enabled
 	  AND e.kind NOT IN ('task_llm_error','task_honeypot_detected')
-	  AND (f.id IS NULL OR ` + findingTargetHoneypotNotAvoidedSQL + `)
+		  AND (f.id IS NULL OR ` + findingTargetHoneypotNotSuppressedSQL + `)
 ORDER BY dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $4`,
@@ -430,7 +430,7 @@ SET state=$2, attempts=0, next_attempt_at=now(), last_error=''
 		JOIN findings finding ON finding.id=event.finding_id
 		JOIN exploration_nodes node ON node.id=finding.node_id
 		JOIN task_target_honeypots risk ON risk.task_id=finding.task_id
-			AND risk.status IN ('avoided','isolated')
+			AND risk.status IN ('suspected','avoided','isolated')
 			AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
 			AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
 			AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
@@ -440,7 +440,7 @@ SET state=$2, attempts=0, next_attempt_at=now(), last_error=''
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("投递 %d 不存在、当前状态不允许重发或目标已标记为蜜罐", id)
+		return fmt.Errorf("投递 %d 不存在、当前状态不允许重发或目标存在未解除的蜜罐风险", id)
 	}
 	return nil
 }

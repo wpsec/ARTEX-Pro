@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+// HTTP and HTTPS are not independent behavior classes, so corroboration relies
+// on distinct service ports and signal categories instead of protocol count.
 const (
 	TaskTargetHoneypotStatusSuspected = "suspected"
 	TaskTargetHoneypotStatusAvoided   = "avoided"
@@ -82,16 +84,16 @@ const (
 	minTargetHoneypotClusterEndpoints = 3
 	minTargetHoneypotClusterPorts     = 3
 	minTargetHoneypotClusterSignals   = 2
-	minTargetHoneypotClusterProtocols = 2
+	minTargetHoneypotHighTrapPorts    = 2
 )
 
 func validTargetHoneypotSource(value string) bool {
-	return value == "operator" || value == "detector"
+	return value == "operator" || value == "detector" || value == "worker" || value == "aggregator"
 }
 
 func validTargetHoneypotSignal(value string) bool {
 	switch value {
-	case "operator_review", "deception_fingerprint", "interaction_trap", "inconsistent_service":
+	case "operator_review", "deception_fingerprint", "interaction_trap", "inconsistent_service", "corroborated_behavior":
 		return true
 	default:
 		return false
@@ -187,6 +189,12 @@ func (d *DB) ListTaskTargetHoneypots(taskID int64) ([]*TaskTargetHoneypot, error
 // ListTaskTargetHoneypotsPage returns one task-local risk page. assetIDs, when
 // present, narrows the page to assets already visible in a task-scoped view.
 func (d *DB) ListTaskTargetHoneypotsPage(taskID int64, assetIDs []int64, offset, limit int) ([]*TaskTargetHoneypot, int64, error) {
+	return d.ListTaskTargetHoneypotsSearchPage(taskID, assetIDs, offset, limit, "")
+}
+
+// ListTaskTargetHoneypotsSearchPage filters before pagination so search totals
+// describe the full task collection rather than the loaded page.
+func (d *DB) ListTaskTargetHoneypotsSearchPage(taskID int64, assetIDs []int64, offset, limit int, search string) ([]*TaskTargetHoneypot, int64, error) {
 	if taskID <= 0 {
 		return nil, 0, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
 	}
@@ -204,10 +212,67 @@ func (d *DB) ListTaskTargetHoneypotsPage(taskID int64, assetIDs []int64, offset,
 			return nil, 0, fmt.Errorf("%w: asset id must be positive", ErrTaskTargetHoneypotInvalid)
 		}
 	}
-	where, args := "task_id=$1", []any{taskID}
+	where, args := "task_target_honeypots.task_id=$1", []any{taskID}
 	if len(assetIDs) > 0 {
-		where += " AND asset_id = ANY($2)"
+		where += " AND task_target_honeypots.asset_id = ANY($2)"
 		args = append(args, assetIDs)
+	}
+	search = strings.TrimSpace(search)
+	if search != "" {
+		args = append(args, search)
+		searchArg := fmt.Sprintf("$%d", len(args))
+		where += fmt.Sprintf(` AND (
+			strpos(lower(task_target_honeypots.source), lower(%[1]s)) > 0 OR
+			strpos(lower(CASE task_target_honeypots.source
+				WHEN 'operator' THEN '操作员登记'
+				WHEN 'detector' THEN '行为检测器'
+				WHEN 'worker' THEN 'worker 线索'
+				WHEN 'aggregator' THEN '行为证据聚合'
+				ELSE ''
+			END), lower(%[1]s)) > 0 OR
+			strpos(lower(task_target_honeypots.signal), lower(%[1]s)) > 0 OR
+			strpos(lower(CASE task_target_honeypots.signal
+				WHEN 'operator_review' THEN '操作员复核'
+				WHEN 'deception_fingerprint' THEN '诱饵指纹'
+				WHEN 'interaction_trap' THEN '交互陷阱'
+				WHEN 'inconsistent_service' THEN '服务行为不一致'
+				WHEN 'corroborated_behavior' THEN '独立行为证据已收敛'
+				ELSE ''
+			END), lower(%[1]s)) > 0 OR
+			strpos(lower(task_target_honeypots.confidence), lower(%[1]s)) > 0 OR
+			strpos(lower(CASE task_target_honeypots.confidence
+				WHEN 'low' THEN '低'
+				WHEN 'medium' THEN '中'
+				WHEN 'high' THEN '高'
+				ELSE ''
+			END), lower(%[1]s)) > 0 OR
+			strpos(lower(task_target_honeypots.status), lower(%[1]s)) > 0 OR
+			strpos(lower(CASE
+				WHEN task_target_honeypots.status='suspected' THEN '可疑'
+				WHEN task_target_honeypots.status='avoided' AND task_target_honeypots.source<>'operator' THEN '自动规避'
+				WHEN task_target_honeypots.status='avoided' THEN '已规避'
+				WHEN task_target_honeypots.status='isolated' THEN '已隔离'
+				WHEN task_target_honeypots.status='resolved' THEN '已解除'
+				ELSE ''
+			END), lower(%[1]s)) > 0 OR
+			strpos(lower(task_target_honeypots.target_scheme), lower(%[1]s)) > 0 OR
+			strpos(task_target_honeypots.asset_id::text, %[1]s) > 0 OR
+			strpos(COALESCE(task_target_honeypots.target_port::text, ''), %[1]s) > 0 OR
+			strpos(COALESCE(task_target_honeypots.intent_id::text, ''), %[1]s) > 0 OR
+			EXISTS (
+				SELECT 1 FROM assets asset
+				WHERE asset.id=task_target_honeypots.asset_id AND $1=ANY(asset.task_ids)
+				  AND (
+					strpos(lower(COALESCE(asset.url,'')), lower(%[1]s)) > 0 OR
+					strpos(lower(COALESCE(asset.domain,'')), lower(%[1]s)) > 0 OR
+					strpos(lower(COALESCE(asset.ip,'')), lower(%[1]s)) > 0 OR
+					strpos(lower(COALESCE(asset.root_domain,'')), lower(%[1]s)) > 0 OR
+					strpos(lower(COALESCE(asset.app_name,'')), lower(%[1]s)) > 0 OR
+					strpos(lower(COALESCE(asset.bundle_id,'')), lower(%[1]s)) > 0 OR
+					strpos(lower(COALESCE(asset.service_name,'')), lower(%[1]s)) > 0
+				  )
+			)
+		)`, searchArg)
 	}
 	var total int64
 	if err := d.QueryRow("SELECT COUNT(*) FROM task_target_honeypots WHERE "+where, args...).Scan(&total); err != nil {
@@ -253,8 +318,8 @@ func (d *DB) RecordTaskTargetHoneypot(input TaskTargetHoneypotInput) (*TaskTarge
 }
 
 // RecordTaskTargetHoneypotWithCorroboration serializes evaluation of one exact
-// endpoint so concurrent detector results cannot miss corroborating medium
-// signal categories already waiting to be recorded.
+// endpoint so concurrent reports cannot miss a medium behavioral observation
+// corroborated by a distinct detector observation.
 func (d *DB) RecordTaskTargetHoneypotWithCorroboration(input TaskTargetHoneypotInput) (bool, error) {
 	decision, err := d.RecordTaskTargetHoneypotWithDecision(input)
 	return decision.EndpointCorroborated, err
@@ -351,15 +416,20 @@ func targetHoneypotAssetHostKey(assetURL, domain, ip string) string {
 	return normalizeHoneypotTargetHost(ip)
 }
 
-func taskTargetHoneypotAssetClusterCorroborated(tx *sql.Tx, taskID int64, hostKey string) (bool, error) {
-	rows, err := tx.Query(`
-		SELECT risk.asset_id, risk.signal, risk.target_port, risk.target_scheme,
+func taskTargetHoneypotAssetClusterCorroborated(queryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, taskID int64, hostKey string) (bool, error) {
+	rows, err := queryer.Query(`
+		SELECT risk.asset_id, risk.signal, risk.confidence, risk.target_port, risk.target_scheme,
 		       COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
 		FROM task_target_honeypots risk
-		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
-		WHERE risk.task_id=$1 AND risk.source='detector' AND risk.confidence='medium'
-		  AND risk.status IN ('suspected','avoided') AND risk.target_port IS NOT NULL`, taskID)
+		WHERE risk.task_id=$1 AND risk.source='detector' AND risk.target_port IS NOT NULL
+		  AND (
+			(risk.confidence='medium' AND risk.status IN ('suspected','avoided')) OR
+			(risk.confidence='high' AND risk.signal='interaction_trap' AND risk.status IN ('suspected','avoided','isolated'))
+		  )`, taskID)
 	if err != nil {
 		return false, err
 	}
@@ -368,12 +438,12 @@ func taskTargetHoneypotAssetClusterCorroborated(tx *sql.Tx, taskID int64, hostKe
 	endpoints := make(map[string]struct{})
 	ports := make(map[int]struct{})
 	signals := make(map[string]struct{})
-	protocols := make(map[string]struct{})
+	highInteractionTrapPorts := make(map[int]struct{})
 	for rows.Next() {
 		var assetID int64
-		var signal, scheme, assetURL, domain, ip string
+		var signal, confidence, scheme, assetURL, domain, ip string
 		var port int
-		if err := rows.Scan(&assetID, &signal, &port, &scheme, &assetURL, &domain, &ip); err != nil {
+		if err := rows.Scan(&assetID, &signal, &confidence, &port, &scheme, &assetURL, &domain, &ip); err != nil {
 			return false, err
 		}
 		rowHostKey := targetHoneypotAssetHostKey(assetURL, domain, ip)
@@ -383,37 +453,44 @@ func taskTargetHoneypotAssetClusterCorroborated(tx *sql.Tx, taskID int64, hostKe
 		if rowHostKey != hostKey {
 			continue
 		}
+		if confidence == "high" && signal == "interaction_trap" {
+			highInteractionTrapPorts[port] = struct{}{}
+			continue
+		}
 		endpoints[fmt.Sprintf("%d:%s", port, scheme)] = struct{}{}
 		ports[port] = struct{}{}
 		signals[signal] = struct{}{}
-		if scheme == "http" || scheme == "https" {
-			scheme = "http"
-		}
-		protocols[scheme] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	return len(endpoints) >= minTargetHoneypotClusterEndpoints &&
+	mediumClusterCorroborated := len(endpoints) >= minTargetHoneypotClusterEndpoints &&
 		len(ports) >= minTargetHoneypotClusterPorts &&
-		len(signals) >= minTargetHoneypotClusterSignals &&
-		len(protocols) >= minTargetHoneypotClusterProtocols, nil
+		len(signals) >= minTargetHoneypotClusterSignals
+	return mediumClusterCorroborated || len(highInteractionTrapPorts) >= minTargetHoneypotHighTrapPorts, nil
 }
 
 // CorroboratesTaskTargetHoneypotSignal accepts only a product fingerprint paired
-// with a different trap or service inconsistency category on the same endpoint.
-// Repeated metadata anomalies and trap-plus-anomaly pairs remain suspected
-// without triggering this endpoint-level automatic rule.
+// with a different signal category from the detector on the same endpoint. A
+// single static response never produces automatic containment: the Worker must
+// independently report medium behavioral evidence for another category.
 func CorroboratesTaskTargetHoneypotSignal(previous *TaskTargetHoneypot, current TaskTargetHoneypotInput) bool {
 	if previous == nil || previous.Port == nil || previous.Status != TaskTargetHoneypotStatusSuspected ||
-		previous.Confidence != "medium" || current.Source != "detector" || current.Confidence != "medium" {
+		previous.Source == current.Source || previous.Signal == current.Signal {
+		return false
+	}
+	if !((previous.Source == "detector" && current.Source == "worker") ||
+		(previous.Source == "worker" && current.Source == "detector")) {
+		return false
+	}
+	if previous.IntentID == nil || *previous.IntentID <= 0 || current.IntentID <= 0 || *previous.IntentID == current.IntentID {
 		return false
 	}
 	if previous.AssetID != current.AssetID || *previous.Port != current.Port || previous.Scheme != current.Scheme {
 		return false
 	}
-	return (previous.Signal == "deception_fingerprint" && (current.Signal == "interaction_trap" || current.Signal == "inconsistent_service")) ||
-		(current.Signal == "deception_fingerprint" && (previous.Signal == "interaction_trap" || previous.Signal == "inconsistent_service"))
+	return (previous.Confidence == "low" && current.Confidence == "medium") ||
+		(previous.Confidence == "medium" && current.Confidence == "low")
 }
 
 func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTargetHoneypotInput) (*TaskTargetHoneypot, error) {
@@ -431,13 +508,17 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 	  ))
 		ON CONFLICT (task_id, asset_id, target_port, target_scheme) DO UPDATE
 	SET intent_id=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
+		                       OR (task_target_honeypots.status='suspected' AND task_target_honeypots.source='detector' AND EXCLUDED.source='worker')
 	                       THEN task_target_honeypots.intent_id
 	                       ELSE COALESCE(EXCLUDED.intent_id, task_target_honeypots.intent_id) END,
 	    source=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
+		                  OR (task_target_honeypots.status='suspected' AND task_target_honeypots.source='detector' AND EXCLUDED.source='worker')
 	                  THEN task_target_honeypots.source ELSE EXCLUDED.source END,
 	    signal=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
+		                  OR (task_target_honeypots.status='suspected' AND task_target_honeypots.source='detector' AND EXCLUDED.source='worker')
 	                  THEN task_target_honeypots.signal ELSE EXCLUDED.signal END,
 	    confidence=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
+		                      OR (task_target_honeypots.status='suspected' AND task_target_honeypots.source='detector' AND EXCLUDED.source='worker')
 	                      THEN task_target_honeypots.confidence ELSE EXCLUDED.confidence END,
 	    status=CASE WHEN task_target_honeypots.status='resolved' THEN 'suspected' ELSE task_target_honeypots.status END,
 	    block_rule_id=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.block_rule_id END,

@@ -90,7 +90,7 @@ WHERE f.node_id IS NOT NULL
 	  AND ($1::bigint = 0 OR t.id = $1)
 	  AND t.paused=true
 	  AND ($2::boolean = false OR t.run_window IS NOT NULL)
-	  AND `+findingTargetHoneypotNotAvoidedSQL+`
+		  AND `+findingTargetHoneypotNotSuppressedSQL+`
 	  AND (
 	      NULLIF(btrim(COALESCE(f.report,'')), '') IS NULL
 	      OR f.report_evidence_version IS DISTINCT FROM f.evidence_version
@@ -174,7 +174,7 @@ func (d *DB) claimFindingReportRecoveries(ctx context.Context, taskID int64, sch
 
 	if _, err := tx.ExecContext(ctx, `
 	UPDATE finding_report_recoveries recovery
-	SET state='complete',next_attempt_at=now(),last_error='目标端点已规避，不生成报告'
+		SET state='complete',next_attempt_at=now(),last_error='目标端点存在未解除的蜜罐风险，不生成报告'
 	FROM findings f
 	JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
 	WHERE recovery.finding_id=f.id
@@ -182,9 +182,9 @@ func (d *DB) claimFindingReportRecoveries(ctx context.Context, taskID int64, sch
 	  AND ($1::bigint = 0 OR recovery.task_id=$1)
 	  AND t.paused=true
 	  AND ($2::boolean = false OR t.run_window IS NOT NULL)
-	  AND `+findingTargetHoneypotAvoidedSQL+`
+		  AND `+findingTargetHoneypotSuppressedSQL+`
 	  AND recovery.state<>'complete'`, taskID, scheduledOnly); err != nil {
-		return nil, fmt.Errorf("complete avoided target reports: %w", err)
+		return nil, fmt.Errorf("complete suppressed target reports: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -232,7 +232,7 @@ WHERE recovery.state IN ('pending','running')
 	  AND ($2::bigint = 0 OR t.id=$2)
 		  AND t.paused=true
 	  AND ($3::boolean = false OR t.run_window IS NOT NULL)
-	  AND `+findingTargetHoneypotNotAvoidedSQL+`
+		  AND `+findingTargetHoneypotNotSuppressedSQL+`
 ORDER BY recovery.next_attempt_at,recovery.finding_id
 FOR UPDATE SKIP LOCKED
 LIMIT $4`, FindingReportRecoveryMaxAttempts, taskID, scheduledOnly, limit)
@@ -331,13 +331,13 @@ WHERE recovery.finding_id=$1
 	if state != findingReportRecoveryRunning || attempts != recovery.Attempts || jobEvidence != recovery.EvidenceVersion {
 		return FindingReportRecoveryOutcome{State: state, Ignored: true}, tx.Commit()
 	}
-	avoided, err := findingTargetHoneypotAvoided(tx, recovery.FindingID)
+	suppressed, err := findingTargetHoneypotSuppressed(tx, recovery.FindingID)
 	if err != nil {
 		return FindingReportRecoveryOutcome{}, err
 	}
-	if avoided {
+	if suppressed {
 		if _, err := tx.ExecContext(ctx, `UPDATE finding_report_recoveries
-			SET state='complete',next_attempt_at=now(),last_error='目标端点已规避，不生成报告' WHERE finding_id=$1`, recovery.FindingID); err != nil {
+				SET state='complete',next_attempt_at=now(),last_error='目标端点存在未解除的蜜罐风险，不生成报告' WHERE finding_id=$1`, recovery.FindingID); err != nil {
 			return FindingReportRecoveryOutcome{}, err
 		}
 		if err := tx.Commit(); err != nil {

@@ -10,21 +10,36 @@ import (
 
 func TestCorroboratesTargetHoneypotSignal(t *testing.T) {
 	port := 443
+	baselineIntentID := int64(10)
 	baseline := &db.TaskTargetHoneypot{
-		AssetID: 91, Port: &port, Scheme: "https", Signal: "deception_fingerprint",
-		Confidence: "medium", Status: db.TaskTargetHoneypotStatusSuspected,
+		AssetID: 91, Port: &port, Scheme: "https", IntentID: &baselineIntentID, Source: "detector", Signal: "deception_fingerprint",
+		Confidence: "low", Status: db.TaskTargetHoneypotStatusSuspected,
 	}
 	valid := db.TaskTargetHoneypotInput{
-		AssetID: 91, Port: 443, Scheme: "https", Source: "detector",
+		AssetID: 91, Port: 443, Scheme: "https", IntentID: 11, Source: "worker",
 		Signal: "interaction_trap", Confidence: "medium",
 	}
 	if !corroboratesTargetHoneypotSignal(baseline, valid) {
-		t.Fatal("distinct medium signal categories on the same endpoint must corroborate")
+		t.Fatal("independent detector and Worker evidence must corroborate")
 	}
 	inconsistent := valid
 	inconsistent.Signal = "inconsistent_service"
 	if !corroboratesTargetHoneypotSignal(baseline, inconsistent) {
-		t.Fatal("product fingerprint plus inconsistent service must corroborate")
+		t.Fatal("distinct Worker behavior category must corroborate a detector clue")
+	}
+	workerPrevious := *baseline
+	workerPrevious.Source = "worker"
+	workerPrevious.Confidence = "medium"
+	workerPrevious.Signal = "interaction_trap"
+	workerIntentID := int64(10)
+	workerPrevious.IntentID = &workerIntentID
+	sameIntentID := int64(11)
+	workerCurrent := db.TaskTargetHoneypotInput{
+		AssetID: 91, Port: 443, Scheme: "https", IntentID: 11, Source: "detector",
+		Signal: "deception_fingerprint", Confidence: "low",
+	}
+	if !corroboratesTargetHoneypotSignal(&workerPrevious, workerCurrent) {
+		t.Fatal("evidence order must not affect corroboration")
 	}
 
 	tests := []struct {
@@ -32,11 +47,15 @@ func TestCorroboratesTargetHoneypotSignal(t *testing.T) {
 		previous *db.TaskTargetHoneypot
 		current  db.TaskTargetHoneypotInput
 	}{
-		{"repeated signal", baseline, db.TaskTargetHoneypotInput{AssetID: 91, Port: 443, Scheme: "https", Source: "detector", Signal: "deception_fingerprint", Confidence: "medium"}},
-		{"different endpoint", baseline, db.TaskTargetHoneypotInput{AssetID: 91, Port: 8443, Scheme: "https", Source: "detector", Signal: "interaction_trap", Confidence: "medium"}},
-		{"inconsistent metadata alone", &db.TaskTargetHoneypot{AssetID: 91, Port: &port, Scheme: "https", Signal: "inconsistent_service", Confidence: "medium", Status: db.TaskTargetHoneypotStatusSuspected}, valid},
+		{"repeated signal", baseline, db.TaskTargetHoneypotInput{AssetID: 91, Port: 443, Scheme: "https", IntentID: 11, Source: "worker", Signal: "deception_fingerprint", Confidence: "medium"}},
+		{"different endpoint", baseline, db.TaskTargetHoneypotInput{AssetID: 91, Port: 8443, Scheme: "https", IntentID: 11, Source: "worker", Signal: "interaction_trap", Confidence: "medium"}},
+		{"same source", baseline, db.TaskTargetHoneypotInput{AssetID: 91, Port: 443, Scheme: "https", Source: "detector", Signal: "interaction_trap", Confidence: "medium"}},
+		{"missing previous intent", &db.TaskTargetHoneypot{AssetID: 91, Port: &port, Scheme: "https", Source: "detector", Signal: "deception_fingerprint", Confidence: "low", Status: db.TaskTargetHoneypotStatusSuspected}, valid},
+		{"missing current intent", baseline, db.TaskTargetHoneypotInput{AssetID: 91, Port: 443, Scheme: "https", Source: "worker", Signal: "interaction_trap", Confidence: "medium"}},
+		{"same intent", &db.TaskTargetHoneypot{AssetID: 91, Port: &port, Scheme: "https", IntentID: &sameIntentID, Source: "detector", Signal: "deception_fingerprint", Confidence: "low", Status: db.TaskTargetHoneypotStatusSuspected}, valid},
 		{"operator signal", baseline, db.TaskTargetHoneypotInput{AssetID: 91, Port: 443, Scheme: "https", Source: "operator", Signal: "interaction_trap", Confidence: "medium"}},
-		{"resolved assessment", &db.TaskTargetHoneypot{AssetID: 91, Port: &port, Scheme: "https", Signal: "deception_fingerprint", Confidence: "medium", Status: db.TaskTargetHoneypotStatusResolved}, valid},
+		{"two medium observations", &db.TaskTargetHoneypot{AssetID: 91, Port: &port, Scheme: "https", Source: "detector", Signal: "deception_fingerprint", Confidence: "medium", Status: db.TaskTargetHoneypotStatusSuspected}, valid},
+		{"resolved assessment", &db.TaskTargetHoneypot{AssetID: 91, Port: &port, Scheme: "https", Source: "detector", Signal: "deception_fingerprint", Confidence: "low", Status: db.TaskTargetHoneypotStatusResolved}, valid},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -88,38 +107,46 @@ func TestTargetHoneypotReporterAvoidsOnlyCorroboratedEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	reporter := (&Server{m: m}).targetHoneypotSignalReporter(task)
-	if reporter == nil {
-		t.Fatal("expected target honeypot reporter")
+	secondIntentID, err := task.Store.AddIntent(map[string]any{"summary": "independent behavior check"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
 	}
-	first, err := reporter(agent.TargetHoneypotSignal{
+
+	server := &Server{m: m}
+	detector := server.targetHoneypotSignalReporterWithSource(task, "detector", true)
+	worker := server.targetHoneypotSignalReporter(task)
+	if detector == nil || worker == nil {
+		t.Fatal("expected target honeypot reporters")
+	}
+	first, err := detector(agent.TargetHoneypotSignal{
 		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9445, Scheme: "https",
-		Signal: "deception_fingerprint", Confidence: "medium",
+		Signal: "deception_fingerprint", Confidence: "low",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.Status != db.TaskTargetHoneypotStatusSuspected || first.AutomaticAvoidanceApplied {
-		t.Fatalf("first medium result=%+v", first)
+		t.Fatalf("single detector result=%+v", first)
 	}
 	risks, err := m.pg.ListTaskTargetHoneypots(taskID)
-	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusSuspected {
-		t.Fatalf("first medium signal risks=%+v err=%v", risks, err)
+	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusSuspected ||
+		risks[0].Source != "detector" || risks[0].Confidence != "low" {
+		t.Fatalf("single detector signal risks=%+v err=%v", risks, err)
 	}
-	second, err := reporter(agent.TargetHoneypotSignal{
-		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9445, Scheme: "https",
-		Signal: "inconsistent_service", Confidence: "medium",
+	second, err := worker(agent.TargetHoneypotSignal{
+		TaskID: taskID, IntentID: secondIntentID, AssetID: assetID, Port: 9445, Scheme: "https",
+		Signal: "interaction_trap", Confidence: "medium",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if second.Status != db.TaskTargetHoneypotStatusAvoided || !second.AutomaticAvoidanceApplied {
-		t.Fatalf("corroborated medium result=%+v", second)
+		t.Fatalf("corroborated result=%+v", second)
 	}
 	risks, err = m.pg.ListTaskTargetHoneypots(taskID)
-	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusAvoided {
-		t.Fatalf("corroborated medium signals did not avoid endpoint: risks=%+v err=%v", risks, err)
+	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusAvoided ||
+		risks[0].Source != "aggregator" || risks[0].Signal != "corroborated_behavior" || risks[0].Confidence != "medium" {
+		t.Fatalf("corroborated evidence did not avoid endpoint: risks=%+v err=%v", risks, err)
 	}
 }
 
@@ -151,22 +178,41 @@ func TestTargetHoneypotReporterAvoidsConcurrentCorroboratedEndpoint(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	secondIntentID, err := task.Store.AddIntent(map[string]any{"summary": "independent behavior check"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	reporter := (&Server{m: m}).targetHoneypotSignalReporter(task)
+	server := &Server{m: m}
+	detector := server.targetHoneypotSignalReporterWithSource(task, "detector", true)
+	worker := server.targetHoneypotSignalReporter(task)
 	start := make(chan struct{})
 	errs := make(chan error, 2)
 	var workers sync.WaitGroup
-	for _, signal := range []string{"deception_fingerprint", "interaction_trap"} {
+	for _, report := range []struct {
+		reporter   agent.TargetHoneypotReporter
+		intentID   int64
+		signal     string
+		confidence string
+	}{
+		{reporter: detector, intentID: intentID, signal: "deception_fingerprint", confidence: "low"},
+		{reporter: worker, intentID: secondIntentID, signal: "interaction_trap", confidence: "medium"},
+	} {
 		workers.Add(1)
-		go func(signal string) {
+		go func(report struct {
+			reporter   agent.TargetHoneypotReporter
+			intentID   int64
+			signal     string
+			confidence string
+		}) {
 			defer workers.Done()
 			<-start
-			_, err := reporter(agent.TargetHoneypotSignal{
-				TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9447, Scheme: "https",
-				Signal: signal, Confidence: "medium",
+			_, err := report.reporter(agent.TargetHoneypotSignal{
+				TaskID: taskID, IntentID: report.intentID, AssetID: assetID, Port: 9447, Scheme: "https",
+				Signal: report.signal, Confidence: report.confidence,
 			})
 			errs <- err
-		}(signal)
+		}(report)
 	}
 	close(start)
 	workers.Wait()
@@ -178,7 +224,7 @@ func TestTargetHoneypotReporterAvoidsConcurrentCorroboratedEndpoint(t *testing.T
 	}
 
 	risks, err := m.pg.ListTaskTargetHoneypots(taskID)
-	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusAvoided {
-		t.Fatalf("concurrent corroborated signals did not avoid endpoint: risks=%+v err=%v", risks, err)
+	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusAvoided || risks[0].Source != "aggregator" {
+		t.Fatalf("independent evidence must avoid the endpoint: risks=%+v err=%v", risks, err)
 	}
 }

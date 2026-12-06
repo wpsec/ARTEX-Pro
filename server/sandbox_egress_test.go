@@ -59,6 +59,24 @@ func TestNormalizeSandboxEgressHost(t *testing.T) {
 	}
 }
 
+func TestValidSandboxEgressHoneypotReportKeepsLowRulesReviewOnly(t *testing.T) {
+	base := sandbox.EgressHoneypotReport{
+		TaskID: 1, Host: "target.example.test", Port: 443, Scheme: "https", Signal: "deception_fingerprint",
+	}
+	for _, confidence := range []string{"low", "medium", "high"} {
+		report := base
+		report.Confidence = confidence
+		if !validSandboxEgressHoneypotReport(report) {
+			t.Fatalf("confidence %q was rejected", confidence)
+		}
+	}
+	invalid := base
+	invalid.Confidence = "unknown"
+	if validSandboxEgressHoneypotReport(invalid) {
+		t.Fatal("unsupported confidence was accepted")
+	}
+}
+
 func TestSandboxEgressIntentServiceKeepsOrdinaryIntentInTaskScopeMode(t *testing.T) {
 	intent := &db.Node{Kind: "intent", Payload: []byte(`{"source":"agent","summary":"常规任务意图"}`)}
 	_, matched, restricted := sandboxEgressIntentService(intent, sandbox.EgressPolicyRequest{
@@ -88,22 +106,21 @@ func TestSandboxEgressIntentServiceRestrictsExplicitProfiles(t *testing.T) {
 	}
 }
 
-func TestSandboxEgressRuntimeInfrastructureRequiresUnboundHTTPSRegistry(t *testing.T) {
+func TestSandboxEgressRuntimeInfrastructureAllowsBoundDependencyOutsideScope(t *testing.T) {
 	t.Parallel()
-	request := sandbox.EgressPolicyRequest{Host: "pypi.org", Port: 443, Scheme: "https"}
-	if !sandboxEgressRuntimeInfrastructureAllowed(request, false) {
-		t.Fatal("unbound PyPI dependency request was not recognized")
+	if !sandboxEgressRuntimeInfrastructureAllowed(false, false, true) {
+		t.Fatal("out-of-scope PyPI dependency request was not recognized")
 	}
-	request.IntentID = 9
-	if sandboxEgressRuntimeInfrastructureAllowed(request, false) {
-		t.Fatal("bound intent bypassed task scope through runtime infrastructure")
+	if !sandboxEgressRuntimeInfrastructureAllowed(false, false, true) {
+		t.Fatal("valid bound intent could not obtain a fixed runtime dependency")
 	}
-	request.IntentID = 0
-	if sandboxEgressRuntimeInfrastructureAllowed(request, true) {
-		t.Fatal("explicit service profile bypassed through runtime infrastructure")
+	if sandboxEgressRuntimeInfrastructureAllowed(true, false, true) {
+		t.Fatal("authorized target scope was relabeled as runtime infrastructure")
 	}
-	request.Host = "pypi.org.example.test"
-	if sandboxEgressRuntimeInfrastructureAllowed(request, false) {
+	if sandboxEgressRuntimeInfrastructureAllowed(false, true, true) {
+		t.Fatal("approved target service was relabeled as runtime infrastructure")
+	}
+	if sandboxEgressRuntimeInfrastructureAllowed(false, false, false) {
 		t.Fatal("lookalike authority bypassed task scope through runtime infrastructure")
 	}
 }

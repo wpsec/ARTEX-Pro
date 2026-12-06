@@ -24,12 +24,13 @@ func (s *Server) taskSecurityEvents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	environmentOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("environment_only")), "true")
-	listEvents := s.m.PG().ListTaskSecurityEventsPage
-	if environmentOnly {
-		listEvents = s.m.PG().ListTaskEnvironmentSecurityEventsPage
+	search, err := taskCollectionSearch(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	events, total, err := listEvents(taskID, offset, size)
+	environmentOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("environment_only")), "true")
+	events, total, err := s.m.PG().ListTaskSecurityEventsSearchPage(taskID, offset, size, environmentOnly, search)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

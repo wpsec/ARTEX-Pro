@@ -19,12 +19,11 @@ func TestShouldContainHoneypotResponse(t *testing.T) {
 			want:    true,
 		},
 		{
-			name: "product plus inconsistent service",
+			name: "two medium labels from one response do not corroborate",
 			signals: []runner.HoneypotSignal{
 				{Signal: "deception_fingerprint", Confidence: "medium"},
 				{Signal: "inconsistent_service", Confidence: "medium"},
 			},
-			want: true,
 		},
 		{
 			name: "unpaired medium signals",

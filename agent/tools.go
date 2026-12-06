@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -580,6 +581,20 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	if t.ts != nil && t.taskID > 0 {
+		candidates, err := t.ts.ListSuspectedTargetHoneypots(30)
+		if err != nil {
+			log.Printf("[honeypot] task %d: list suspected endpoints for planner: %v", t.taskID, err)
+		} else if len(candidates) > 0 {
+			out["suspected_target_honeypots"] = candidates
+		}
+		avoided, err := t.ts.ListAvoidedTargetHoneypots(30)
+		if err != nil {
+			log.Printf("[honeypot] task %d: list automatically avoided endpoints for planner: %v", t.taskID, err)
+		} else if len(avoided) > 0 {
+			out["avoided_target_honeypots"] = avoided
+		}
+	}
 	return out
 }
 
@@ -1150,10 +1165,11 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
-	Summary   string            `json:"summary"`
-	AssetIDs  []json.RawMessage `json:"asset_ids"`
-	ParentIDs []json.RawMessage `json:"parent_ids"`
-	Priority  int               `json:"priority"`
+	Summary              string            `json:"summary"`
+	AssetIDs             []json.RawMessage `json:"asset_ids"`
+	ParentIDs            []json.RawMessage `json:"parent_ids"`
+	Priority             int               `json:"priority"`
+	TargetHoneypotRiskID int64             `json:"target_honeypot_risk_id"`
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1180,6 +1196,40 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		priority = 5
 	}
 	anchors := pidList(it.AssetIDs)
+	if t.taskID > 0 && len(anchors) > 0 {
+		avoided, err := t.ts.AvoidedTargetHoneypotsForAssets(anchors)
+		if err != nil {
+			return 0, fmt.Errorf("自动规避端点校验失败：%w", err)
+		}
+		if len(avoided) > 0 {
+			if avoided[0].HostWide {
+				return 0, fmt.Errorf("资产锚点命中同主机多服务行为证据确认的蜜罐主机（risk_id=%d, host=%s）；该主机所有服务已自动排除，请改为其他目标", avoided[0].RiskID, avoided[0].Host)
+			}
+			return 0, fmt.Errorf("资产锚点命中已自动规避的服务端点（risk_id=%d, asset_id=%d）；请改为其他未规避目标", avoided[0].RiskID, avoided[0].AssetID)
+		}
+	}
+	if it.TargetHoneypotRiskID < 0 {
+		return 0, fmt.Errorf("target_honeypot_risk_id 必须是正整数")
+	}
+	if it.TargetHoneypotRiskID > 0 {
+		if t.worker != "planner" || len(anchors) != 1 {
+			return 0, fmt.Errorf("蜜罐验证意图仅允许 planner 创建，且必须只绑定一个对应资产")
+		}
+		allowed, err := t.ts.TargetHoneypotVerificationAllowed(it.TargetHoneypotRiskID, anchors[0])
+		if err != nil {
+			return 0, fmt.Errorf("蜜罐验证范围校验失败：%w", err)
+		}
+		if !allowed {
+			return 0, fmt.Errorf("蜜罐风险记录不属于当前任务、已不再可疑或不匹配绑定资产")
+		}
+		exists, err := t.ts.TargetHoneypotVerificationIntentExists(it.TargetHoneypotRiskID)
+		if err != nil {
+			return 0, fmt.Errorf("蜜罐验证重复检查失败：%w", err)
+		}
+		if exists {
+			return 0, fmt.Errorf("该蜜罐风险记录已有验证意图，不重复派发")
+		}
+	}
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
@@ -1196,6 +1246,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
+	if it.TargetHoneypotRiskID > 0 {
+		payload["target_honeypot_risk_id"] = it.TargetHoneypotRiskID
+	}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
@@ -1220,14 +1273,15 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
-	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
+	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。planner 可为 graph_overview 中列出的疑似蜜罐端点创建一次受限只读验证，并传对应 target_honeypot_risk_id；avoided_target_honeypots 中的端点已排除，host_wide=true 表示同一主机所有服务都已按跨端口行为证据自动规避，不得规划或重试。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
-			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
-			"priority":   intp("优先级 0-10，默认5"),
+			"intents":                 map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/target_honeypot_risk_id）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"summary":                 str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
+			"asset_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
+			"parent_ids":              map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
+			"priority":                intp("优先级 0-10，默认5"),
+			"target_honeypot_risk_id": intp("仅用于 graph_overview 明确列出的疑似蜜罐端点；创建一次低影响只读验证，并且 asset_ids 必须只有对应记录的 asset_id。不得用于已规避端点。"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {

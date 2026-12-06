@@ -202,6 +202,16 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 	if len(signals) == 0 && response.HoneypotSignal != nil {
 		signals = []runner.HoneypotSignal{*response.HoneypotSignal}
 	}
+	if len(signals) > 1 {
+		selected := signals[0]
+		for _, signal := range signals {
+			if signal.Confidence == "high" {
+				selected = signal
+				break
+			}
+		}
+		signals = []runner.HoneypotSignal{selected}
+	}
 	for _, signal := range signals {
 		if run.TargetHoneypotDetectionReporter == nil {
 			break

@@ -5,12 +5,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
 	defaultTaskCollectionPageSize = 25
 	maxTaskCollectionPageSize     = 100
 	maxTaskCollectionAssetIDs     = 200
+	maxTaskCollectionSearchLength = 128
 )
 
 func taskCollectionPage(r *http.Request) (page, size, offset int, err error) {
@@ -57,4 +59,12 @@ func taskCollectionAssetIDs(r *http.Request) ([]int64, error) {
 		}
 	}
 	return ids, nil
+}
+
+func taskCollectionSearch(r *http.Request) (string, error) {
+	search := strings.TrimSpace(r.URL.Query().Get("q"))
+	if utf8.RuneCountInString(search) > maxTaskCollectionSearchLength {
+		return "", fmt.Errorf("q must contain at most %d characters", maxTaskCollectionSearchLength)
+	}
+	return search, nil
 }

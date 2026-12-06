@@ -1377,7 +1377,7 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			       ) AS incomplete_reports
 			FROM findings f
 			LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
-			WHERE f.task_id=task.id AND ` + findingTargetHoneypotNotAvoidedSQL + `
+			WHERE f.task_id=task.id AND ` + findingTargetHoneypotNotSuppressedSQL + `
 		) finding_metrics ON true
 		WHERE task.deleted_at IS NULL`)
 	if err != nil {

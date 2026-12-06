@@ -921,6 +921,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-authorization/confirm", s.confirmTaskCyberspaceAuthorization)
 	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // 目标管理:列出本任务全部目标
 	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // 目标管理:人工新增目标(复活任务)
 	mux.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.editGoal)                // 目标管理:修改目标(复活任务)
@@ -2267,6 +2268,26 @@ func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, taskNodeDTOs(fr))
 }
 
+func (s *Server) findingDTOWithSuppressedReport(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
+	if f == nil {
+		return FindingDTO{}
+	}
+	dto := findingFromDB(f, assets)
+	if f.Report == "" || f.TaskID == nil || f.NodeID == nil || s.m == nil || s.m.pg == nil {
+		return dto
+	}
+	suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(f.ID)
+	if err != nil || suppressed {
+		if err != nil {
+			log.Printf("[findings] finding=%d 蜜罐报告状态查询失败，已隐藏详细报告: %v", f.ID, err)
+		}
+		dto.Report = ""
+		dto.ReportStale = false
+		dto.ReportEvidenceVersion = 0
+	}
+	return dto
+}
+
 func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	// 无 task 参数 → 全局「发现」页：从独立 findings 表读取（任务删除后 finding 依然保留）。
 	// 带 task 参数 → 仅该任务（任务概览/发现 Tab 用），从 exploration_nodes 读（任务在则节点在）。
@@ -2280,7 +2301,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 			assets := s.resolveFindingAssets(fs)
 			out := make([]FindingDTO, 0, len(fs))
 			for _, f := range fs {
-				out = append(out, findingFromDB(f, assets))
+				out = append(out, s.findingDTOWithSuppressedReport(f, assets))
 			}
 			writeJSON(w, 200, out)
 			return
@@ -2295,7 +2316,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		assets := s.resolveFindingAssets(fs)
 		out := make([]FindingDTO, 0, len(fs))
 		for _, f := range fs {
-			out = append(out, findingFromDB(f, assets))
+			out = append(out, s.findingDTOWithSuppressedReport(f, assets))
 		}
 		writeJSON(w, 200, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
 		return
@@ -2308,6 +2329,11 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	f, err := t.Store.ListByKind(db.KindFinding, 200)
 	if err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	f, err = s.reportableTaskFindings(t.ID, f)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法确认发现是否命中蜜罐规避规则")
 		return
 	}
 	tid, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -2333,6 +2359,11 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		nodes, listErr := source.Store.ListByKind(db.KindFinding, 200)
 		if listErr != nil {
 			writeErr(w, 500, listErr.Error())
+			return
+		}
+		nodes, listErr = s.reportableTaskFindings(i64s(source.Task.TaskID), nodes)
+		if listErr != nil {
+			writeErr(w, http.StatusInternalServerError, "无法确认继承发现是否命中蜜罐规避规则")
 			return
 		}
 		for _, node := range nodes {
@@ -2429,6 +2460,16 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
+	suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(f.ID)
+	if err != nil {
+		log.Printf("[findings] finding=%d 蜜罐报告状态查询失败，已拒绝详情读取: %v", f.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标是否存在未解除的蜜罐风险")
+		return
+	}
+	if suppressed {
+		writeErr(w, http.StatusNotFound, "finding not found")
+		return
+	}
 	assets := s.resolveAssetIDs(f.AssetIDs)
 	dto := findingFromDB(f, assets)
 	if f.TaskID != nil {
@@ -2508,6 +2549,22 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	reportable := make([]*db.DBFinding, 0, len(fs))
+	for _, finding := range fs {
+		if finding == nil {
+			continue
+		}
+		suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(finding.ID)
+		if err != nil {
+			log.Printf("[findings-export] finding=%d 蜜罐报告状态查询失败，已停止导出: %v", finding.ID, err)
+			writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标是否存在未解除的蜜罐风险")
+			return
+		}
+		if !suppressed {
+			reportable = append(reportable, finding)
+		}
+	}
+	fs = reportable
 
 	stage, err := os.MkdirTemp("", "artex-finding-export-")
 	if err != nil {
@@ -2602,6 +2659,16 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
 	}
 	if f == nil {
 		writeErr(w, 404, "finding not found")
+		return
+	}
+	suppressed, err := s.m.pg.FindingTargetHoneypotSuppressed(f.ID)
+	if err != nil {
+		log.Printf("[findings] finding=%d 蜜罐报告状态查询失败，已拒绝血缘读取: %v", f.ID, err)
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标是否存在未解除的蜜罐风险")
+		return
+	}
+	if suppressed {
+		writeErr(w, http.StatusNotFound, "finding not found")
 		return
 	}
 	empty := map[string]any{"nodes": []any{}, "edges": []any{}}
@@ -2713,7 +2780,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
-	writeJSON(w, 200, findingFromDB(f, s.resolveAssetIDs(f.AssetIDs)))
+	writeJSON(w, 200, s.findingDTOWithSuppressedReport(f, s.resolveAssetIDs(f.AssetIDs)))
 }
 
 // deleteFinding removes a finding (findings row + originating exploration node).
@@ -3656,6 +3723,11 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
+	toolchainAuthorities, err := s.m.pg.ToolchainDependencyAuthorities()
+	if err != nil {
+		log.Printf("[sandbox-egress] 读取工具链依赖源配置失败: %v", err)
+		toolchainAuthorities = []string{}
+	}
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
@@ -3688,6 +3760,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"honeypot_avoidance_enabled":          s.m.AntiHoneypotEnabled(),
 		"honeypot_avoidance_runner_available": s.antiHoneypotRunnerAvailable(),
 		"honeypot_avoidance_metrics":          s.honeypotAvoidanceMetrics(),
+		// 这是控制面管理的精确主机名列表；传输层始终由出口策略固定为 HTTPS/443。
+		"toolchain_dependency_authorities": toolchainAuthorities,
 		// 兼容旧客户端；服务端持久化键暂不迁移，以免已创建任务的策略快照失效。
 		"anti_honeypot_enabled":          s.m.AntiHoneypotEnabled(),
 		"anti_honeypot_runner_available": s.antiHoneypotRunnerAvailable(),
@@ -3871,6 +3945,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 新字段表达产品语义；旧字段保留给升级前客户端。
 		HoneypotAvoidanceEnabled *bool `json:"honeypot_avoidance_enabled"`
 		AntiHoneypotEnabled      *bool `json:"anti_honeypot_enabled"`
+		// 仅接受完整 DNS 主机名，不能用通配符或协议/端口扩大服务端出口策略。
+		ToolchainDependencyAuthorities *[]string `json:"toolchain_dependency_authorities"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
 		NotifyEnabled    *bool   `json:"notify_enabled"`
@@ -3880,6 +3956,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.ToolchainDependencyAuthorities != nil {
+		if _, err := s.m.pg.SetToolchainDependencyAuthorities(*req.ToolchainDependencyAuthorities); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
@@ -4423,7 +4505,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	findings, err = s.reportableTaskFindings(t, findings)
+	findings, err = s.reportableTaskFindings(t.ID, findings)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -4444,19 +4526,19 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(md))
 }
 
-func (s *Server) reportableTaskFindings(task *Task, findings []*db.Node) ([]*db.Node, error) {
-	if len(findings) == 0 || task == nil || s.m == nil || s.m.pg == nil {
+func (s *Server) reportableTaskFindings(taskID string, findings []*db.Node) ([]*db.Node, error) {
+	if len(findings) == 0 || strings.TrimSpace(taskID) == "" || s.m == nil || s.m.pg == nil {
 		return findings, nil
 	}
-	taskID, err := parseTaskID(task.ID)
+	id, err := parseTaskID(taskID)
 	if err != nil {
 		return nil, err
 	}
-	metadata, err := s.m.pg.FindingMetaByNodeID(taskID)
+	metadata, err := s.m.pg.FindingMetaByNodeID(id)
 	if err != nil {
 		return nil, err
 	}
-	reportable, err := s.m.pg.ReportableFindingNodeIDs(taskID)
+	reportable, err := s.m.pg.ReportableFindingNodeIDs(id)
 	if err != nil {
 		return nil, err
 	}

@@ -377,6 +377,11 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	} else if avoided {
 		return nil, ErrFindingTargetHoneypotAvoided
 	}
+	if corroborated, err := findingTargetHostBehaviorCorroborated(tx, in.TaskID, endpoint); err != nil {
+		return nil, err
+	} else if corroborated {
+		return nil, ErrFindingTargetHoneypotSuppressed
+	}
 	in.TargetEndpoint = endpoint
 	if in.TaskID > 0 {
 		var expID int64
@@ -518,10 +523,10 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
 		}
-		if avoided, err := findingTargetHoneypotAvoided(tx, id); err != nil {
+		if suppressed, err := findingTargetHoneypotSuppressed(tx, id); err != nil {
 			return err
-		} else if avoided {
-			return ErrFindingTargetHoneypotAvoided
+		} else if suppressed {
+			return ErrFindingTargetHoneypotSuppressed
 		}
 		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
 		if err != nil {
