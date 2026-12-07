@@ -239,7 +239,7 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	}
 }
 
-func TestTargetHoneypotLLMPayloadLoadsCompletedEndpointFactsFromTaskGraph(t *testing.T) {
+func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskGraph(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("PostgreSQL unavailable: %v", err)
@@ -261,11 +261,24 @@ func TestTargetHoneypotLLMPayloadLoadsCompletedEndpointFactsFromTaskGraph(t *tes
 	}
 
 	const host = "192.0.2.209"
-	serviceID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
-		URL: "http://192.0.2.209:8080/", IP: host, TaskID: taskID,
-	})
+	serviceIDs := make([]int64, 0, 18)
+	anchorIDs := make([]int64, 0, 21)
+	wantEvidence := make([]string, 0, 21)
+	ipID, err := m.Assets().UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
 	if err != nil {
 		t.Fatal(err)
+	}
+	anchorIDs = append(anchorIDs, ipID)
+	for i := 0; i < 18; i++ {
+		port := 8080 + i
+		serviceID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+			URL: fmt.Sprintf("http://%s:%d/", host, port), IP: host, TaskID: taskID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		serviceIDs = append(serviceIDs, serviceID)
+		anchorIDs = append(anchorIDs, serviceID)
 	}
 	endpointID, err := m.Assets().UpsertEndpoint(db.UpsertEndpointReq{
 		URL: "http://192.0.2.209:8080/device/fixture", Method: http.MethodGet, IP: host, TaskID: taskID,
@@ -273,29 +286,80 @@ func TestTargetHoneypotLLMPayloadLoadsCompletedEndpointFactsFromTaskGraph(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	intentID, err := task.Store.AddIntent(map[string]any{"summary": "检查设备服务路径"}, 1, []int64{endpointID}, "test")
+	sshID, err := m.Assets().UpsertOtherService(db.UpsertOtherServiceReq{
+		IP: host, Port: 22, ServiceName: "ssh", TaskID: taskID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	factID, err := task.Store.AddNode(db.KindFact, map[string]any{
-		"summary":    "声明的设备服务路径不可用",
-		"detail":     "已完成的路径核验发现，设备登录页面声明的服务路径返回统一 404。",
+	anchorIDs = append(anchorIDs, sshID, endpointID)
+	intentID, err := task.Store.AddIntent(map[string]any{"summary": "比较同主机服务行为和正常 SSH 对照"}, 1, anchorIDs, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, serviceID := range serviceIDs {
+		port := 8080 + i
+		evidence := fmt.Sprintf("GET /fixture -> 404; port=%d", port)
+		factID, err := task.Store.AddNode(db.KindFact, map[string]any{
+			"summary":    fmt.Sprintf("端口 %d 服务响应与登记能力不一致", port),
+			"detail":     fmt.Sprintf("已完成核验发现，端口 %d 的 HTTP 服务返回统一 404，未提供页面声称的功能。", port),
+			"evidence":   evidence,
+			"confidence": "observed",
+		}, 5, "confirmed", "worker", []int64{serviceID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := task.Store.Link(intentID, db.RelYields, factID); err != nil {
+			t.Fatal(err)
+		}
+		wantEvidence = append(wantEvidence, evidence)
+	}
+	sshFactID, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary":    "SSH 对照服务行为完整",
+		"detail":     "SSH 握手返回与登记协议一致的 banner，作为同主机正常服务对照。",
+		"evidence":   "SSH-2.0-OpenSSH_fixture",
+		"confidence": "observed",
+	}, 5, "confirmed", "worker", []int64{sshID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(intentID, db.RelYields, sshFactID); err != nil {
+		t.Fatal(err)
+	}
+	wantEvidence = append(wantEvidence, "SSH-2.0-OpenSSH_fixture")
+	endpointFactID, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary":    "设备登录路径不可用",
+		"detail":     "已完成的路径核验发现，设备登录页面声明的服务路径返回 404。",
 		"evidence":   "GET /device/fixture -> 404",
 		"confidence": "observed",
 	}, 5, "confirmed", "worker", []int64{endpointID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := task.Store.Link(intentID, db.RelYields, factID); err != nil {
+	if err := task.Store.Link(intentID, db.RelYields, endpointFactID); err != nil {
 		t.Fatal(err)
 	}
+	wantEvidence = append(wantEvidence, "GET /device/fixture -> 404")
+	ipFactID, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary":    "Planner 汇总记录同主机服务能力与响应存在系统性差异",
+		"detail":     "跨端口比较显示多项已声明的 HTTP 能力未在对应路径上实现。",
+		"evidence":   "主机级汇总引用 18 个服务端点的完成事实",
+		"confidence": "inferred",
+	}, 5, "confirmed", "planner", []int64{ipID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(intentID, db.RelYields, ipFactID); err != nil {
+		t.Fatal(err)
+	}
+	wantEvidence = append(wantEvidence, "主机级汇总引用 18 个服务端点的完成事实")
 	if err := task.Store.SetIntentState(intentID, "done"); err != nil {
 		t.Fatal(err)
 	}
 
 	port, riskIntentID := 8080, intentID
 	risk := &db.TaskTargetHoneypot{
-		ID: 1, TaskID: taskID, AssetID: serviceID, Port: &port, Scheme: "http",
+		ID: 1, TaskID: taskID, AssetID: ipID, Port: &port, Scheme: "http",
 		IntentID: &riskIntentID, Signal: "service_observation", Confidence: "low",
 	}
 	related, err := m.Assets().TargetHoneypotRelatedAssets(taskID, host, port, "http")
@@ -303,16 +367,50 @@ func TestTargetHoneypotLLMPayloadLoadsCompletedEndpointFactsFromTaskGraph(t *tes
 		t.Fatal(err)
 	}
 	facts, err := targetHoneypotRelatedFacts(task.Store, &db.Asset{
-		ID: serviceID, Type: "service", IP: host, URL: "http://192.0.2.209:8080/",
+		ID: ipID, Type: "ip", IP: host,
 	}, related, risk)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(facts) != 1 || facts[0].FactID != factID || facts[0].AssetID != endpointID || facts[0].ContextRelation != "same_endpoint_port" {
-		t.Fatalf("completed endpoint fact was not associated with its 8080 service candidate: %+v", facts)
+	if len(facts) != len(serviceIDs)+3 {
+		t.Fatalf("loaded related fact count=%d, want 21 (18 HTTP services, SSH control, endpoint path and IP-anchored Planner fact)", len(facts))
+	}
+	factByAsset := make(map[int64]targetHoneypotLLMRelatedFact, len(facts))
+	for _, fact := range facts {
+		factByAsset[fact.AssetID] = fact
+	}
+	for _, serviceID := range serviceIDs {
+		if _, ok := factByAsset[serviceID]; !ok {
+			t.Errorf("same-host service fact missing for asset %d", serviceID)
+		}
+	}
+	if factByAsset[ipID].ContextRelation != "same_host_asset" || factByAsset[ipID].Port != 0 || factByAsset[ipID].Scheme != "" ||
+		factByAsset[serviceIDs[0]].ContextRelation != "same_endpoint_port" || factByAsset[sshID].ContextRelation != "same_host_service" ||
+		factByAsset[endpointID].ContextRelation != "same_endpoint_port" {
+		t.Fatalf("service, SSH control or endpoint facts lost asset provenance: %+v", facts)
 	}
 
-	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{RelatedFacts: facts})
+	services := targetHoneypotRelatedServicesFromAssets(&db.Asset{ID: ipID, Type: "ip", IP: host}, related)
+	if len(services) != len(serviceIDs)+1 {
+		t.Fatalf("related service count=%d, want 19 including SSH control", len(services))
+	}
+	serviceByAsset := make(map[int64]targetHoneypotLLMRelatedService, len(services))
+	for _, service := range services {
+		serviceByAsset[service.AssetID] = service
+	}
+	for _, serviceID := range serviceIDs {
+		if _, ok := serviceByAsset[serviceID]; !ok {
+			t.Errorf("LLM service context missing asset %d", serviceID)
+		}
+	}
+	if serviceByAsset[sshID].ServiceName != "ssh" {
+		t.Fatalf("SSH normal control metadata missing: %+v", serviceByAsset[sshID])
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		RelatedServices: services, RelatedFacts: facts,
+		TargetURL: "http://192.0.2.209:8080/", RequestMethod: http.MethodGet,
+		ResponseStatus: http.StatusNotFound, ResponseBody: []byte("fixture route not found"),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,14 +418,21 @@ func TestTargetHoneypotLLMPayloadLoadsCompletedEndpointFactsFromTaskGraph(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !summary.HTTPExchangeAvailable {
+		t.Fatal("direct HTTP exchange missing from service assessment")
+	}
+	for _, value := range wantEvidence {
+		if !strings.Contains(string(payload), value) {
+			t.Errorf("LLM assessment payload omitted completed evidence %q", value)
+		}
+	}
 	for _, value := range []string{
-		fmt.Sprintf(`"fact_id":%d`, factID),
-		`"context_relation":"same_endpoint_port"`,
-		"声明的设备服务路径不可用",
-		"GET /device/fixture -> 404",
+		`"related_facts"`, `"related_services"`, `"service_name":"ssh"`,
+		`"context_relation":"same_host_service"`, `"context_relation":"same_host_asset"`,
+		`"http_exchange_available":true`,
 	} {
 		if !strings.Contains(string(payload), value) {
-			t.Errorf("LLM assessment payload omitted completed service fact %q: %s", value, payload)
+			t.Errorf("LLM payload omitted cross-service or host-level provenance %q", value)
 		}
 	}
 }
