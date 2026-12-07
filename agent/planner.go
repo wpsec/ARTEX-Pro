@@ -23,6 +23,7 @@ import (
 // into the frontier. It is the sole intent generator.
 type Planner struct {
 	findingRecorder        FindingRecorder
+	targetHoneypotReporter TargetHoneypotReporter
 	requireFindingEndpoint bool
 	prov                   llm.Provider
 	model                  string
@@ -62,6 +63,10 @@ func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
 // service endpoint when a task enables honeypot avoidance.
 func (p *Planner) SetRequireFindingEndpoint(required bool) {
 	p.requireFindingEndpoint = required
+}
+
+func (p *Planner) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
+	p.targetHoneypotReporter = fn
 }
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
@@ -404,6 +409,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	p.compactor.OnPlannerRound(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
+	tsx.SetTargetHoneypotReporter(p.targetHoneypotReporter)
 	tsx.SetRequireFindingEndpoint(p.requireFindingEndpoint)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -458,6 +464,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir, isolationEnabled)
+	if p.targetHoneypotReporter != nil {
+		sysBody += "\n\n" + targetHoneypotPlannerGuidance
+	}
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}

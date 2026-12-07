@@ -17,6 +17,11 @@ const targetHoneypotWorkerGuidance = `【蜜罐识别与规避】
 
 HTTP/HTTPS 工具使用既定 HTTP 代理并保留流量记录；非 HTTP TCP 工具使用 ALL_PROXY 指定的 SOCKS5 出口。不支持代理但使用动态链接 TCP connect 的工具可通过 proxychains4 -q -f "$ARTEX_TCP_PROXY_CONFIG" 执行；Nmap 使用 -sT -Pn -n，避免依赖原始报文或本地 DNS。不得通过清除代理变量或尝试直连绕过任务出口。`
 
+const targetHoneypotPlannerGuidance = `【Planner 蜜罐线索交接】
+复核已完成 Worker 的轨迹和输出。若其中有具体资产、服务端口、协议及可观察到的诱饵交互、协议语义矛盾、跨请求状态矛盾、明确反制行为或服务自述与实际行为不一致，必须调用 report_target_honeypot_signal，把结论交给目标蜜罐 LLM 裁定。intent_id 必须是产生该观察的已完成 Worker 意图，asset_id 必须是该意图锚定的资产；端口和协议必须来自实际观察。产品名、横幅、登录页外观、WAF、限流、普通错误页或服务不完整本身不是确认依据；同时写入能解释为正常服务的反例与替代原因。Planner 只能使用 low 或 medium 置信度，不能凭自身结论直接隔离。
+
+上报结果为 suspected 且包含 risk_id 时，若没有同一端点的待执行验证意图，必须新增一条只读核验意图，asset_ids 只含该 asset_id，summary 写明精确端点和需比较的正反证据；Runner 会在执行前探测当前意图锚定的服务，并把 HTTP/TCP/TLS 证据送入目标蜜罐 LLM。已返回 avoided 或 isolated 的端点不得再次访问。正常解释成立、证据不足、探测失败与确认蜜罐必须分别处理，不能把“未证实”当成“正常”或“蜜罐”。`
+
 // TargetHoneypotSignal is intentionally limited to fixed classifier labels.
 // Raw evidence is not duplicated into risk records; normal tool results and
 // delivery reports retain their existing data.
@@ -63,6 +68,7 @@ func AutomaticTargetHoneypotAvoidanceApplies(signal, confidence string) bool {
 // It lets the Worker stop trying an endpoint that became avoided through
 // corroborating signals without giving it authority to broaden or lift a rule.
 type TargetHoneypotReportResult struct {
+	RiskID                    int64
 	Status                    string
 	AutomaticAvoidanceApplied bool
 }

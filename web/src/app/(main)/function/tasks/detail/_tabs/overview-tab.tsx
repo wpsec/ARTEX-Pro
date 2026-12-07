@@ -346,6 +346,7 @@ const TARGET_HONEYPOT_SOURCE_LABELS: Record<TaskTargetHoneypot["source"], string
   operator: "操作员登记",
   detector: "行为检测器",
   worker: "Worker 线索",
+  planner: "Planner 线索",
   aggregator: "行为证据聚合",
 };
 

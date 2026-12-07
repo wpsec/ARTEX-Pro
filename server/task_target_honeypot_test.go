@@ -233,6 +233,59 @@ func TestTargetHoneypotReporterAvoidsMediumConfidenceEndpoint(t *testing.T) {
 	}
 }
 
+func TestPlannerHoneypotSignalRequiresCompletedAnchoredIntent(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("Planner 蜜罐线索交接", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	task.AntiHoneypotEnabled = true
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "https://127.0.0.1:9448", TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := task.Store.AddIntent(map[string]any{"summary": "completed service observation"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{m: m}
+	reporter := server.targetHoneypotSignalReporterWithSource(task, "planner", false)
+	signal := agent.TargetHoneypotSignal{
+		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9448, Scheme: "https",
+		Signal: "inconsistent_service", Confidence: "high",
+	}
+	if _, err := reporter(signal); err == nil {
+		t.Fatal("Planner must not cite an intent before its Worker has completed")
+	}
+	if err := task.Store.SetIntentState(intentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := reporter(signal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != db.TaskTargetHoneypotStatusSuspected || result.RiskID <= 0 || result.AutomaticAvoidanceApplied {
+		t.Fatalf("Planner signal must create a reviewable clue without direct isolation: %+v", result)
+	}
+	risks, err := m.pg.ListTaskTargetHoneypots(taskID)
+	if err != nil || len(risks) != 1 || risks[0].Source != "planner" || risks[0].Confidence != "medium" ||
+		risks[0].IntentID == nil || *risks[0].IntentID != intentID {
+		t.Fatalf("Planner signal was not stored with its bounded provenance: risks=%+v err=%v", risks, err)
+	}
+}
+
 func TestTargetHoneypotReporterAvoidsConcurrentCorroboratedEndpoint(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

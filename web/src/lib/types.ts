@@ -133,7 +133,7 @@ export interface TaskTargetHoneypot {
     | "kafka"
     | "mqtt";
   intent_id?: number;
-  source: "operator" | "detector" | "worker" | "aggregator";
+  source: "operator" | "detector" | "worker" | "planner" | "aggregator";
   signal:
     | "operator_review"
     | "deception_fingerprint"

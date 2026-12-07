@@ -37,7 +37,7 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
 		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
-		  AND asset.type IN ('ip','service')
+		  AND asset.type IN ('ip','service','endpoint')
 		ORDER BY asset.id`, taskID, intentID)
 	if err != nil {
 		return 0, err

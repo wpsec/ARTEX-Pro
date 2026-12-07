@@ -29,6 +29,16 @@ func TestNormalizeTaskTargetHoneypotInput(t *testing.T) {
 		t.Fatalf("normalize aggregated conclusion: %v", err)
 	}
 	if _, err := normalizeTaskTargetHoneypotInput(TaskTargetHoneypotInput{
+		TaskID: 1, AssetID: 2, IntentID: 9, Port: 8443, Scheme: "https", Source: "planner", Signal: "inconsistent_service", Confidence: "medium",
+	}); err != nil {
+		t.Fatalf("normalize Planner handoff: %v", err)
+	}
+	if _, err := normalizeTaskTargetHoneypotInput(TaskTargetHoneypotInput{
+		TaskID: 1, AssetID: 2, Port: 8443, Scheme: "https", Source: "planner", Signal: "inconsistent_service", Confidence: "medium",
+	}); err == nil {
+		t.Fatal("Planner source without an intent provenance must be rejected")
+	}
+	if _, err := normalizeTaskTargetHoneypotInput(TaskTargetHoneypotInput{
 		TaskID: 1, AssetID: 2, Port: 65536, Source: "operator", Signal: "interaction_trap", Confidence: "high",
 	}); err == nil {
 		t.Fatal("port outside the valid range must be rejected")
@@ -275,8 +285,8 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if normalOutcome != nil || normalCurrent.Status != TaskTargetHoneypotStatusSuspected || normalCurrent.BlockRuleID != nil {
-		t.Fatalf("normal model assessment changed the suspected row: outcome=%+v risk=%+v", normalOutcome, normalCurrent)
+	if normalOutcome != nil || normalCurrent.Status != TaskTargetHoneypotStatusResolved || normalCurrent.BlockRuleID != nil || normalCurrent.ResolvedAt == nil {
+		t.Fatalf("high-confidence normal assessment did not resolve only its candidate: outcome=%+v risk=%+v", normalOutcome, normalCurrent)
 	}
 
 	inconclusiveRisk, inconclusiveAssessment := createRiskAndAssessment(11443, "c")
@@ -504,6 +514,10 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	now := uint64(time.Now().UnixNano())
 	ip := fmt.Sprintf("198.18.%d.%d", byte(now>>8), byte(now))
 	unanchoredIP := fmt.Sprintf("203.0.113.%d", byte(now%240+1))
+	endpointHost := fmt.Sprintf("honeypot-probe-%x.invalid", now)
+	unanchoredEndpointHost := fmt.Sprintf("honeypot-unanchored-%x.invalid", now)
+	endpointURL := fmt.Sprintf("https://%s:8443/admin", endpointHost)
+	unanchoredEndpointURL := fmt.Sprintf("http://%s:8444/private", unanchoredEndpointHost)
 	var disabledTaskID int64
 	t.Cleanup(func() {
 		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
@@ -513,6 +527,9 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 			if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, disabledTaskID); err != nil {
 				t.Errorf("delete disabled fixture task: %v", err)
 			}
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE url IN ($1,$2) OR domain IN ($3,$4) OR root_domain IN ($3,$4)`, endpointURL, unanchoredEndpointURL, endpointHost, unanchoredEndpointHost); err != nil {
+			t.Errorf("delete fixture endpoint assets: %v", err)
 		}
 		for _, address := range []string{ip, unanchoredIP} {
 			if _, err := d.Exec(`DELETE FROM assets WHERE ip=$1`, address); err != nil {
@@ -534,12 +551,23 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	endpointAssetID, err := assets.UpsertEndpoint(UpsertEndpointReq{
+		URL: endpointURL, Method: "GET", IP: ip, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatalf("insert anchored endpoint asset: %v", err)
+	}
+	if _, err := assets.UpsertEndpoint(UpsertEndpointReq{
+		URL: unanchoredEndpointURL, Method: "GET", TaskID: task.ID,
+	}); err != nil {
+		t.Fatalf("insert unanchored endpoint asset: %v", err)
+	}
 	if _, err := assets.UpsertIP(UpsertIPReq{
 		IP: unanchoredIP, OpenPorts: []PortService{{Port: 65000, Service: "tcp"}}, TaskID: task.ID,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "探测锚定资产的服务"}, 5, []int64{assetID}, "planner")
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "探测锚定资产的服务"}, 5, []int64{assetID, endpointAssetID}, "planner")
 	if err != nil {
 		t.Fatalf("create anchored intent: %v", err)
 	}
@@ -552,8 +580,8 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	}
 
 	created, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
-	if err != nil || created != len(ports)-1 {
-		t.Fatalf("candidate backfill created=%d, err=%v; want %d", created, err, len(ports)-1)
+	if err != nil || created != len(ports) {
+		t.Fatalf("candidate backfill created=%d, err=%v; want %d including the anchored endpoint", created, err, len(ports))
 	}
 	created, err = assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
 	if err != nil || created != 0 {
@@ -564,8 +592,8 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != len(ports) {
-		t.Fatalf("anchored probe targets=%d, want all %d open ports", len(targets), len(ports))
+	if len(targets) != len(ports)+1 {
+		t.Fatalf("anchored probe targets=%d, want all %d open ports and one endpoint", len(targets), len(ports))
 	}
 	want := map[int]struct {
 		scheme string
@@ -579,6 +607,13 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 		18005: {scheme: "http"}, 18006: {scheme: "http"}, 18080: {scheme: "tcp"}, 62311: {scheme: "tcp"},
 	}
 	for _, target := range targets {
+		if target.AssetID == endpointAssetID {
+			if target.Host != endpointHost || target.Port != 8443 || target.Scheme != "https" || target.TargetURL != endpointURL {
+				t.Errorf("endpoint probe target=(host=%q, port=%d, scheme=%q, url=%q), want (%q, 8443, https, %q)",
+					target.Host, target.Port, target.Scheme, target.TargetURL, endpointHost, endpointURL)
+			}
+			continue
+		}
 		expected, ok := want[target.Port]
 		if !ok {
 			t.Errorf("unexpected unanchored or unknown target port %d", target.Port)

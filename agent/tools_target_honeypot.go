@@ -13,6 +13,7 @@ import (
 
 type targetHoneypotSignalInput struct {
 	AssetID    int64  `json:"asset_id"`
+	IntentID   int64  `json:"intent_id,omitempty"`
 	Port       *int   `json:"port"`
 	Scheme     string `json:"scheme"`
 	Signal     string `json:"signal"`
@@ -25,6 +26,9 @@ func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (target
 	input.Scheme = strings.ToLower(strings.TrimSpace(input.Scheme))
 	if input.AssetID <= 0 {
 		return targetHoneypotSignalInput{}, fmt.Errorf("asset_id 必须为正整数")
+	}
+	if input.IntentID < 0 {
+		return targetHoneypotSignalInput{}, fmt.Errorf("intent_id 不能为负数")
 	}
 	if input.Port == nil || *input.Port < 1 || *input.Port > 65535 {
 		return targetHoneypotSignalInput{}, fmt.Errorf("port 必须为 1 到 65535 之间的整数")
@@ -52,18 +56,27 @@ func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (target
 // the operator view. The control plane owns exact-endpoint containment; the
 // Worker never chooses or expands its scope.
 func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
+	properties := map[string]any{
+		"asset_id":   idp("当前意图锚定的目标资产 id"),
+		"port":       intp("确认线索发生的目标服务端口"),
+		"scheme":     map[string]any{"type": "string", "enum": []string{"http", "https", "tcp"}, "description": "目标服务协议"},
+		"signal":     map[string]any{"type": "string", "enum": []string{"deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service"}, "description": "固定线索分类"},
+		"confidence": map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}, "description": "线索置信度"},
+	}
+	required := []string{"asset_id", "port", "scheme", "signal", "confidence"}
+	description := "登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。单一线索先记录为 suspected；仅 high 的交互陷阱/恶意文件投递，或控制面完成独立证据交叉验证后，才会规避精确端点。status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。"
+	if t.worker == "planner" {
+		properties["intent_id"] = idp("实际观察该线索的已完成 Worker 意图 id；该意图必须锚定 asset_id")
+		properties["confidence"] = map[string]any{"type": "string", "enum": []string{"low", "medium"}, "description": "Planner 结论只能作为低/中置信线索，最终由蜜罐 LLM 裁定"}
+		required = append(required, "intent_id")
+		description = "将已完成 Worker 轨迹中的具体蜜罐判断交给目标蜜罐 LLM 裁定。必须填写产生观察的 intent_id、该意图锚定的 asset_id、实际端口和协议。只提交固定分类与 low/medium 置信度；不能仅凭产品名/横幅上报，也不能直接隔离。suspected 回包表示需由 Runner 对精确端点做只读核验，HTTP/TCP/TLS 证据随后送入蜜罐 LLM。"
+	}
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
-		"登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。单一线索先记录为 suspected；仅 high 的交互陷阱/恶意文件投递，或控制面完成独立证据交叉验证后，才会规避精确端点。status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。",
-		obj(map[string]any{
-			"asset_id":   idp("当前意图锚定的目标资产 id"),
-			"port":       intp("确认线索发生的目标服务端口"),
-			"scheme":     map[string]any{"type": "string", "enum": []string{"http", "https", "tcp"}, "description": "目标服务协议"},
-			"signal":     map[string]any{"type": "string", "enum": []string{"deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service"}, "description": "固定线索分类"},
-			"confidence": map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}, "description": "线索置信度"},
-		}, "asset_id", "port", "scheme", "signal", "confidence"),
+		description,
+		obj(properties, required...),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			if t.targetHoneypotReporter == nil || t.taskID <= 0 || t.ownerNode <= 0 {
+			if t.targetHoneypotReporter == nil || t.taskID <= 0 || (t.worker != "planner" && t.ownerNode <= 0) {
 				return actool.Errorf("目标侧蜜罐线索上报未启用"), nil
 			}
 			var input targetHoneypotSignalInput
@@ -74,8 +87,17 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			intentID := t.ownerNode
+			if t.worker == "planner" {
+				if input.IntentID <= 0 || input.Confidence == "high" {
+					return actool.Errorf("Planner 必须引用已完成 Worker 意图，且只能提交 low 或 medium 置信度"), nil
+				}
+				intentID = input.IntentID
+			} else if input.IntentID != 0 {
+				return actool.Errorf("Worker 只能引用当前执行意图"), nil
+			}
 			outcome, err := t.targetHoneypotReporter(TargetHoneypotSignal{
-				TaskID: t.taskID, IntentID: t.ownerNode, AssetID: input.AssetID,
+				TaskID: t.taskID, IntentID: intentID, AssetID: input.AssetID,
 				Port: *input.Port, Scheme: input.Scheme,
 				Signal: input.Signal, Confidence: input.Confidence,
 			})
@@ -84,11 +106,13 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 			}
 			return jsonResult(map[string]any{
 				"asset_id":                     input.AssetID,
+				"risk_id":                      outcome.RiskID,
 				"port":                         *input.Port,
 				"scheme":                       input.Scheme,
 				"status":                       outcome.Status,
 				"operator_review_required":     false,
 				"additional_evidence_required": outcome.Status == "suspected",
+				"verification_intent_required": t.worker == "planner" && outcome.Status == "suspected",
 				"automatic_avoidance_applied":  outcome.AutomaticAvoidanceApplied,
 			})
 		},

@@ -247,6 +247,28 @@ func targetHoneypotServiceCandidates(item assetInputItem) []targetHoneypotServic
 		}
 		return "tcp"
 	}
+	addHTTPURL := func(rawURL string) {
+		target, err := url.Parse(strings.TrimSpace(rawURL))
+		if err != nil || target == nil || target.Hostname() == "" {
+			return
+		}
+		scheme := strings.ToLower(target.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return
+		}
+		port := 80
+		if scheme == "https" {
+			port = 443
+		}
+		if portText := target.Port(); portText != "" {
+			parsedPort, err := strconv.Atoi(portText)
+			if err != nil {
+				return
+			}
+			port = parsedPort
+		}
+		add(target.Hostname(), port, scheme, "")
+	}
 
 	switch strings.TrimSpace(item.Type) {
 	case "ip":
@@ -255,26 +277,7 @@ func targetHoneypotServiceCandidates(item assetInputItem) []targetHoneypotServic
 		}
 	case "service":
 		if strings.TrimSpace(item.URL) != "" {
-			target, err := url.Parse(strings.TrimSpace(item.URL))
-			if err != nil || target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" {
-				break
-			}
-			portText := target.Port()
-			var port int
-			if portText == "" {
-				if target.Scheme == "https" {
-					port = 443
-				} else {
-					port = 80
-				}
-			} else {
-				var err error
-				port, err = strconv.Atoi(portText)
-				if err != nil {
-					break
-				}
-			}
-			add(target.Hostname(), port, target.Scheme, "")
+			addHTTPURL(item.URL)
 		} else {
 			host := item.IP
 			if strings.TrimSpace(host) == "" {
@@ -282,6 +285,8 @@ func targetHoneypotServiceCandidates(item assetInputItem) []targetHoneypotServic
 			}
 			add(host, item.Port, "tcp", item.ServiceName)
 		}
+	case "endpoint":
+		addHTTPURL(item.URL)
 	}
 	return candidates
 }
@@ -395,6 +400,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			var results []result
 			var errs []errEntry
 			reportedHoneypotEndpoints := make(map[string]struct{})
+			honeypotCandidatesRegistered := false
 			cyberspaceAuthorized := false
 			if taskID > 0 {
 				var err error
@@ -583,15 +589,26 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						})
 						if reportErr != nil {
 							errs = append(errs, errEntry{Index: i, Error: "登记服务蜜罐评估候选失败"})
+						} else {
+							honeypotCandidatesRegistered = true
 						}
 					}
 				}
 			}
 
-			return jsonResult(map[string]any{
+			response := map[string]any{
 				"results": results,
 				"errors":  errs,
-			})
+			}
+			if honeypotCandidatesRegistered && t.targetHoneypotServiceProbe != nil {
+				completed, failed, probeErr := t.preflightTargetHoneypotServices(ctx)
+				probeResult := map[string]any{"completed": completed, "failed": failed}
+				if probeErr != nil {
+					probeResult["error"] = "蜜罐服务自动核验失败"
+				}
+				response["honeypot_probe"] = probeResult
+			}
+			return jsonResult(response)
 		},
 	)
 }

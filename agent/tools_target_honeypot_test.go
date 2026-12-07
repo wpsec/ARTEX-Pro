@@ -26,6 +26,10 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 			input: targetHoneypotSignalInput{AssetID: 7, Port: &port, Scheme: " HTTPS ", Signal: " interaction_trap ", Confidence: " high "},
 		},
 		{
+			name:  "Planner 可引用产生观察的意图",
+			input: targetHoneypotSignalInput{AssetID: 7, IntentID: 31, Port: &port, Scheme: "https", Signal: "inconsistent_service", Confidence: "medium"},
+		},
+		{
 			name:  "允许已确认的服务端口",
 			input: targetHoneypotSignalInput{AssetID: 7, Port: &port, Scheme: "https", Signal: "interaction_trap", Confidence: "high"},
 		},
@@ -54,6 +58,11 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 			input:   targetHoneypotSignalInput{Port: &port, Scheme: "https", Signal: "deception_fingerprint", Confidence: "low"},
 			wantErr: true,
 		},
+		{
+			name:    "拒绝负数意图编号",
+			input:   targetHoneypotSignalInput{AssetID: 7, IntentID: -1, Port: &port, Scheme: "https", Signal: "inconsistent_service", Confidence: "medium"},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -62,10 +71,11 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 				t.Fatalf("normalizeTargetHoneypotSignalInput(%+v) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
 			if !tt.wantErr {
-				if got.Signal != "interaction_trap" || got.Confidence != "high" {
+				if got.AssetID != tt.input.AssetID || got.IntentID != tt.input.IntentID || got.Port == nil ||
+					got.Signal != strings.TrimSpace(tt.input.Signal) || got.Confidence != strings.TrimSpace(tt.input.Confidence) {
 					t.Fatalf("normalized input = %+v", got)
 				}
-				if got.Port == nil || got.Scheme != "https" {
+				if got.Scheme != "https" {
 					t.Fatalf("normalized endpoint = %v/%q", got.Port, got.Scheme)
 				}
 				if tt.input.Port != nil && (got.Port == nil || *got.Port != *tt.input.Port) {
@@ -131,6 +141,34 @@ func TestWorkerToolsOnlyExposeTargetHoneypotReporterWhenWired(t *testing.T) {
 	})
 	if !containsWorkerTool(toolNames(tools.WorkerTools()), "report_target_honeypot_signal") {
 		t.Fatal("worker with reporter must expose target honeypot signal tool")
+	}
+}
+
+func TestPlannerToolsExposeTargetHoneypotReporterOnlyWhenWired(t *testing.T) {
+	tools := NewToolSet(nil, "planner")
+	if containsWorkerTool(toolNames(tools.PlannerTools()), "report_target_honeypot_signal") {
+		t.Fatal("planner without reporter must not expose target honeypot signal tool")
+	}
+	tools.SetTargetHoneypotReporter(func(TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
+		return TargetHoneypotReportResult{Status: "suspected", RiskID: 9}, nil
+	})
+	if !containsWorkerTool(toolNames(tools.PlannerTools()), "report_target_honeypot_signal") {
+		t.Fatal("planner with reporter must expose target honeypot signal tool")
+	}
+}
+
+func TestTargetHoneypotPlannerGuidanceRequiresStructuredHandoff(t *testing.T) {
+	for _, phrase := range []string{
+		"report_target_honeypot_signal",
+		"已完成 Worker 意图",
+		"low 或 medium",
+		"risk_id",
+		"HTTP/TCP/TLS",
+		"正常服务",
+	} {
+		if !strings.Contains(targetHoneypotPlannerGuidance, phrase) {
+			t.Errorf("Planner 蜜罐提示缺少规则 %q", phrase)
+		}
 	}
 }
 

@@ -94,7 +94,7 @@ const (
 )
 
 func validTargetHoneypotSource(value string) bool {
-	return value == "operator" || value == "detector" || value == "worker" || value == "aggregator"
+	return value == "operator" || value == "detector" || value == "worker" || value == "planner" || value == "aggregator"
 }
 
 func validTargetHoneypotSignal(value string) bool {
@@ -145,7 +145,7 @@ func normalizeTaskTargetHoneypotInput(input TaskTargetHoneypotInput) (TaskTarget
 	input.Confidence = strings.TrimSpace(input.Confidence)
 	input.Scheme = strings.ToLower(strings.TrimSpace(input.Scheme))
 	input.ApplicationProtocol = strings.ToLower(strings.TrimSpace(input.ApplicationProtocol))
-	if input.TaskID <= 0 || input.AssetID <= 0 || input.IntentID < 0 {
+	if input.TaskID <= 0 || input.AssetID <= 0 || input.IntentID < 0 || (input.Source == "planner" && input.IntentID <= 0) {
 		return TaskTargetHoneypotInput{}, fmt.Errorf("%w: task, asset and intent ids must be positive", ErrTaskTargetHoneypotInvalid)
 	}
 	if !validTargetHoneypotSource(input.Source) || !validTargetHoneypotSignal(input.Signal) || !validTargetHoneypotConfidence(input.Confidence) {
@@ -278,6 +278,7 @@ func (d *DB) ListTaskTargetHoneypotsSearchPage(taskID int64, assetIDs []int64, o
 				WHEN 'operator' THEN '操作员登记'
 				WHEN 'detector' THEN '行为检测器'
 				WHEN 'worker' THEN 'worker 线索'
+				WHEN 'planner' THEN '规划器线索'
 				WHEN 'aggregator' THEN '行为证据聚合'
 				ELSE ''
 			END), lower(%[1]s)) > 0 OR
@@ -609,7 +610,12 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 		FROM exploration_nodes intent
 		JOIN exploration_anchors anchor ON anchor.node_id=intent.id AND anchor.asset_id=asset.id
 		WHERE intent.id=$3 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-	  ))
+		  ))
+		  AND ($4 <> 'planner' OR EXISTS (
+			SELECT 1 FROM exploration_nodes observed_intent
+			WHERE observed_intent.id=$3 AND observed_intent.exploration_id=task.exploration_id
+			  AND observed_intent.kind='intent' AND observed_intent.state IN ('done','blocked','exhausted','stopped')
+		  ))
 		ON CONFLICT (task_id, asset_id, target_port, target_scheme) DO UPDATE
 	SET intent_id=CASE WHEN task_target_honeypots.status IN ('avoided','isolated')
 	                       THEN task_target_honeypots.intent_id

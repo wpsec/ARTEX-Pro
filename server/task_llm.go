@@ -638,6 +638,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetRequireFindingEndpoint(t.AntiHoneypotEnabled)
+	if t.AntiHoneypotEnabled {
+		pl.SetTargetHoneypotReporter(s.targetHoneypotSignalReporterWithSource(t, "planner", false))
+	}
 	if t.AntiHoneypotEnabled && s.antiHoneypotRunnerAvailable() {
 		pl.SetCommandRunner(s.workerCommandRunner)
 	}

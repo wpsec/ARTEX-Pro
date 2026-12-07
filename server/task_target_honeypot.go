@@ -67,7 +67,7 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			if err != nil {
 				return agent.TargetHoneypotReportResult{}, err
 			}
-			return agent.TargetHoneypotReportResult{Status: risk.Status}, nil
+			return agent.TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
 		}
 		return s.recordTargetHoneypotSignal(task, taskID, source, preserveHighConfidence, signal, nil)
 	}
@@ -155,7 +155,7 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		}
 	}
 	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, evidence)
-	return agent.TargetHoneypotReportResult{Status: db.TaskTargetHoneypotStatusSuspected}, nil
+	return agent.TargetHoneypotReportResult{RiskID: decision.Risk.ID, Status: db.TaskTargetHoneypotStatusSuspected}, nil
 }
 
 // corroboratedTargetHoneypotInput records the control-plane conclusion, rather
@@ -173,6 +173,7 @@ func targetHoneypotReportResult(result *db.TaskTargetHoneypotIsolation) agent.Ta
 		return agent.TargetHoneypotReportResult{}
 	}
 	return agent.TargetHoneypotReportResult{
+		RiskID:                    result.Risk.ID,
 		Status:                    result.Risk.Status,
 		AutomaticAvoidanceApplied: result.AvoidanceApplied,
 	}
