@@ -2,7 +2,9 @@ package db
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -244,8 +246,34 @@ func (s *ExplorationStore) OriginFactID() (int64, error) {
 
 const maxTargetHoneypotServiceAuditAssetBatch = 64
 
+type targetHoneypotServiceAuditInventory struct {
+	Type        string        `json:"type"`
+	IP          string        `json:"ip"`
+	Domain      string        `json:"domain"`
+	URL         string        `json:"url"`
+	Port        int           `json:"port"`
+	ServiceType string        `json:"service_type"`
+	ServiceName string        `json:"service_name"`
+	OpenPorts   []PortService `json:"open_ports"`
+}
+
+func targetHoneypotServiceAuditInventoryHash(inventory targetHoneypotServiceAuditInventory) (string, error) {
+	sort.Slice(inventory.OpenPorts, func(i, j int) bool {
+		if inventory.OpenPorts[i].Port != inventory.OpenPorts[j].Port {
+			return inventory.OpenPorts[i].Port < inventory.OpenPorts[j].Port
+		}
+		return inventory.OpenPorts[i].Service < inventory.OpenPorts[j].Service
+	})
+	payload, err := json.Marshal(inventory)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(payload)
+	return hex.EncodeToString(digest[:]), nil
+}
+
 // EnsureTargetHoneypotServiceAuditIntent returns an active audit or schedules one
-// bounded read-only audit for task-authorized service assets not yet audited.
+// bounded read-only audit for task-authorized service inventory not yet audited.
 // The boolean is true while a worker must finish that audit before planning resumes.
 func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, assetIDs []int64) (int64, bool, error) {
 	if s == nil || s.db == nil || s.expID <= 0 || taskID <= 0 {
@@ -299,24 +327,79 @@ func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, 
 		return pendingIntentID.Int64, true, nil
 	}
 
+	requestedIDs := make([]int64, 0, len(requested))
+	for id := range requested {
+		requestedIDs = append(requestedIDs, id)
+	}
+	sort.Slice(requestedIDs, func(i, j int) bool { return requestedIDs[i] < requestedIDs[j] })
+
+	rows, err := tx.Query(`SELECT id, type, COALESCE(ip,''), COALESCE(domain,''), COALESCE(url,''),
+			COALESCE(port,0), COALESCE(service_type,''), COALESCE(service_name,''),
+			COALESCE(array_to_json(open_ports)::text,'[]')
+			FROM assets WHERE id=ANY($2) AND $1=ANY(task_ids)
+			  AND type IN ('ip','service','endpoint') ORDER BY id`, taskID, requestedIDs)
+	if err != nil {
+		return 0, false, err
+	}
+	validated := make([]int64, 0, len(requestedIDs))
+	inventoryHashes := make(map[int64]string, len(requestedIDs))
+	for rows.Next() {
+		var id int64
+		var inventory targetHoneypotServiceAuditInventory
+		var openPortsJSON []byte
+		if err := rows.Scan(&id, &inventory.Type, &inventory.IP, &inventory.Domain, &inventory.URL,
+			&inventory.Port, &inventory.ServiceType, &inventory.ServiceName, &openPortsJSON); err != nil {
+			rows.Close()
+			return 0, false, err
+		}
+		if len(openPortsJSON) > 0 {
+			if err := json.Unmarshal(openPortsJSON, &inventory.OpenPorts); err != nil {
+				rows.Close()
+				return 0, false, fmt.Errorf("decode target honeypot service inventory: %w", err)
+			}
+		}
+		fingerprint, err := targetHoneypotServiceAuditInventoryHash(inventory)
+		if err != nil {
+			rows.Close()
+			return 0, false, fmt.Errorf("hash target honeypot service inventory: %w", err)
+		}
+		validated = append(validated, id)
+		inventoryHashes[id] = fingerprint
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, false, err
+	}
+	if len(validated) == 0 {
+		return 0, false, nil
+	}
+
 	coveredRows, err := tx.Query(`
-		SELECT DISTINCT anchor.asset_id
+		SELECT DISTINCT anchor.asset_id,
+		       audit.payload->'target_honeypot_service_inventory_hashes'->>(anchor.asset_id::text)
 		FROM exploration_nodes audit
 		JOIN exploration_anchors anchor ON anchor.node_id=audit.id
 		WHERE audit.exploration_id=$1 AND audit.kind='intent'
 		  AND audit.payload->>'target_honeypot_service_audit'='true'
-		  AND audit.state='done'`, s.expID)
+		  AND audit.state='done'
+		  AND audit.payload ? 'target_honeypot_service_inventory_hashes'`, s.expID)
 	if err != nil {
 		return 0, false, err
 	}
 	covered := make(map[int64]struct{})
 	for coveredRows.Next() {
-		var id int64
-		if err := coveredRows.Scan(&id); err != nil {
+		var assetID int64
+		var fingerprint sql.NullString
+		if err := coveredRows.Scan(&assetID, &fingerprint); err != nil {
 			coveredRows.Close()
 			return 0, false, err
 		}
-		covered[id] = struct{}{}
+		if fingerprint.Valid && fingerprint.String == inventoryHashes[assetID] {
+			covered[assetID] = struct{}{}
+		}
 	}
 	if err := coveredRows.Err(); err != nil {
 		coveredRows.Close()
@@ -327,50 +410,28 @@ func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, 
 	}
 
 	assetIDs = assetIDs[:0]
-	for id := range requested {
+	for _, id := range validated {
 		if _, exists := covered[id]; !exists {
 			assetIDs = append(assetIDs, id)
 		}
 	}
-	sort.Slice(assetIDs, func(i, j int) bool { return assetIDs[i] < assetIDs[j] })
 	if len(assetIDs) == 0 {
 		return 0, false, nil
 	}
-
-	rows, err := tx.Query(`SELECT id FROM assets
-		WHERE id=ANY($2) AND $1=ANY(task_ids)
-		  AND type IN ('ip','service','endpoint') ORDER BY id`, taskID, assetIDs)
-	if err != nil {
-		return 0, false, err
+	if len(assetIDs) > maxTargetHoneypotServiceAuditAssetBatch {
+		assetIDs = assetIDs[:maxTargetHoneypotServiceAuditAssetBatch]
 	}
-	validated := make([]int64, 0, len(assetIDs))
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return 0, false, err
-		}
-		validated = append(validated, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, false, err
-	}
-	if err := rows.Close(); err != nil {
-		return 0, false, err
-	}
-	if len(validated) > maxTargetHoneypotServiceAuditAssetBatch {
-		validated = validated[:maxTargetHoneypotServiceAuditAssetBatch]
-	}
-	if len(validated) == 0 {
-		return 0, false, nil
+	hashesForBatch := make(map[string]string, len(assetIDs))
+	for _, id := range assetIDs {
+		hashesForBatch[strconv.FormatInt(id, 10)] = inventoryHashes[id]
 	}
 
 	payload, err := json.Marshal(map[string]any{
-		"summary":                           "对任务已授权资产清单中的服务执行只读核验，并将响应交由蜜罐识别模型评估",
-		"target_honeypot_service_audit":     true,
-		"target_honeypot_service_asset_ids": validated,
-		"asset_ids":                         validated,
+		"summary":                                  "对任务已授权资产清单中的服务执行只读核验，并将响应交由蜜罐识别模型评估",
+		"target_honeypot_service_audit":            true,
+		"target_honeypot_service_asset_ids":        assetIDs,
+		"target_honeypot_service_inventory_hashes": hashesForBatch,
+		"asset_ids":                                assetIDs,
 	})
 	if err != nil {
 		return 0, false, err
@@ -381,7 +442,7 @@ func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, 
 		VALUES ($1,'intent',$2,9,'open','planner') RETURNING id`, s.expID, string(payload)).Scan(&intentID); err != nil {
 		return 0, false, err
 	}
-	for _, assetID := range validated {
+	for _, assetID := range assetIDs {
 		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, intentID, assetID); err != nil {
 			return 0, false, err
 		}

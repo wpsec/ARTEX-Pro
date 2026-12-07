@@ -262,6 +262,9 @@ func (s *Server) reassessTargetHoneypotsAfterFacts(task *Task, taskID int64, fac
 		if !hasDirectEvidence {
 			continue
 		}
+		// Preserve facts from the reporting intent; the ordinary queue path only
+		// reloads facts from the candidate's original intent.
+		evidence.RelatedFacts = currentFacts
 		s.queueTargetHoneypotLLMAssessment(task, risk, evidence)
 	}
 	return firstErr

@@ -418,6 +418,9 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 		updated.RelatedFacts[0].Summary != "8080 的海康路径与服务声明不一致" {
 		t.Fatalf("new fact did not reach the refreshed LLM input: %+v", updated.RelatedFacts)
 	}
+	if len(updated.CurrentFactIntentIDs) != 1 || updated.CurrentFactIntentIDs[0] != factIntentID {
+		t.Fatalf("running fact source was not preserved for LLM validation: %v", updated.CurrentFactIntentIDs)
+	}
 	if err := s.targetHoneypotFactReporter(task)([]agent.TargetHoneypotFact{{
 		FactID: updated.RelatedFacts[0].FactID, IntentID: factIntentID, AssetIDs: []int64{serviceID},
 	}}); err != nil {
@@ -646,7 +649,7 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 		t.Fatal(err)
 	}
 	if len(activities) != 2 || activities[0].IntentID != intentID || activities[0].IntentState != "done" ||
-		activities[0].ContextRelation != "same_host_asset" || activities[0].ToolUseID != activities[1].ToolUseID ||
+		activities[0].AssetID != serviceIDs[0] || activities[0].ContextRelation != "same_endpoint_port" || activities[0].ToolUseID != activities[1].ToolUseID ||
 		activities[0].Kind != "tool_use" || activities[1].Kind != "tool_result" ||
 		activities[0].MatchedEndpoint != "http://192.0.2.209:8080" || activities[0].EndpointMatchBasis != "scheme_host_port" {
 		t.Fatalf("8080 historical request/response provenance mismatch: %+v", activities)
@@ -669,8 +672,12 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 	if !summary.HTTPExchangeAvailable {
 		t.Fatal("direct HTTP exchange missing from service assessment")
 	}
+	llmFactEvidence := make(map[string]struct{}, len(summary.RelatedFacts))
+	for _, fact := range summary.RelatedFacts {
+		llmFactEvidence[fact.Evidence] = struct{}{}
+	}
 	for _, value := range wantEvidence {
-		if !strings.Contains(string(payload), value) {
+		if _, ok := llmFactEvidence[value]; !ok {
 			t.Errorf("LLM assessment payload omitted completed evidence %q", value)
 		}
 	}
@@ -1099,16 +1106,22 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
-	if len(provider.requests[0].System) != 5 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
+	if len(provider.requests[0].System) != 8 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
 		provider.requests[0].System[2] != targetHoneypotLLMRelatedFactsSystem ||
-		provider.requests[0].System[3] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[0].System[4] != targetHoneypotLLMPlannerSummarySystem ||
-		len(provider.requests[1].System) != 6 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
-		provider.requests[1].System[3] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[1].System[4] != targetHoneypotLLMPlannerSummarySystem ||
-		provider.requests[1].System[5] != targetHoneypotLLMFormatRetrySystem ||
+		provider.requests[0].System[3] != targetHoneypotLLMRelatedActivitySystem ||
+		provider.requests[0].System[4] != targetHoneypotLLMActivityEndpointSystem ||
+		provider.requests[0].System[5] != targetHoneypotLLMActivityMatchBasisSystem ||
+		provider.requests[0].System[6] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[0].System[7] != targetHoneypotLLMPlannerSummarySystem ||
+		len(provider.requests[1].System) != 9 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
+		provider.requests[1].System[3] != targetHoneypotLLMRelatedActivitySystem ||
+		provider.requests[1].System[4] != targetHoneypotLLMActivityEndpointSystem ||
+		provider.requests[1].System[5] != targetHoneypotLLMActivityMatchBasisSystem ||
+		provider.requests[1].System[6] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[1].System[7] != targetHoneypotLLMPlannerSummarySystem ||
+		provider.requests[1].System[8] != targetHoneypotLLMFormatRetrySystem ||
 		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() {
-		t.Fatalf("format retry changed evidence or omitted correction instruction: requests=%+v", provider.requests)
+		t.Fatalf("format retry system/evidence mismatch: first_system=%d second_system=%d", len(provider.requests[0].System), len(provider.requests[1].System))
 	}
 	if !strings.Contains(targetHoneypotLLMSystem, "adversarial_analysis") ||
 		!strings.Contains(targetHoneypotLLMAdversarialSystem, "认证与权限边界") ||

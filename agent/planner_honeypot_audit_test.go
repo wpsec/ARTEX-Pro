@@ -226,20 +226,26 @@ func TestEnsureTargetHoneypotServiceAuditIntentContinuesAfterBatchLimit(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	var testAssetIDs []int64
 	t.Cleanup(func() {
 		if err := pg.DeleteTask(task.ID); err != nil {
 			t.Errorf("delete test task: %v", err)
+		}
+		if _, err := pg.Assets().DeleteByIDs(testAssetIDs); err != nil {
+			t.Errorf("delete test assets: %v", err)
 		}
 	})
 
 	assets := pg.Assets()
 	for i := 1; i <= serviceAuditBatchSize+1; i++ {
-		ip := fmt.Sprintf("198.51.100.%d", i)
-		if _, err := assets.UpsertIP(db.UpsertIPReq{
+		ip := fmt.Sprintf("2001:db8::%x", task.ID*100+int64(i))
+		assetID, err := assets.UpsertIP(db.UpsertIPReq{
 			IP: ip, OpenPorts: []db.PortService{{Port: 30000 + i, Service: "tcp"}}, TaskID: task.ID,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("insert task service asset %s: %v", ip, err)
 		}
+		testAssetIDs = append(testAssetIDs, assetID)
 	}
 
 	exploration := pg.Exploration(task.ExplorationID)
@@ -291,5 +297,69 @@ func TestEnsureTargetHoneypotServiceAuditIntentContinuesAfterBatchLimit(t *testi
 	}
 	if id, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || pending || id != 0 {
 		t.Fatalf("completed inventory audit=(%d, %v), err=%v; want no pending audit", id, pending, err)
+	}
+
+	previouslyAuditedAssets, err := assets.GetByIDs(firstPayload.AssetIDs)
+	if err != nil {
+		t.Fatalf("load previously audited assets: %v", err)
+	}
+	var changedAssetID int64
+	var changedIP string
+	for _, asset := range previouslyAuditedAssets {
+		if asset != nil && asset.Type == "ip" && len(asset.OpenPorts) > 0 {
+			changedAssetID, changedIP = asset.ID, asset.IP
+			break
+		}
+	}
+	if changedAssetID == 0 || changedIP == "" {
+		t.Fatal("first service audit batch has no IP asset to update")
+	}
+	usedPorts := make(map[string]struct{})
+	for _, openPort := range previouslyAuditedAssets {
+		if openPort == nil || openPort.ID != changedAssetID {
+			continue
+		}
+		for _, service := range openPort.OpenPorts {
+			usedPorts[fmt.Sprint(service["port"])] = struct{}{}
+		}
+	}
+	addedPort := 41001
+	for ; addedPort <= 65535; addedPort++ {
+		if _, exists := usedPorts[fmt.Sprint(addedPort)]; !exists {
+			break
+		}
+	}
+	if addedPort > 65535 {
+		t.Fatal("no unused TCP port available for inventory mutation")
+	}
+	addedPortAssetID, err := assets.UpsertIP(db.UpsertIPReq{
+		IP: changedIP, OpenPorts: []db.PortService{{Port: addedPort, Service: "http"}}, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatalf("add service to previously audited IP asset: %v", err)
+	}
+	changedAuditID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration)
+	if err != nil || !pending || changedAuditID <= secondID {
+		t.Fatalf("changed service inventory audit=(%d, %v), err=%v", changedAuditID, pending, err)
+	}
+	changedAudit, err := exploration.GetNode(changedAuditID)
+	if err != nil || changedAudit == nil {
+		t.Fatalf("load changed inventory audit: intent=%v err=%v", changedAudit, err)
+	}
+	var changedPayload struct {
+		AssetIDs        []int64           `json:"asset_ids"`
+		InventoryHashes map[string]string `json:"target_honeypot_service_inventory_hashes"`
+	}
+	if err := json.Unmarshal(changedAudit.Payload, &changedPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(changedPayload.AssetIDs) != 1 || changedPayload.AssetIDs[0] != changedAssetID || addedPortAssetID != changedAssetID || changedPayload.InventoryHashes[fmt.Sprint(changedAssetID)] == "" {
+		t.Fatalf("changed inventory audit did not isolate the updated asset and fingerprint: %+v", changedPayload)
+	}
+	if changed, err := exploration.CompareAndSetIntentState(changedAuditID, "open", "done"); err != nil || !changed {
+		t.Fatalf("complete changed inventory audit: changed=%v err=%v", changed, err)
+	}
+	if id, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || pending || id != 0 {
+		t.Fatalf("unchanged inventory after re-audit=(%d, %v), err=%v; want no pending audit", id, pending, err)
 	}
 }
