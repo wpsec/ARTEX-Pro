@@ -933,6 +933,57 @@ func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotLLMCountsPathsInsideAggregatedObservedFact(t *testing.T) {
+	port, intentID := 8080, int64(42)
+	routes := []string{
+		`GET /api/v1/device/info returns 404 (404 page not found)`,
+		`GET /api/v1/system/status returns 404 (404 page not found)`,
+		`POST /api/v1/auth/session returns 404 (404 page not found)`,
+	}
+	fact := targetHoneypotLLMRelatedFact{
+		AssetID: 17, AssetURL: "http://192.0.2.10:8080/", Port: port, Scheme: "http",
+		ServiceType: "http", ServiceName: "httpd", ContextRelation: "same_endpoint_port",
+		FactID: 101, IntentID: intentID, IntentState: "done", Summary: "多个声明能力路径统一返回未实现响应",
+		Detail: strings.Join(routes, "; "), Evidence: strings.Join(routes, "; "), Confidence: "observed",
+	}
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http",
+		IntentID: &intentID, Signal: "service_observation", Confidence: "low",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		RelatedFacts: []targetHoneypotLLMRelatedFact{fact},
+		TargetURL:    "http://192.0.2.10:8080/", RequestMethod: http.MethodGet,
+		ResponseStatus: http.StatusNotFound, ResponseBody: []byte("404 page not found"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil {
+		t.Fatalf("serialize aggregated route evidence: %v", err)
+	}
+	response := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"cross_service_comparison","reason_code":"prioritize_independent_verification","adversarial_analysis":"多条路径表现出一致的未实现响应，需要与服务声明核对；认证、代理或部分部署仍需结合输入事实验证。"}`
+	provider := &honeypotResponseSequenceProvider{responses: []string{response}}
+	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, payload, summary, 512); err != nil {
+		t.Fatalf("submit aggregated route evidence to LLM: %v", err)
+	}
+	if len(provider.requests) != 1 {
+		t.Fatalf("LLM request count=%d; want 1", len(provider.requests))
+	}
+	llmInput := provider.requests[0].Messages[0].Text()
+	for _, route := range routes {
+		if !strings.Contains(llmInput, route) {
+			t.Errorf("LLM input omitted route observation %q", route)
+		}
+	}
+	llmSystem := strings.Join(provider.requests[0].System, "\n")
+	for _, rule := range []string{"不按 fact 对象数量计算", "一条 confidence=observed 的事实", "汇总判断拆成多条证据"} {
+		if !strings.Contains(llmSystem, rule) {
+			t.Errorf("LLM instructions omitted aggregated-fact route rule %q", rule)
+		}
+	}
+}
+
 func TestTargetHoneypotLLMKeepsIPAnchoredFactsAtHostScope(t *testing.T) {
 	port, intentID := 8080, int64(42)
 	risk := &db.TaskTargetHoneypot{
