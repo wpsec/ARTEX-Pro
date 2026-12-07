@@ -327,6 +327,8 @@ export const api = {
     post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/isolate`),
   resolveTaskTargetHoneypot: (id: string, riskID: number) =>
     post<TaskTargetHoneypot>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/resolve`),
+  restoreTaskTargetHoneypot: (id: string, riskID: number) =>
+    post<TaskTargetHoneypot>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/restore`),
   writeTaskReports: (id: string) =>
     post<{ queued: number; started: number }>(`/tasks/${encodeURIComponent(id)}/report-recovery`),
   createTask: (input: {

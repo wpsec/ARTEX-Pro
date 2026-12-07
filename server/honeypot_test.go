@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/agent"
@@ -226,6 +227,59 @@ func TestTargetHoneypotPortUsesObservedOrProtocolDefaultPort(t *testing.T) {
 				t.Fatalf("targetHoneypotPort(%q)=%d, want %d", tt.target, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRestoreTaskTargetHoneypotHandlerReopensRiskAndRecordsAudit(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	taskRow, err := pg.CreateTaskWithOptions("蜜罐恢复接口测试", "验证误操作恢复", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(taskRow.ID) })
+	assetID, err := pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "https://127.0.0.1:18499", TaskID: taskRow.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk, err := pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskRow.ID, AssetID: assetID, Port: 18499, Scheme: "https",
+		Source: "detector", Signal: "inconsistent_service", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.IsolateTaskTargetHoneypot(taskRow.ID, risk.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.ResolveTaskTargetHoneypot(taskRow.ID, risk.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	task := taskFromPG(taskRow, nil, nil)
+	s := &Server{m: &Manager{pg: pg, assets: pg.Assets(), tasks: map[string]*Task{task.ID: task}}}
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/restore/target-honeypots/1/restore", nil)
+	req.SetPathValue("id", task.ID)
+	req.SetPathValue("riskID", strconv.FormatInt(risk.ID, 10))
+	res := httptest.NewRecorder()
+	s.restoreTaskTargetHoneypot(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("restore status=%d body=%s", res.Code, res.Body.String())
+	}
+	var restored db.TaskTargetHoneypot
+	if err := json.NewDecoder(res.Body).Decode(&restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.ID != risk.ID || restored.Status != db.TaskTargetHoneypotStatusSuspected {
+		t.Fatalf("restored response=%+v", restored)
+	}
+	var auditCount int
+	if err := pg.QueryRow(`SELECT count(*) FROM task_security_events WHERE task_id=$1 AND event_type='target_honeypot_restored'`, taskRow.ID).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if auditCount != 1 {
+		t.Fatalf("restore audit events=%d, want 1", auditCount)
 	}
 }
 

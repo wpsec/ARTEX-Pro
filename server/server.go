@@ -878,6 +878,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/llm-assessment/retry", s.retryTaskTargetHoneypotLLMAssessment)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/isolate", s.isolateTaskTargetHoneypot)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/resolve", s.resolveTaskTargetHoneypot)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/restore", s.restoreTaskTargetHoneypot)
 	mux.HandleFunc("POST /api/tasks/{id}/report-recovery", s.writeTaskReports)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)

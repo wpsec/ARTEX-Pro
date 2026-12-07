@@ -520,6 +520,7 @@ function TaskTargetHoneypotsCard({
   const [currentRisks, setCurrentRisks] = React.useState(risks);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [resolveRisk, setResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
+  const [restoreRisk, setRestoreRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [legacyResolveRisk, setLegacyResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
 
@@ -581,6 +582,33 @@ function TaskTargetHoneypotsCard({
       setBusyRiskID(null);
     }
   };
+
+  const restore = async () => {
+    if (!restoreRisk) return;
+    setBusyRiskID(restoreRisk.id);
+    try {
+      const updated = await api.restoreTaskTargetHoneypot(taskId, restoreRisk.id);
+      applyRisk({ ...updated, asset_label: restoreRisk.asset_label, llm_assessment: undefined });
+      toast.success("已恢复为待复核；此前的端点拦截规则保持关闭");
+      setRestoreRisk(null);
+    } catch (reason) {
+      toast.error(`恢复失败：${reason instanceof Error ? reason.message : String(reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
+  const resolveActionIsFalsePositive = resolveRisk?.status === "suspected";
+  let resolveDialogTitle = "确认解除端点规避？";
+  let resolveDialogDescription = "仅在确认当前线索为误报时继续。";
+  let resolveConfirmLabel = busyRiskID != null ? "解除中" : "确认解除规避";
+  if (resolveActionIsFalsePositive && resolveRisk) {
+    resolveDialogTitle = "确认标记为非蜜罐？";
+    resolveDialogDescription = `将关闭 ${resolveRisk.asset_label || "目标服务"} · ${resolveRisk.port}/${resolveRisk.scheme} 的当前蜜罐线索。后续出现新的独立证据时，系统仍会重新识别。`;
+    resolveConfirmLabel = busyRiskID != null ? "标记中" : "确认标记为非蜜罐";
+  } else if (resolveRisk) {
+    resolveDialogDescription = `将解除 ${resolveRisk.asset_label || "目标服务"} · ${resolveRisk.port}/${resolveRisk.scheme} 的端点拦截。任务可重新访问该服务；误操作后可从已解除记录恢复为待复核。`;
+  }
 
   return (
     <Card>
@@ -743,14 +771,20 @@ function TaskTargetHoneypotsCard({
                             variant={risk.status === "suspected" ? "destructive" : "ghost"}
                             disabled={busyRiskID === risk.id}
                             onClick={() => {
-                              if (risk.status === "suspected") {
-                                setResolveRisk(risk);
-                                return;
-                              }
-                              void resolve(risk);
+                              setResolveRisk(risk);
                             }}
                           >
                             {targetHoneypotResolveLabel(risk)}
+                          </Button>
+                        )}
+                        {risk.status === "resolved" && !legacy && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busyRiskID === risk.id}
+                            onClick={() => setRestoreRisk(risk)}
+                          >
+                            恢复待复核
                           </Button>
                         )}
                       </>
@@ -766,12 +800,8 @@ function TaskTargetHoneypotsCard({
       <AlertDialog open={Boolean(resolveRisk)} onOpenChange={(open) => !open && busyRiskID == null && setResolveRisk(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>确认标记为非蜜罐？</AlertDialogTitle>
-            <AlertDialogDescription>
-              {resolveRisk
-                ? `将关闭 ${resolveRisk.asset_label || "目标服务"} · ${resolveRisk.port}/${resolveRisk.scheme} 的当前蜜罐线索。后续出现新的独立证据时，系统仍会重新识别。`
-                : "仅在确认当前线索为误报时继续。"}
-            </AlertDialogDescription>
+            <AlertDialogTitle>{resolveDialogTitle}</AlertDialogTitle>
+            <AlertDialogDescription>{resolveDialogDescription}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
@@ -784,7 +814,35 @@ function TaskTargetHoneypotsCard({
               }}
             >
               {busyRiskID != null ? <Spinner data-icon="inline-start" /> : <ShieldAlertIcon data-icon="inline-start" />}
-              {busyRiskID != null ? "标记中" : "确认标记为非蜜罐"}
+              {resolveConfirmLabel}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={Boolean(restoreRisk)}
+        onOpenChange={(open) => !open && busyRiskID == null && setRestoreRisk(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>恢复为待复核？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {restoreRisk
+                ? `${restoreRisk.asset_label || "目标服务"} · ${restoreRisk.port}/${restoreRisk.scheme} 将重新列为可疑并可继续复核。此前关闭的端点拦截规则不会自动启用。`
+                : "该端点将重新进入蜜罐复核状态。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busyRiskID != null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={busyRiskID != null}
+              onClick={(event) => {
+                event.preventDefault();
+                void restore();
+              }}
+            >
+              {busyRiskID != null ? <Spinner data-icon="inline-start" /> : null}
+              {busyRiskID != null ? "恢复中" : "恢复待复核"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

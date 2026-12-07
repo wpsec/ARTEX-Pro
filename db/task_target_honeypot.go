@@ -968,6 +968,36 @@ func (d *DB) ResolveTaskTargetHoneypot(taskID, riskID int64) (*TaskTargetHoneypo
 	return risk, nil
 }
 
+// RestoreTaskTargetHoneypot returns a resolved endpoint to review without
+// re-enabling the containment rule that was previously disabled.
+func (d *DB) RestoreTaskTargetHoneypot(taskID, riskID int64) (*TaskTargetHoneypot, error) {
+	if taskID <= 0 || riskID <= 0 {
+		return nil, fmt.Errorf("%w: task and risk ids must be positive", ErrTaskTargetHoneypotInvalid)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	risk, err := scanTaskTargetHoneypot(tx.QueryRow(`
+		UPDATE task_target_honeypots
+		SET status='suspected', resolved_at=NULL, isolated_at=NULL, avoided_at=NULL,
+		    verified_at=NULL, verification_basis=''
+		WHERE id=$1 AND task_id=$2 AND status='resolved'
+		RETURNING `+taskTargetHoneypotCols, riskID, taskID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: resolved risk does not exist", ErrTaskTargetHoneypotNotFound)
+		}
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return risk, nil
+}
+
 // BlockRuleIDValid keeps a containment invariant explicit at the status
 // transition boundary instead of treating a missing rule as an implicit allow.
 func (risk *TaskTargetHoneypot) BlockRuleIDValid() bool {

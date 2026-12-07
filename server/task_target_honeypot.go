@@ -742,3 +742,27 @@ func (s *Server) resolveTaskTargetHoneypot(w http.ResponseWriter, r *http.Reques
 	taskTargetHoneypotLLMAssessmentFeedback(s, taskID, riskID, db.TaskTargetHoneypotLLMAssessmentRejected)
 	writeJSON(w, http.StatusOK, risk)
 }
+
+func (s *Server) restoreTaskTargetHoneypot(w http.ResponseWriter, r *http.Request) {
+	task, taskID, pg, ok := s.targetHoneypotTask(w, r)
+	if !ok {
+		return
+	}
+	riskID, ok := pathInt(r, "riskID")
+	if !ok || riskID <= 0 {
+		writeErr(w, http.StatusBadRequest, "风险记录 id 无效")
+		return
+	}
+	risk, err := pg.RestoreTaskTargetHoneypot(taskID, riskID)
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
+	if _, err := pg.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
+		TaskID: taskID, Source: "target_asset", EventType: "target_honeypot_restored", Severity: "info", Detail: "classification=operator_reopened_for_review",
+	}); err != nil {
+		log.Printf("[honeypot-avoidance] task %d 写入恢复复核审计事件失败: %v", taskID, err)
+	}
+	task.Notify()
+	writeJSON(w, http.StatusOK, risk)
+}

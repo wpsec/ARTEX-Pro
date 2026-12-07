@@ -315,3 +315,61 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 		t.Fatalf("verification endpoint=%+v err=%v", endpoint, err)
 	}
 }
+
+func TestRestoreResolvedTaskTargetHoneypotReturnsToReviewWithoutReenablingRule(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTaskWithOptions("蜜罐恢复复核", "验证误操作恢复", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-restore-%d.example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1`, domain); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 8080, Scheme: "http",
+		Source: "detector", Signal: "inconsistent_service", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolation, err := d.IsolateTaskTargetHoneypot(task.ID, risk.ID)
+	if err != nil || isolation == nil || isolation.Risk == nil || !isolation.Risk.BlockRuleIDValid() {
+		t.Fatalf("isolate risk=(%+v), err=%v", isolation, err)
+	}
+	resolved, err := d.ResolveTaskTargetHoneypot(task.ID, risk.ID)
+	if err != nil || resolved.Status != TaskTargetHoneypotStatusResolved {
+		t.Fatalf("resolve risk=(%+v), err=%v", resolved, err)
+	}
+
+	restored, err := d.RestoreTaskTargetHoneypot(task.ID, risk.ID)
+	if err != nil {
+		t.Fatalf("restore risk: %v", err)
+	}
+	if restored.Status != TaskTargetHoneypotStatusSuspected || restored.Verified || restored.VerificationBasis != "" ||
+		restored.ResolvedAt != nil || restored.IsolatedAt != nil || restored.AvoidedAt != nil {
+		t.Fatalf("restored risk retained stale containment state: %+v", restored)
+	}
+	var ruleEnabled bool
+	if err := d.QueryRow(`SELECT enabled FROM task_intercept_rules WHERE id=$1`, *restored.BlockRuleID).Scan(&ruleEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if ruleEnabled {
+		t.Fatal("restoring a resolved risk must not silently re-enable its old containment rule")
+	}
+}
