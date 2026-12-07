@@ -239,6 +239,99 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	}
 }
 
+func TestTargetHoneypotLLMPayloadLoadsCompletedEndpointFactsFromTaskGraph(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	task, err := m.CreateTask("蜜罐事实交接测试", "只验证已完成的授权端点事实进入评估输入", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+			t.Errorf("delete test task: %v", err)
+		}
+	})
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const host = "192.0.2.209"
+	serviceID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "http://192.0.2.209:8080/", IP: host, TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpointID, err := m.Assets().UpsertEndpoint(db.UpsertEndpointReq{
+		URL: "http://192.0.2.209:8080/device/fixture", Method: http.MethodGet, IP: host, TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := task.Store.AddIntent(map[string]any{"summary": "检查设备服务路径"}, 1, []int64{endpointID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	factID, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary":    "声明的设备服务路径不可用",
+		"detail":     "已完成的路径核验发现，设备登录页面声明的服务路径返回统一 404。",
+		"evidence":   "GET /device/fixture -> 404",
+		"confidence": "observed",
+	}, 5, "confirmed", "worker", []int64{endpointID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(intentID, db.RelYields, factID); err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(intentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	port, riskIntentID := 8080, intentID
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: taskID, AssetID: serviceID, Port: &port, Scheme: "http",
+		IntentID: &riskIntentID, Signal: "service_observation", Confidence: "low",
+	}
+	related, err := m.Assets().TargetHoneypotRelatedAssets(taskID, host, port, "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, err := targetHoneypotRelatedFacts(task.Store, &db.Asset{
+		ID: serviceID, Type: "service", IP: host, URL: "http://192.0.2.209:8080/",
+	}, related, risk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(facts) != 1 || facts[0].FactID != factID || facts[0].AssetID != endpointID || facts[0].ContextRelation != "same_endpoint_port" {
+		t.Fatalf("completed endpoint fact was not associated with its 8080 service candidate: %+v", facts)
+	}
+
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{RelatedFacts: facts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{
+		fmt.Sprintf(`"fact_id":%d`, factID),
+		`"context_relation":"same_endpoint_port"`,
+		"声明的设备服务路径不可用",
+		"GET /device/fixture -> 404",
+	} {
+		if !strings.Contains(string(payload), value) {
+			t.Errorf("LLM assessment payload omitted completed service fact %q: %s", value, payload)
+		}
+	}
+}
+
 func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 	port, intentID := 8080, int64(42)
 	primary := &db.Asset{ID: 3, Type: "ip", IP: "192.0.2.10"}
