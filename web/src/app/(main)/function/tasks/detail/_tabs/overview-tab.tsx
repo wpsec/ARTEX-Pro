@@ -537,7 +537,6 @@ function TaskTargetHoneypotsCard({
   onPageChange,
   onSearch,
   onViewChange,
-  onRiskStatusChange,
 }: {
   taskId: string;
   risks: TaskTargetHoneypot[];
@@ -550,7 +549,6 @@ function TaskTargetHoneypotsCard({
   onPageChange: (page: number) => void;
   onSearch: (search: string) => void;
   onViewChange: (showHandled: boolean) => void;
-  onRiskStatusChange: () => void;
 }) {
   const [currentRisks, setCurrentRisks] = React.useState(risks);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
@@ -606,10 +604,10 @@ function TaskTargetHoneypotsCard({
           ? { ...isolateRisk.llm_assessment, state: "accepted" }
           : undefined,
       });
-      onRiskStatusChange();
+      onViewChange(true);
       toast.success(
         `已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}；` +
-          "可在“已处置记录”中撤销隔离",
+          "已切换到“已处置记录”，可立即撤销隔离",
       );
       setIsolateRisk(null);
     } catch (reason) {
@@ -628,7 +626,7 @@ function TaskTargetHoneypotsCard({
         asset_label: risk.asset_label,
         llm_assessment: risk.llm_assessment ? { ...risk.llm_assessment, state: "rejected" } : undefined,
       });
-      onRiskStatusChange();
+      onViewChange(true);
       if (risk.port == null || risk.scheme === "unknown") {
         toast.success("已关闭这条历史范围规则；可在“已处置记录”中恢复复核");
       } else if (risk.status === "suspected") {
@@ -694,7 +692,7 @@ function TaskTargetHoneypotsCard({
         </CardTitle>
         <div className="flex flex-col gap-3">
           <CardDescription>
-            引擎会把任务资产中登记的服务端点列为评估候选；候选本身不是蜜罐线索，也不会隔离。高置信交互证据或独立证据交叉验证后才自动规避。
+            引擎会把任务资产中登记的服务端点列为评估候选；候选本身不是蜜罐线索，也不会隔离。引擎强交互证据或独立证据交叉验证会自动规避；LLM 高置信确认会自动隔离对应端点。
           </CardDescription>
           <TaskCollectionSearch search={search} placeholder="搜索蜜罐资产、端口或识别依据" onSearch={onSearch} />
         </div>
@@ -1533,7 +1531,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             setTargetHoneypots([]);
             setTargetHoneypotsTotal(0);
           }}
-          onRiskStatusChange={() => void refreshTargetHoneypots()}
           onSearch={(search) => {
             setTargetHoneypotsSearch(search);
             setTargetHoneypotsPage(0);
