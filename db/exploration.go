@@ -479,6 +479,37 @@ func (s *ExplorationStore) Anchor(nodeID, assetID int64) error {
 	return err
 }
 
+// IntentAssetIDs preserves task-local endpoint context when an intent's fact omits explicit asset IDs.
+func (s *ExplorationStore) IntentAssetIDs(intentID int64) ([]int64, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || intentID <= 0 {
+		return nil, fmt.Errorf("exploration and intent are required")
+	}
+	rows, err := s.db.Query(`
+SELECT asset.id
+FROM exploration_nodes intent
+JOIN exploration_anchors anchor ON anchor.node_id=intent.id
+JOIN assets asset ON asset.id=anchor.asset_id
+JOIN tasks task ON task.exploration_id=intent.exploration_id AND task.id=ANY(asset.task_ids)
+WHERE intent.id=$2 AND intent.exploration_id=$1 AND intent.kind='intent'
+  AND task.deleted_at IS NULL AND asset.type IN ('ip','service','endpoint')
+ORDER BY asset.id
+LIMIT $3`, s.expID, intentID, maxTargetHoneypotServiceAuditAssetBatch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var assetIDs []int64
+	for rows.Next() {
+		var assetID int64
+		if err := rows.Scan(&assetID); err != nil {
+			return nil, err
+		}
+		assetIDs = append(assetIDs, assetID)
+	}
+	return assetIDs, rows.Err()
+}
+
 // Link adds a typed exploration edge (idempotent).
 func (s *ExplorationStore) Link(from int64, rel string, to int64) error {
 	_, err := s.db.Exec(`

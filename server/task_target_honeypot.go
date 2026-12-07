@@ -170,7 +170,7 @@ func (s *Server) reassessTargetHoneypotsAfterFacts(task *Task, taskID int64, fac
 	assetIDs := make(map[int64]struct{})
 	currentIntentIDs := make(map[int64]struct{})
 	for _, fact := range facts {
-		if fact.FactID <= 0 || fact.IntentID <= 0 || len(fact.AssetIDs) == 0 {
+		if fact.FactID <= 0 || fact.IntentID <= 0 {
 			continue
 		}
 		factIDs[fact.FactID] = struct{}{}
@@ -181,8 +181,14 @@ func (s *Server) reassessTargetHoneypotsAfterFacts(task *Task, taskID int64, fac
 			}
 		}
 	}
-	if len(factIDs) == 0 || len(assetIDs) == 0 {
+	if len(factIDs) == 0 {
 		return nil
+	}
+	var firstErr error
+	for intentID := range currentIntentIDs {
+		if _, err := s.m.Assets().EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("ensure candidates for fact intent %d: %w", intentID, err)
+		}
 	}
 	risks, err := s.m.pg.ListTaskTargetHoneypots(taskID)
 	if err != nil {
@@ -198,7 +204,6 @@ func (s *Server) reassessTargetHoneypotsAfterFacts(task *Task, taskID int64, fac
 	if err != nil {
 		return fmt.Errorf("list latest honeypot assessments: %w", err)
 	}
-	var firstErr error
 	for _, risk := range risks {
 		if risk == nil || risk.Status != db.TaskTargetHoneypotStatusSuspected || risk.Port == nil || *risk.Port <= 0 || latest[risk.ID] == nil {
 			continue

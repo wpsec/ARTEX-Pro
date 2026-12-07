@@ -432,6 +432,96 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 	}
 }
 
+func TestRecordFactCreatesCandidateForAnchoredServiceWithoutAssetIDs(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	task, err := m.CreateTask("无显式资产事实测试", "验证意图锚定服务进入蜜罐评估", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+			t.Errorf("delete test task: %v", err)
+		}
+	})
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.PG().Exec(`UPDATE tasks SET anti_honeypot_enabled=true WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	task.AntiHoneypotEnabled = true
+	const host = "192.0.2.243"
+	serviceID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "http://192.0.2.243:8080/", IP: host, TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := task.Store.AddIntent(map[string]any{"summary": "复核服务行为"}, 5, []int64{serviceID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(intentID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	tools := agent.NewToolSet(task.Store, "worker")
+	tools.SetTaskID(taskID)
+	tools.SetTargetHoneypotFactReporter((&Server{m: m, closing: true}).targetHoneypotFactReporter(task))
+	var recordFact actool.CoreTool
+	for _, tool := range tools.WorkerTools() {
+		if tool.Name() == "record_fact" {
+			recordFact = tool
+			break
+		}
+	}
+	if recordFact == nil {
+		t.Fatal("worker record_fact tool is unavailable")
+	}
+	input, err := json.Marshal(map[string]any{
+		"summary":    "服务页面与产品声明不一致",
+		"detail":     "多条产品路径返回相同框架风格的 404",
+		"evidence":   "GET /ISAPI/System/deviceInfo -> 404",
+		"confidence": "observed",
+		"intent_id":  intentID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordFact.Call(context.Background(), input, &actool.ToolContext{}); err != nil {
+		t.Fatalf("record_fact call failed: %v", err)
+	}
+	risks, err := m.PG().ListTaskTargetHoneypots(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(risks) != 1 || risks[0].AssetID != serviceID || risks[0].Port == nil || *risks[0].Port != 8080 || risks[0].IntentID == nil || *risks[0].IntentID != intentID {
+		t.Fatalf("anchored service did not become an exact review candidate: %+v", risks)
+	}
+	if risks[0].Status != db.TaskTargetHoneypotStatusSuspected {
+		t.Fatalf("fact-only candidate unexpectedly changed status: %s", risks[0].Status)
+	}
+	assets, err := m.Assets().GetByIDs([]int64{serviceID})
+	if err != nil || len(assets) != 1 {
+		t.Fatalf("load anchored service: assets=%d err=%v", len(assets), err)
+	}
+	relatedFacts, err := targetHoneypotRelatedFacts(task.Store, assets[0], nil, risks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(relatedFacts) != 1 || relatedFacts[0].Summary != "服务页面与产品声明不一致" || relatedFacts[0].AssetID != serviceID {
+		t.Fatalf("intent-scoped fact did not reach the endpoint LLM context: %+v", relatedFacts)
+	}
+}
+
 func TestHoneypotFactReassessmentRequiresDirectResponse(t *testing.T) {
 	port, intentID := 8080, int64(42)
 	risk := &db.TaskTargetHoneypot{

@@ -1602,18 +1602,29 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			errs := map[string]string{}
 			var reportedFacts []TargetHoneypotFact
 			for i, it := range items {
+				intentID := pid(it.IntentID)
+				if intentID <= 0 {
+					intentID = defaultIntent
+				}
+				if intentID > 0 && len(pidList(it.AssetIDs)) == 0 {
+					assetIDs, err := t.ts.IntentAssetIDs(intentID)
+					if err != nil {
+						errs[strconv.Itoa(i)] = fmt.Errorf("load intent assets: %w", err).Error()
+						continue
+					}
+					it.AssetIDs = make([]json.RawMessage, 0, len(assetIDs))
+					for _, assetID := range assetIDs {
+						it.AssetIDs = append(it.AssetIDs, json.RawMessage(strconv.FormatInt(assetID, 10)))
+					}
+				}
 				id, err := t.recordOneFact(it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
-				intentID := pid(it.IntentID)
-				if intentID <= 0 {
-					intentID = defaultIntent
-				}
 				assetIDs := pidList(it.AssetIDs)
-				if intentID > 0 && len(assetIDs) > 0 {
+				if intentID > 0 {
 					reportedFacts = append(reportedFacts, TargetHoneypotFact{
 						FactID: id, IntentID: intentID, AssetIDs: assetIDs,
 					})
