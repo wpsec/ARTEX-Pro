@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"iter"
 	"net/http"
 	"strings"
@@ -225,6 +226,98 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	}
 	if len(provider.requests) != 1 || !strings.Contains(strings.Join(provider.requests[0].System, "\n"), "related_facts") {
 		t.Fatal("蜜罐裁定提示没有指导模型使用相关事实并保持不可信边界")
+	}
+}
+
+func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
+	port, intentID := 8080, int64(42)
+	facts := make([]targetHoneypotLLMRelatedFact, 18)
+	for i := range facts {
+		facts[i] = targetHoneypotLLMRelatedFact{
+			FactID: int64(100 + i), IntentID: intentID, IntentState: "done",
+			Summary:    "同一服务路径核验",
+			Evidence:   fmt.Sprintf("GET /fixture/routes/%02d status 404", i+1),
+			Confidence: "observed",
+		}
+	}
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http",
+		IntentID: &intentID, Signal: "service_observation", Confidence: "low",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		RelatedFacts: facts, TargetURL: "http://fixture.example.test/", RequestMethod: http.MethodGet,
+		ResponseStatus: http.StatusNotFound, ResponseBody: []byte("fixture route not found"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil {
+		t.Fatalf("serialize complete route evidence: %v", err)
+	}
+	if len(summary.RelatedFacts) != len(facts) || len(payload) > targetHoneypotLLMMaxInputBytes {
+		t.Fatalf("related fact count=%d payload=%d; want all %d facts within %d bytes", len(summary.RelatedFacts), len(payload), len(facts), targetHoneypotLLMMaxInputBytes)
+	}
+	for i := range facts {
+		route := fmt.Sprintf("GET /fixture/routes/%02d status 404", i+1)
+		if !strings.Contains(string(payload), route) {
+			t.Errorf("LLM input omitted path evidence %q", route)
+		}
+	}
+	inconclusive := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"cross_service_comparison","reason_code":"prioritize_independent_verification","adversarial_analysis":"多条路径均返回 404，提示服务行为需要核验。认证、部分部署或默认路由也可能造成该结果。应结合本次直接响应继续比较，暂不确认。"}`
+	provider := &honeypotResponseSequenceProvider{responses: []string{inconclusive}}
+	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, payload, summary, 512); err != nil {
+		t.Fatalf("submit path matrix to LLM: %v", err)
+	}
+	if len(provider.requests) != 1 {
+		t.Fatalf("LLM request count=%d; want 1", len(provider.requests))
+	}
+	llmInput := provider.requests[0].Messages[0].Text()
+	for i := range facts {
+		route := fmt.Sprintf("GET /fixture/routes/%02d status 404", i+1)
+		if !strings.Contains(llmInput, route) {
+			t.Errorf("actual LLM request omitted path evidence %q", route)
+		}
+	}
+	if !strings.Contains(targetHoneypotLLMRelatedFactsSystem, "逐项比较") {
+		t.Fatal("LLM instructions must require a route-by-route comparison")
+	}
+}
+
+func TestTargetHoneypotLLMBoundsLargeRelatedFactsWithoutDroppingRoutes(t *testing.T) {
+	port, intentID := 8080, int64(42)
+	facts := make([]targetHoneypotLLMRelatedFact, targetHoneypotLLMRelatedFactLimit)
+	for i := range facts {
+		facts[i] = targetHoneypotLLMRelatedFact{
+			FactID: int64(200 + i), IntentID: intentID, IntentState: "done",
+			Summary: strings.Repeat("路径核验", targetHoneypotLLMFactSummaryLimit/4),
+			Detail:  strings.Repeat("部署行为观测", targetHoneypotLLMFactDetailLimit/6),
+			Evidence: fmt.Sprintf("GET /fixture/routes/%02d status 404 %s", i+1,
+				strings.Repeat("响应片段", targetHoneypotLLMFactEvidenceLimit/4)),
+			Confidence: "observed",
+		}
+	}
+	risk := &db.TaskTargetHoneypot{
+		ID: 2, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http",
+		IntentID: &intentID, Signal: "service_observation", Confidence: "low",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		RelatedFacts: facts, TargetURL: "http://fixture.example.test/", RequestMethod: http.MethodPost,
+		RequestBody:    strings.Repeat("q", targetHoneypotLLMRequestBodyLimit),
+		ResponseStatus: http.StatusNotFound, ResponseBody: []byte(strings.Repeat("r", targetHoneypotLLMResponseBodyLimit)),
+	})
+	if err != nil {
+		t.Fatalf("fit maximum-size evidence: %v", err)
+	}
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil || len(payload) > targetHoneypotLLMMaxInputBytes || len(summary.RelatedFacts) != len(facts) {
+		t.Fatalf("bounded payload=%d facts=%d err=%v", len(payload), len(summary.RelatedFacts), err)
+	}
+	for i := range facts {
+		route := fmt.Sprintf("GET /fixture/routes/%02d status 404", i+1)
+		if !strings.Contains(string(payload), route) {
+			t.Errorf("bounded LLM input omitted route evidence %q", route)
+		}
 	}
 }
 
