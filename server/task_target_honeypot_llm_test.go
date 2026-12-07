@@ -181,6 +181,53 @@ func TestTargetHoneypotLLMInventoryContextAddsServiceMetadataWithoutPretendingIt
 	}
 }
 
+func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t *testing.T) {
+	port, intentID := 18080, int64(42)
+	facts := []targetHoneypotLLMRelatedFact{{
+		FactID: 43, IntentID: intentID, IntentState: "done",
+		Summary:  "服务页面与端口声明不一致",
+		Detail:   strings.Repeat("x", targetHoneypotLLMFactDetailLimit+10),
+		Evidence: "GET /fixture-path -> 404", Confidence: "observed",
+	}}
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http",
+		IntentID: &intentID, Signal: "inconsistent_service", Confidence: "medium",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{RelatedFacts: facts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.RelatedFacts) != 1 || summary.RelatedFacts[0].Detail == "" ||
+		len([]rune(summary.RelatedFacts[0].Detail)) != targetHoneypotLLMFactDetailLimit {
+		t.Fatalf("关联事实没有按上限保留: %+v", summary.RelatedFacts)
+	}
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil || !strings.Contains(string(payload), `"related_facts"`) ||
+		!strings.Contains(string(payload), `"fact_id":43`) || !strings.Contains(string(payload), `"intent_id":42`) {
+		t.Fatalf("已完成的关联事实没有进入 LLM 输入: %s err=%v", payload, err)
+	}
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:inconsistent_service"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"已完成事实称服务行为与声明不一致。正常代理或部署解释需要结合直接响应验证。缺少本次服务响应，暂不确认。"}`
+	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
+		t.Fatal("历史事实不能绕过本次直接 HTTP/TCP 服务证据门槛")
+	}
+	summary.HTTPExchangeAvailable = true
+	summary.TargetURL = "http://192.0.2.10:18080/"
+	summary.RequestMethod = http.MethodGet
+	summary.ResponseStatus = http.StatusNotFound
+	summary.ResponseBody = "fixture route not found"
+	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err != nil {
+		t.Fatalf("直接 HTTP 响应和历史事实组合后无法裁定: %v", err)
+	}
+	inconclusive := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"cross_service_comparison","reason_code":"prioritize_independent_verification","adversarial_analysis":"历史事实提示存在行为差异。代理配置和部分部署也可能造成差异。仍需直接服务响应，暂不裁定。"}`
+	provider := &honeypotResponseSequenceProvider{responses: []string{inconclusive}}
+	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, payload, summary, 512); err != nil {
+		t.Fatal(err)
+	}
+	if len(provider.requests) != 1 || !strings.Contains(strings.Join(provider.requests[0].System, "\n"), "related_facts") {
+		t.Fatal("蜜罐裁定提示没有指导模型使用相关事实并保持不可信边界")
+	}
+}
+
 func TestTargetHoneypotLLMIncludesTCPProtocolAndTLSEvidence(t *testing.T) {
 	port, intentID := 6379, int64(42)
 	risk := &db.TaskTargetHoneypot{
@@ -384,8 +431,10 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
-	if len(provider.requests[0].System) != 2 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
-		len(provider.requests[1].System) != 3 || provider.requests[1].System[2] != targetHoneypotLLMFormatRetrySystem ||
+	if len(provider.requests[0].System) != 3 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
+		provider.requests[0].System[2] != targetHoneypotLLMRelatedFactsSystem ||
+		len(provider.requests[1].System) != 4 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
+		provider.requests[1].System[3] != targetHoneypotLLMFormatRetrySystem ||
 		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() {
 		t.Fatalf("format retry changed evidence or omitted correction instruction: requests=%+v", provider.requests)
 	}

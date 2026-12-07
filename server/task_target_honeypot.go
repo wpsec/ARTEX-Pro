@@ -92,6 +92,7 @@ type targetHoneypotAssessmentEvidence struct {
 	TCPProbeError           string
 	TCPProbeTLS             *targetHoneypotTLSObservation
 	Asset                   *targetHoneypotAssetContext
+	RelatedFacts            []targetHoneypotLLMRelatedFact
 }
 
 type targetHoneypotTLSObservation struct {
@@ -154,8 +155,58 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 			return agent.TargetHoneypotReportResult{Status: db.TaskTargetHoneypotStatusAvoided, AutomaticAvoidanceApplied: true}, nil
 		}
 	}
-	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, evidence)
+	assessmentEvidence := evidence
+	if assessmentEvidence == nil {
+		assessmentEvidence = &targetHoneypotAssessmentEvidence{}
+	}
+	if len(assessmentEvidence.RelatedFacts) == 0 && task.Store != nil {
+		facts, factsErr := targetHoneypotRelatedFacts(task.Store, signal.AssetID)
+		if factsErr != nil {
+			log.Printf("[target-honeypot] task %d asset %d 读取已完成探索事实失败: %v", taskID, signal.AssetID, factsErr)
+		} else {
+			assessmentEvidence.RelatedFacts = facts
+		}
+	}
+	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, assessmentEvidence)
 	return agent.TargetHoneypotReportResult{RiskID: decision.Risk.ID, Status: db.TaskTargetHoneypotStatusSuspected}, nil
+}
+
+func targetHoneypotRelatedFacts(store *db.ExplorationStore, assetID int64) ([]targetHoneypotLLMRelatedFact, error) {
+	if store == nil || assetID <= 0 {
+		return nil, nil
+	}
+	items, err := store.AssetFactsFromTerminalIntents(assetID, targetHoneypotLLMRelatedFactLimit)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	facts := make([]targetHoneypotLLMRelatedFact, 0, len(items))
+	for _, item := range items {
+		var payload struct {
+			Summary    string `json:"summary"`
+			Detail     string `json:"detail"`
+			Evidence   string `json:"evidence"`
+			Confidence string `json:"confidence"`
+		}
+		if err := json.Unmarshal(item.Payload, &payload); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(payload.Summary) == "" && strings.TrimSpace(payload.Detail) == "" && strings.TrimSpace(payload.Evidence) == "" {
+			continue
+		}
+		confidence := strings.TrimSpace(payload.Confidence)
+		if confidence != "observed" && confidence != "inferred" {
+			confidence = ""
+		}
+		facts = append(facts, targetHoneypotLLMRelatedFact{
+			FactID: item.FactID, IntentID: item.IntentID, IntentState: item.IntentState,
+			Summary: payload.Summary, Detail: payload.Detail, Evidence: payload.Evidence, Confidence: confidence,
+		})
+	}
+	return facts, nil
 }
 
 // corroboratedTargetHoneypotInput records the control-plane conclusion, rather

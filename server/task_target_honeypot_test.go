@@ -260,7 +260,20 @@ func TestPlannerHoneypotSignalRequiresCompletedAnchoredIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	factID, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary":    "页面和服务声明不一致",
+		"detail":     "声明为完整设备登录服务的端点在多条已授权路径上返回统一 Go 风格 404。",
+		"evidence":   "GET /fixture-path -> 404",
+		"confidence": "observed",
+	}, 5, "confirmed", "worker", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(intentID, db.RelYields, factID); err != nil {
+		t.Fatal(err)
+	}
 	server := &Server{m: m}
+	defer server.Close()
 	reporter := server.targetHoneypotSignalReporterWithSource(task, "planner", false)
 	signal := agent.TargetHoneypotSignal{
 		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9448, Scheme: "https",
@@ -270,6 +283,19 @@ func TestPlannerHoneypotSignalRequiresCompletedAnchoredIntent(t *testing.T) {
 		t.Fatal("Planner must not cite an intent before its Worker has completed")
 	}
 	if err := task.Store.SetIntentState(intentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	pendingIntentID, err := task.Store.AddIntent(map[string]any{"summary": "unfinished service observation"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingFactID, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary": "尚未完成的观察",
+	}, 5, "confirmed", "worker", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(pendingIntentID, db.RelYields, pendingFactID); err != nil {
 		t.Fatal(err)
 	}
 	result, err := reporter(signal)
@@ -283,6 +309,26 @@ func TestPlannerHoneypotSignalRequiresCompletedAnchoredIntent(t *testing.T) {
 	if err != nil || len(risks) != 1 || risks[0].Source != "planner" || risks[0].Confidence != "medium" ||
 		risks[0].IntentID == nil || *risks[0].IntentID != intentID {
 		t.Fatalf("Planner signal was not stored with its bounded provenance: risks=%+v err=%v", risks, err)
+	}
+	var assessmentID int64
+	if err := m.pg.QueryRow(`SELECT id FROM task_target_honeypot_llm_assessments WHERE risk_id=$1 ORDER BY id DESC LIMIT 1`, result.RiskID).Scan(&assessmentID); err != nil {
+		t.Fatalf("读取 Planner 交接的蜜罐 LLM 评估失败: %v", err)
+	}
+	payload, err := m.pg.TaskTargetHoneypotLLMAssessmentInput(taskID, assessmentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summary targetHoneypotLLMSummary
+	if err := json.Unmarshal(payload, &summary); err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.RelatedFacts) != 1 || summary.RelatedFacts[0].FactID != factID ||
+		summary.RelatedFacts[0].IntentID != intentID || summary.RelatedFacts[0].IntentState != "done" ||
+		summary.RelatedFacts[0].Detail == "" || summary.RelatedFacts[0].Evidence == "" {
+		t.Fatalf("Planner 完成的资产事实没有随线索进入 LLM 输入: %+v", summary.RelatedFacts)
+	}
+	if summary.RelatedFacts[0].FactID == pendingFactID {
+		t.Fatal("尚未完成 Worker 意图的事实不能进入蜜罐裁定")
 	}
 }
 

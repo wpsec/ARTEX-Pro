@@ -1908,6 +1908,70 @@ type AssetRef struct {
 	Inherited    bool   `json:"inherited,omitempty"`
 }
 
+// AssetFactEvidence is a fact anchored to one asset and produced by a terminal
+// intent in this exploration.
+type AssetFactEvidence struct {
+	FactID      int64
+	IntentID    int64
+	IntentState string
+	Payload     json.RawMessage
+}
+
+// AssetFactsFromTerminalIntents returns the newest facts anchored to an asset
+// that were yielded by completed work. Keeping the joins in one bounded query
+// avoids per-intent round trips while checking the provenance boundary.
+func (s *ExplorationStore) AssetFactsFromTerminalIntents(assetID int64, limit int) ([]AssetFactEvidence, error) {
+	if assetID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	if limit > 64 {
+		limit = 64
+	}
+	rows, err := s.db.Query(`
+WITH eligible AS (
+	SELECT fact.id AS fact_id, intent.id AS intent_id, intent.state AS intent_state,
+	       fact.payload, intent.completed_at,
+	       ROW_NUMBER() OVER (
+		   PARTITION BY fact.id
+		   ORDER BY intent.completed_at DESC NULLS LAST, intent.id DESC
+	       ) AS source_rank
+	FROM exploration_anchors ea
+	JOIN exploration_nodes fact
+	  ON fact.id = ea.node_id AND fact.exploration_id = $2 AND fact.kind = $4
+	JOIN exploration_edges yielded
+	  ON yielded.exploration_id = fact.exploration_id
+	 AND yielded.dst_id = fact.id AND yielded.rel = $5
+	JOIN exploration_nodes intent
+	  ON intent.id = yielded.src_id AND intent.exploration_id = fact.exploration_id
+	 AND intent.kind = $6 AND intent.state IN ('done','blocked','exhausted','stopped')
+	WHERE ea.asset_id = $1
+)
+SELECT fact_id, intent_id, intent_state, payload
+FROM eligible
+WHERE source_rank = 1
+ORDER BY completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
+LIMIT $3`, assetID, s.expID, limit, KindFact, RelYields, KindIntent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AssetFactEvidence
+	for rows.Next() {
+		var item AssetFactEvidence
+		var payload []byte
+		if err := rows.Scan(&item.FactID, &item.IntentID, &item.IntentState, &payload); err != nil {
+			return nil, err
+		}
+		item.Payload = json.RawMessage(payload)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // AssetRefs returns the intents / facts / findings in THIS exploration anchored to
 // the given asset id (newest first) — what this task tested / concluded about it.
 func (s *ExplorationStore) AssetRefs(assetID int64) ([]AssetRef, error) {
