@@ -208,6 +208,10 @@ function TaskCollectionPager({
   onPageChange: (page: number) => void;
 }) {
   const lastPage = Math.max(0, Math.ceil(total / size) - 1);
+  // Status changes can shrink a filtered collection while the operator is on its last page.
+  React.useEffect(() => {
+    if (page > lastPage) onPageChange(lastPage);
+  }, [page, lastPage, onPageChange]);
   if (total <= size) return null;
   return (
     <div className="flex items-center justify-end gap-2 text-muted-foreground text-xs">
@@ -529,8 +533,11 @@ function TaskTargetHoneypotsCard({
   page,
   size,
   total,
+  showHandled,
   onPageChange,
   onSearch,
+  onViewChange,
+  onRiskStatusChange,
 }: {
   taskId: string;
   risks: TaskTargetHoneypot[];
@@ -538,9 +545,12 @@ function TaskTargetHoneypotsCard({
   page: number;
   size: number;
   total: number;
+  showHandled: boolean;
   search: string;
   onPageChange: (page: number) => void;
   onSearch: (search: string) => void;
+  onViewChange: (showHandled: boolean) => void;
+  onRiskStatusChange: () => void;
 }) {
   const [currentRisks, setCurrentRisks] = React.useState(risks);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
@@ -548,8 +558,6 @@ function TaskTargetHoneypotsCard({
   const [restoreRisk, setRestoreRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [legacyResolveRisk, setLegacyResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
-  const [showHandled, setShowHandled] = React.useState(false);
-
   React.useEffect(() => setCurrentRisks(risks), [risks]);
 
   const handledRisks = currentRisks.filter(
@@ -598,6 +606,7 @@ function TaskTargetHoneypotsCard({
           ? { ...isolateRisk.llm_assessment, state: "accepted" }
           : undefined,
       });
+      onRiskStatusChange();
       toast.success(
         `已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}；` +
           "可在“已处置记录”中撤销隔离",
@@ -619,6 +628,7 @@ function TaskTargetHoneypotsCard({
         asset_label: risk.asset_label,
         llm_assessment: risk.llm_assessment ? { ...risk.llm_assessment, state: "rejected" } : undefined,
       });
+      onRiskStatusChange();
       if (risk.port == null || risk.scheme === "unknown") {
         toast.success("已关闭这条历史范围规则；可在“已处置记录”中恢复复核");
       } else if (risk.status === "suspected") {
@@ -652,7 +662,7 @@ function TaskTargetHoneypotsCard({
           ? "已撤销隔离并恢复待复核；端点拦截规则保持关闭"
           : "已恢复为待复核；此前的端点拦截规则保持关闭",
       );
-      setShowHandled(false);
+      onViewChange(false);
       setRestoreRisk(null);
     } catch (reason) {
       toast.error(`恢复失败：${reason instanceof Error ? reason.message : String(reason)}`);
@@ -697,7 +707,7 @@ function TaskTargetHoneypotsCard({
             size="sm"
             variant={showHandled ? "outline" : "default"}
             aria-pressed={!showHandled}
-            onClick={() => setShowHandled(false)}
+            onClick={() => onViewChange(false)}
           >
             当前线索
           </Button>
@@ -706,9 +716,9 @@ function TaskTargetHoneypotsCard({
             size="sm"
             variant={showHandled ? "default" : "outline"}
             aria-pressed={showHandled}
-            onClick={() => setShowHandled(true)}
+            onClick={() => onViewChange(true)}
           >
-            已处置记录（本页 {handledRisks.length}）
+            已处置记录
           </Button>
         </fieldset>
         {visibleRisks.length === 0 ? (
@@ -1089,6 +1099,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [targetHoneypotsSearch, setTargetHoneypotsSearch] = React.useState("");
   const [targetHoneypotsPage, setTargetHoneypotsPage] = React.useState(0);
   const [targetHoneypotsTotal, setTargetHoneypotsTotal] = React.useState(0);
+  const [targetHoneypotsAllTotal, setTargetHoneypotsAllTotal] = React.useState(0);
+  const [targetHoneypotsHandled, setTargetHoneypotsHandled] = React.useState(false);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
@@ -1128,6 +1140,21 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingConId, setEditingConId] = React.useState<string | null>(null);
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
+
+  const refreshTargetHoneypots = React.useCallback(async () => {
+    try {
+      const response = await api.taskTargetHoneypots(taskId, {
+        page: targetHoneypotsPage,
+        search: targetHoneypotsSearch,
+        handled: targetHoneypotsHandled,
+      });
+      setTargetHoneypots(response.items);
+      setTargetHoneypotsTotal(response.total);
+      setTargetHoneypotsAllTotal(response.allTotal);
+    } catch (reason) {
+      toast.error(`蜜罐记录已更新，但列表刷新失败：${String((reason as Error)?.message ?? reason)}`);
+    }
+  }, [taskId, targetHoneypotsPage, targetHoneypotsSearch, targetHoneypotsHandled]);
 
   const loadTokens = React.useCallback(async () => {
     try {
@@ -1349,7 +1376,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             environmentOnly: true,
             search: securityEventsSearch,
           }).catch(() => null),
-          api.taskTargetHoneypots(taskId, { page: targetHoneypotsPage, search: targetHoneypotsSearch }).catch(() => null),
+          api
+            .taskTargetHoneypots(taskId, {
+              page: targetHoneypotsPage,
+              search: targetHoneypotsSearch,
+              handled: targetHoneypotsHandled,
+            })
+            .catch(() => null),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -1375,6 +1408,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         if (targetHoneypotsResp) {
           setTargetHoneypots(targetHoneypotsResp.items);
           setTargetHoneypotsTotal(targetHoneypotsResp.total);
+          setTargetHoneypotsAllTotal(targetHoneypotsResp.allTotal);
         }
         if (includeCoverage) {
           // Coverage aggregates can be costly on large task scopes, so they use the
@@ -1420,6 +1454,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     securityEventsSearch,
     targetHoneypotsPage,
     targetHoneypotsSearch,
+    targetHoneypotsHandled,
     loadScope,
     loadTokens,
     loadGoals,
@@ -1478,7 +1513,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           }}
         />
       )}
-	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || targetHoneypotsTotal > 0 || targetHoneypotsSearch) && (
+      {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) ||
+        targetHoneypotsAllTotal > 0 ||
+        targetHoneypotsSearch) && (
         <TaskTargetHoneypotsCard
           taskId={taskId}
           risks={targetHoneypots}
@@ -1487,7 +1524,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           page={targetHoneypotsPage}
           size={25}
           total={targetHoneypotsTotal}
+          showHandled={targetHoneypotsHandled}
           onPageChange={setTargetHoneypotsPage}
+          onViewChange={(showHandled) => {
+            if (targetHoneypotsHandled === showHandled) return;
+            setTargetHoneypotsHandled(showHandled);
+            setTargetHoneypotsPage(0);
+            setTargetHoneypots([]);
+            setTargetHoneypotsTotal(0);
+          }}
+          onRiskStatusChange={() => void refreshTargetHoneypots()}
           onSearch={(search) => {
             setTargetHoneypotsSearch(search);
             setTargetHoneypotsPage(0);

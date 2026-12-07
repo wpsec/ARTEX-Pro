@@ -171,6 +171,7 @@ export interface TaskTargetHoneypotList {
   page: number;
   size: number;
   total: number;
+  total_all?: number;
 }
 
 export interface TaskTargetHoneypotAvoidanceResult {

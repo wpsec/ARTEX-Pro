@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -136,7 +137,7 @@ func TestTaskSecurityAndHoneypotCollectionsArePaged(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, port := range []int{18444, 19444} {
+	for _, port := range []int{18444, 19444, 20444} {
 		if _, err := pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
 			TaskID: taskRow.ID, AssetID: assetID, Port: port, Scheme: "https",
 			Source: "detector", Signal: "inconsistent_service", Confidence: "medium",
@@ -183,11 +184,72 @@ func TestTaskSecurityAndHoneypotCollectionsArePaged(t *testing.T) {
 	if err := json.NewDecoder(honeypotRes.Body).Decode(&honeypotPage); err != nil {
 		t.Fatal(err)
 	}
-	if honeypotPage.Page != 1 || honeypotPage.Size != 1 || honeypotPage.Total != 2 || len(honeypotPage.Items) != 1 {
-		t.Fatalf("蜜罐记录分页=%+v，期望 page=1 size=1 total=2 items=1", honeypotPage)
+	if honeypotPage.Page != 1 || honeypotPage.Size != 1 || honeypotPage.Total != 3 || len(honeypotPage.Items) != 1 {
+		t.Fatalf("蜜罐记录分页=%+v，期望 page=1 size=1 total=3 items=1", honeypotPage)
 	}
 	if honeypotPage.Items[0].TaskID != taskRow.ID {
 		t.Fatalf("蜜罐记录任务 id=%d，期望 %d", honeypotPage.Items[0].TaskID, taskRow.ID)
+	}
+
+	risks, err := pg.ListTaskTargetHoneypots(taskRow.ID)
+	if err != nil || len(risks) != 3 {
+		t.Fatalf("读取蜜罐记录以验证状态视图：记录数=%d err=%v", len(risks), err)
+	}
+	riskByPort := make(map[int64]*db.TaskTargetHoneypot, len(risks))
+	for _, risk := range risks {
+		riskByPort[int64(*risk.Port)] = risk
+	}
+	if _, err := pg.ResolveTaskTargetHoneypot(taskRow.ID, riskByPort[18444].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.IsolateTaskTargetHoneypot(taskRow.ID, riskByPort[19444].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	readView := func(view string, page int) struct {
+		Items    []db.TaskTargetHoneypot `json:"items"`
+		Page     int                     `json:"page"`
+		Total    int64                   `json:"total"`
+		AllTotal int64                   `json:"total_all"`
+	} {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/tasks/%s/target-honeypots?page=%d&size=1&view=%s", task.ID, page, view), nil)
+		req.SetPathValue("id", task.ID)
+		res := httptest.NewRecorder()
+		s.taskTargetHoneypots(res, req)
+		if res.Code != http.StatusOK {
+			t.Fatalf("蜜罐视图 %q 第 %d 页 status=%d body=%s", view, page, res.Code, res.Body.String())
+		}
+		var result struct {
+			Items    []db.TaskTargetHoneypot `json:"items"`
+			Page     int                     `json:"page"`
+			Total    int64                   `json:"total"`
+			AllTotal int64                   `json:"total_all"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	activePage := readView("active", 0)
+	if activePage.Total != 1 || activePage.AllTotal != 3 || len(activePage.Items) != 1 || activePage.Items[0].Port == nil || *activePage.Items[0].Port != 20444 {
+		t.Fatalf("当前线索视图=%+v，期望只包含 20444 端口的可疑记录", activePage)
+	}
+	handledPage0 := readView("handled", 0)
+	handledPage1 := readView("handled", 1)
+	if handledPage0.Total != 2 || handledPage1.Total != 2 || handledPage0.AllTotal != 3 || handledPage1.AllTotal != 3 || len(handledPage0.Items) != 1 || len(handledPage1.Items) != 1 {
+		t.Fatalf("已处置分页 totals/items 不独立：第 0 页=%+v，第 1 页=%+v", handledPage0, handledPage1)
+	}
+	if handledPage0.Items[0].ID == handledPage1.Items[0].ID {
+		t.Fatalf("已处置分页重复返回记录 %d", handledPage0.Items[0].ID)
+	}
+
+	invalidViewReq := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/target-honeypots?view=unknown", nil)
+	invalidViewReq.SetPathValue("id", task.ID)
+	invalidViewRes := httptest.NewRecorder()
+	s.taskTargetHoneypots(invalidViewRes, invalidViewReq)
+	if invalidViewRes.Code != http.StatusBadRequest {
+		t.Fatalf("无效蜜罐视图 status=%d，期望 400", invalidViewRes.Code)
 	}
 }
 

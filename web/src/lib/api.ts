@@ -294,10 +294,17 @@ export const api = {
       total: r.total ?? 0,
     }));
   },
-  taskTargetHoneypots: (id: string, input: { page?: number; size?: number; assetIds?: number[]; search?: string } = {}) => {
+  taskTargetHoneypots: (
+    id: string,
+    input: { page?: number; size?: number; assetIds?: number[]; search?: string; handled?: boolean } = {},
+  ) => {
     const page = input.page ?? 0;
     const size = input.size ?? 25;
-    const query = new URLSearchParams({ page: String(page), size: String(size) });
+    const query = new URLSearchParams({
+      page: String(page),
+      size: String(size),
+      view: input.handled ? "handled" : "active",
+    });
     if (input.assetIds && input.assetIds.length > 0) query.set("asset_ids", input.assetIds.join(","));
     if (input.search?.trim()) query.set("q", input.search.trim());
     return get<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots?${query}`).then((r) => ({
@@ -306,6 +313,7 @@ export const api = {
       page: r.page ?? page,
       size: r.size ?? size,
       total: r.total ?? 0,
+      allTotal: r.total_all ?? r.total ?? 0,
     }));
   },
   reportTaskTargetHoneypot: (

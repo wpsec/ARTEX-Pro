@@ -851,7 +851,12 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	risks, total, err := pg.ListTaskTargetHoneypotsSearchPage(taskID, assetIDs, offset, size, search)
+	view := r.URL.Query().Get("view")
+	if view != "" && view != "active" && view != "handled" {
+		writeErr(w, http.StatusBadRequest, "蜜罐记录视图无效")
+		return
+	}
+	risks, total, allTotal, err := pg.ListTaskTargetHoneypotsViewPage(taskID, assetIDs, offset, size, view, search)
 	if err != nil {
 		writeTaskTargetHoneypotError(w, err)
 		return
@@ -898,6 +903,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		"page":                       page,
 		"size":                       size,
 		"total":                      total,
+		"total_all":                  allTotal,
 	})
 }
 

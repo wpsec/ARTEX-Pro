@@ -15,6 +15,22 @@ test("task overview archives isolation and false-positive actions with a recover
   await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
 
   const writes: string[] = [];
+  const requestedViews: string[] = [];
+  const fillerRisks = Array.from({ length: 25 }, (_, index) => ({
+    id: 300 + index,
+    task_id: 42,
+    asset_id: 100 + index,
+    asset_label: `填充服务${index}`,
+    port: 8000 + index,
+    scheme: "http" as const,
+    source: "detector" as const,
+    signal: "interaction_trap" as const,
+    confidence: "medium" as const,
+    status: "avoided" as const,
+    verified: true,
+    created_at: "2026-12-07T00:00:00Z",
+    updated_at: "2026-12-07T00:00:00Z",
+  }));
   let risk = {
     id: 201,
     task_id: 42,
@@ -54,14 +70,22 @@ test("task overview archives isolation and false-positive actions with a recover
       response = [];
     } else if (url.pathname === "/api/tasks/42/security-events") {
       response = { events: [], page: 0, size: 25, total: 0 };
-    } else if (url.pathname === "/api/tasks/42/target-honeypots") {
+    } else if (url.pathname === "/api/tasks/42/target-honeypots" && request.method() === "GET") {
+      const view = url.searchParams.get("view");
+      requestedViews.push(view ?? "missing");
+      const handled = risk.status === "isolated" || risk.status === "resolved";
+      const pageIndex = Number(url.searchParams.get("page") ?? "0");
+      let viewItems = [...fillerRisks, risk];
+      if (view === "active" && handled) viewItems = fillerRisks;
+      if (view === "handled") viewItems = handled ? [risk] : [];
       response = {
         enabled: true,
         honeypot_avoidance_enabled: true,
-        items: [risk],
-        page: 0,
+        items: viewItems.slice(pageIndex * 25, (pageIndex + 1) * 25),
+        page: pageIndex,
         size: 25,
-        total: 1,
+        total: viewItems.length,
+        total_all: fillerRisks.length + 1,
       };
     } else if (url.pathname === "/api/tasks/42/target-honeypots/201/isolate" && request.method() === "POST") {
       writes.push("isolate");
@@ -99,15 +123,14 @@ test("task overview archives isolation and false-positive actions with a recover
   await page.goto("/function/tasks/detail?id=42");
   await page.getByRole("tab", { name: "总览" }).click();
   await expect(page.getByText("蜜罐识别与规避", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "下一页", exact: true }).click();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
 
   await page.getByRole("button", { name: "确认隔离端点" }).click();
   const isolateDialog = page.getByRole("alertdialog");
   await expect(isolateDialog.getByText("确认隔离该服务端点？")).toBeVisible();
   await isolateDialog.getByRole("button", { name: "确认隔离", exact: true }).click();
-  await expect(
-    page.getByText("本页没有待评估、可疑或正在规避的线索。已隔离及已解除记录可在上方查看并恢复。"),
-  ).toBeVisible();
+  await expect(page.getByRole("link", { name: /合成服务:9443/ })).toHaveCount(0);
   expect(writes).toEqual(["isolate"]);
 
   await page.getByRole("button", { name: /已处置记录/ }).click();
@@ -117,6 +140,7 @@ test("task overview archives isolation and false-positive actions with a recover
   await expect(restoreDialog.getByText("撤销隔离并恢复复核？")).toBeVisible();
   await restoreDialog.getByRole("button", { name: "撤销隔离", exact: true }).click();
   await expect(page.getByRole("button", { name: "当前线索", pressed: true })).toBeVisible();
+  await page.getByRole("button", { name: "下一页", exact: true }).click();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
   expect(writes).toEqual(["isolate", "restore"]);
 
@@ -131,6 +155,10 @@ test("task overview archives isolation and false-positive actions with a recover
   await expect(reviewDialog.getByText("恢复为待复核？")).toBeVisible();
   await reviewDialog.getByRole("button", { name: "恢复待复核", exact: true }).click();
   await expect(page.getByRole("button", { name: "当前线索", pressed: true })).toBeVisible();
+  await page.getByRole("button", { name: "下一页", exact: true }).click();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
   expect(writes).toEqual(["isolate", "restore", "resolve", "restore"]);
+  expect(requestedViews).toContain("active");
+  expect(requestedViews).toContain("handled");
+  expect(requestedViews).not.toContain("missing");
 });

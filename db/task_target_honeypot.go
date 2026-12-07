@@ -246,24 +246,41 @@ func (d *DB) ListTaskTargetHoneypotsPage(taskID int64, assetIDs []int64, offset,
 // ListTaskTargetHoneypotsSearchPage filters before pagination so search totals
 // describe the full task collection rather than the loaded page.
 func (d *DB) ListTaskTargetHoneypotsSearchPage(taskID int64, assetIDs []int64, offset, limit int, search string) ([]*TaskTargetHoneypot, int64, error) {
+	risks, total, _, err := d.ListTaskTargetHoneypotsViewPage(taskID, assetIDs, offset, limit, "", search)
+	return risks, total, err
+}
+
+// ListTaskTargetHoneypotsViewPage filters task-local assessments by review view
+// before counting and pagination so active and handled records have independent pages.
+func (d *DB) ListTaskTargetHoneypotsViewPage(taskID int64, assetIDs []int64, offset, limit int, view, search string) ([]*TaskTargetHoneypot, int64, int64, error) {
 	if taskID <= 0 {
-		return nil, 0, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
+		return nil, 0, 0, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
 	}
 	if offset < 0 {
-		return nil, 0, fmt.Errorf("%w: offset must not be negative", ErrTaskTargetHoneypotInvalid)
+		return nil, 0, 0, fmt.Errorf("%w: offset must not be negative", ErrTaskTargetHoneypotInvalid)
 	}
 	if limit <= 0 || limit > maxTaskTargetHoneypotPageSize {
 		limit = maxTaskTargetHoneypotPageSize
 	}
 	if len(assetIDs) > maxTaskTargetHoneypotAssetFilter {
-		return nil, 0, fmt.Errorf("%w: too many asset ids", ErrTaskTargetHoneypotInvalid)
+		return nil, 0, 0, fmt.Errorf("%w: too many asset ids", ErrTaskTargetHoneypotInvalid)
 	}
 	for _, assetID := range assetIDs {
 		if assetID <= 0 {
-			return nil, 0, fmt.Errorf("%w: asset id must be positive", ErrTaskTargetHoneypotInvalid)
+			return nil, 0, 0, fmt.Errorf("%w: asset id must be positive", ErrTaskTargetHoneypotInvalid)
 		}
 	}
 	where, args := "task_target_honeypots.task_id=$1", []any{taskID}
+	viewFilter := ""
+	switch view {
+	case "":
+	case "active":
+		viewFilter = " AND task_target_honeypots.status NOT IN ('resolved','isolated')"
+	case "handled":
+		viewFilter = " AND task_target_honeypots.status IN ('resolved','isolated')"
+	default:
+		return nil, 0, 0, fmt.Errorf("%w: unsupported view", ErrTaskTargetHoneypotInvalid)
+	}
 	if len(assetIDs) > 0 {
 		where += " AND task_target_honeypots.asset_id = ANY($2)"
 		args = append(args, assetIDs)
@@ -338,30 +355,38 @@ func (d *DB) ListTaskTargetHoneypotsSearchPage(taskID int64, assetIDs []int64, o
 			)
 		)`, searchArg)
 	}
-	var total int64
-	if err := d.QueryRow("SELECT COUNT(*) FROM task_target_honeypots WHERE "+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	countQuery := "SELECT COUNT(*), COUNT(*) FROM task_target_honeypots WHERE " + where
+	if view == "active" {
+		countQuery = "SELECT COUNT(*) FILTER (WHERE task_target_honeypots.status NOT IN ('resolved','isolated')), " +
+			"COUNT(*) FROM task_target_honeypots WHERE " + where
+	} else if view == "handled" {
+		countQuery = "SELECT COUNT(*) FILTER (WHERE task_target_honeypots.status IN ('resolved','isolated')), " +
+			"COUNT(*) FROM task_target_honeypots WHERE " + where
+	}
+	var total, allTotal int64
+	if err := d.QueryRow(countQuery, args...).Scan(&total, &allTotal); err != nil {
+		return nil, 0, 0, err
 	}
 	args = append(args, limit, offset)
 	limitArg, offsetArg := len(args)-1, len(args)
-	rows, err := d.Query("SELECT "+taskTargetHoneypotCols+" FROM task_target_honeypots WHERE "+where+
+	rows, err := d.Query("SELECT "+taskTargetHoneypotCols+" FROM task_target_honeypots WHERE "+where+viewFilter+
 		fmt.Sprintf(" ORDER BY updated_at DESC, id DESC LIMIT $%d OFFSET $%d", limitArg, offsetArg), args...)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	defer rows.Close()
 	out := make([]*TaskTargetHoneypot, 0)
 	for rows.Next() {
 		risk, err := scanTaskTargetHoneypot(rows)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 		out = append(out, risk)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
-	return out, total, nil
+	return out, total, allTotal, nil
 }
 
 type taskTargetHoneypotQueryer interface {
