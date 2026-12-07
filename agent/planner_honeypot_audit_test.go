@@ -55,6 +55,20 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 	}
 
 	exploration := pg.Exploration(task.ExplorationID)
+	priorAnalysisID, err := exploration.AddIntent(map[string]any{
+		"summary": "历史 Worker 已分析 192.0.2.211:8080 疑似仿冒服务",
+	}, 5, []int64{ipID, serviceID, endpointID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := exploration.CompareAndSetIntentState(priorAnalysisID, "open", "done"); err != nil || !changed {
+		t.Fatalf("complete prior ordinary analysis: changed=%v err=%v", changed, err)
+	}
+	priorCandidates, err := exploration.ListSuspectedTargetHoneypots(100)
+	if err != nil || len(priorCandidates) != 0 {
+		t.Fatalf("ordinary analysis text must not masquerade as a structured honeypot clue: candidates=%+v err=%v", priorCandidates, err)
+	}
+
 	planner := NewPlanner(nil, "", t.TempDir(), nil, 0, 0)
 	planner.SetTargetHoneypotReporter(func(TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
 		return TargetHoneypotReportResult{}, nil
@@ -94,18 +108,42 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 	if _, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID); err != nil {
 		t.Fatalf("create candidates from generated intent: %v", err)
 	}
+	auditTargets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probedPaths := make(map[string]bool)
+	for _, target := range auditTargets {
+		if target.Host == "192.0.2.211" && target.Port == 8080 {
+			probedPaths[target.TargetURL] = true
+		}
+	}
+	if !probedPaths["http://192.0.2.211:8080/"] || !probedPaths["http://192.0.2.211:8080/login"] {
+		t.Fatalf("service audit omitted a registered 8080 path: paths=%v", probedPaths)
+	}
 	tools := NewToolSet(exploration, "worker")
 	tools.as = assets
 	tools.SetTaskID(task.ID)
 	tools.SetOwnerNode(intentID)
 	var probed atomic.Int32
+	probedURLs := make(chan string, 64)
 	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
 		probed.Add(1)
+		if target.Port == 8080 {
+			probedURLs <- target.TargetURL
+		}
 		return map[string]any{"risk_id": target.RiskID, "port": target.Port}, nil
 	})
 	completed, failed, err := tools.preflightTargetHoneypotServices(context.Background())
 	if err != nil || failed != 0 || completed != 21 || probed.Load() != 21 {
 		t.Fatalf("preflight=(%d complete, %d failed, %d probed), err=%v; want 21 successful targets", completed, failed, probed.Load(), err)
+	}
+	probedPaths = make(map[string]bool)
+	for len(probedURLs) > 0 {
+		probedPaths[<-probedURLs] = true
+	}
+	if !probedPaths["http://192.0.2.211:8080/"] || !probedPaths["http://192.0.2.211:8080/login"] {
+		t.Fatalf("Runner preflight did not request all registered 8080 paths: %v", probedPaths)
 	}
 
 	if nextID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration); err != nil || !pending || nextID != intentID {
