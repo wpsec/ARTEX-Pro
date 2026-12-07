@@ -55,6 +55,7 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 type ToolSet struct {
 	findingRecorder              FindingRecorder
 	targetHoneypotReporter       TargetHoneypotReporter
+	targetHoneypotFactReporter   TargetHoneypotFactReporter
 	targetHoneypotServiceProbe   func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)
 	targetHoneypotServiceTargets func(int64, int64, int) ([]db.TaskTargetHoneypotProbeTarget, error)
 	targetHoneypotProbeMu        sync.Mutex
@@ -140,6 +141,10 @@ func (t *ToolSet) SetNotifyHint(fn func([]string)) { t.notifyHint = fn }
 // choose a broader scope, confirm isolation, or resume work.
 func (t *ToolSet) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	t.targetHoneypotReporter = fn
+}
+
+func (t *ToolSet) SetTargetHoneypotFactReporter(fn TargetHoneypotFactReporter) {
+	t.targetHoneypotFactReporter = fn
 }
 
 func (t *ToolSet) SetTargetHoneypotServiceProbe(fn func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)) {
@@ -1555,7 +1560,9 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		return 0, err
 	}
 	if intent > 0 {
-		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
+		if err := t.ts.Link(intent, db.RelYields, id); err != nil {
+			return 0, fmt.Errorf("link fact to intent: %w", err)
+		}
 	}
 	t.writes.Facts++
 	return id, nil
@@ -1593,6 +1600,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			var reportedFacts []TargetHoneypotFact
 			for i, it := range items {
 				id, err := t.recordOneFact(it, defaultIntent)
 				if err != nil {
@@ -1600,6 +1608,21 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 					continue
 				}
 				ids[i] = id
+				intentID := pid(it.IntentID)
+				if intentID <= 0 {
+					intentID = defaultIntent
+				}
+				assetIDs := pidList(it.AssetIDs)
+				if intentID > 0 && len(assetIDs) > 0 {
+					reportedFacts = append(reportedFacts, TargetHoneypotFact{
+						FactID: id, IntentID: intentID, AssetIDs: assetIDs,
+					})
+				}
+			}
+			if len(reportedFacts) > 0 && t.targetHoneypotFactReporter != nil {
+				if err := t.targetHoneypotFactReporter(reportedFacts); err != nil {
+					log.Printf("[target-honeypot] task %d fact re-assessment notification failed: %v", t.taskID, err)
+				}
 			}
 
 			if !batch { // 单条：保持原返回

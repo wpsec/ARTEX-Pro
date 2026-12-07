@@ -1,17 +1,21 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"iter"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
+	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 )
 
@@ -236,6 +240,201 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	}
 	if len(provider.requests) != 1 || !strings.Contains(strings.Join(provider.requests[0].System, "\n"), "intent_state=running") {
 		t.Fatal("蜜罐裁定提示没有标明当前运行事实可能不完整")
+	}
+}
+
+func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	task, err := m.CreateTask("蜜罐事实时序测试", "验证评估先于 Worker 事实时的重评估", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.AntiHoneypotEnabled = true
+	t.Cleanup(func() {
+		if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+			t.Errorf("delete test task: %v", err)
+		}
+	})
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "192.0.2.241"
+	serviceID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "http://192.0.2.241:8080/", IP: host, TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHost := "192.0.2.242"
+	otherServiceID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "http://192.0.2.242:8080/", IP: otherHost, TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := task.Store.AddIntent(map[string]any{"summary": "核验 8080 多路径行为"}, 5, []int64{serviceID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(intentID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	otherIntentID, err := task.Store.AddIntent(map[string]any{"summary": "核验另一主机的 8080 服务"}, 5, []int64{otherServiceID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(otherIntentID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	factIntentID, err := task.Store.AddIntent(map[string]any{"summary": "独立 Worker 复核路径与服务行为"}, 5, []int64{serviceID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(factIntentID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	port := 8080
+	risk, err := m.PG().RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: serviceID, Port: port, Scheme: "http", IntentID: intentID,
+		Source: "worker", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRisk, err := m.PG().RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: otherServiceID, Port: port, Scheme: "http", IntentID: otherIntentID,
+		Source: "worker", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: m, closing: true}
+	s.queueTargetHoneypotLLMAssessment(task, risk, &targetHoneypotAssessmentEvidence{
+		TargetURL: "http://192.0.2.241:8080/", RequestMethod: http.MethodGet,
+		RequestHeaders: map[string]string{"Accept": "text/html"},
+		ResponseStatus: http.StatusOK, ResponseHeaders: map[string][]string{"Content-Type": {"text/html"}},
+		ResponseBody: []byte("original direct response"),
+	})
+	s.queueTargetHoneypotLLMAssessment(task, otherRisk, &targetHoneypotAssessmentEvidence{
+		TargetURL: "http://192.0.2.242:8080/", RequestMethod: http.MethodGet,
+		ResponseStatus: http.StatusOK, ResponseBody: []byte("unrelated direct response"),
+	})
+	before, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{risk.ID})
+	if err != nil || before[risk.ID] == nil {
+		t.Fatalf("initial assessment missing: %v", err)
+	}
+	previousID := before[risk.ID].ID
+	otherBefore, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{otherRisk.ID})
+	if err != nil || otherBefore[otherRisk.ID] == nil {
+		t.Fatalf("unrelated assessment missing: %v", err)
+	}
+	otherPreviousID := otherBefore[otherRisk.ID].ID
+
+	tools := agent.NewToolSet(task.Store, "worker")
+	tools.SetTaskID(taskID)
+	tools.SetTargetHoneypotFactReporter(s.targetHoneypotFactReporter(task))
+	var recordFact actool.CoreTool
+	for _, tool := range tools.WorkerTools() {
+		if tool.Name() == "record_fact" {
+			recordFact = tool
+			break
+		}
+	}
+	if recordFact == nil {
+		t.Fatal("worker record_fact tool is unavailable")
+	}
+	input, err := json.Marshal(map[string]any{
+		"summary":    "8080 的海康路径与服务声明不一致",
+		"detail":     "多条真实设备路径均返回统一 Go 风格 404",
+		"evidence":   "GET /ISAPI/System/deviceInfo -> 404",
+		"confidence": "observed",
+		"intent_id":  factIntentID,
+		"asset_ids":  []int64{serviceID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordFact.Call(context.Background(), input, &actool.ToolContext{}); err != nil {
+		t.Fatalf("record_fact call failed: %v", err)
+	}
+	after, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{risk.ID})
+	if err != nil || after[risk.ID] == nil || after[risk.ID].ID == previousID {
+		t.Fatalf("new fact did not queue a fresh LLM assessment: previous=%d latest=%v err=%v", previousID, after[risk.ID], err)
+	}
+	otherAfter, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{otherRisk.ID})
+	if err != nil || otherAfter[otherRisk.ID] == nil || otherAfter[otherRisk.ID].ID != otherPreviousID {
+		t.Fatalf("fact re-assessment escaped to another host: previous=%d latest=%v err=%v", otherPreviousID, otherAfter[otherRisk.ID], err)
+	}
+	updatedInput, err := m.PG().TaskTargetHoneypotLLMAssessmentInput(taskID, after[risk.ID].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updated targetHoneypotLLMSummary
+	if err := json.Unmarshal(updatedInput, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.TargetURL != "http://192.0.2.241:8080/" || updated.RequestMethod != http.MethodGet ||
+		updated.ResponseStatus != http.StatusOK || updated.ResponseBody != "original direct response" {
+		t.Fatalf("original direct exchange was not preserved: %+v", updated)
+	}
+	if len(updated.RelatedFacts) != 1 || updated.RelatedFacts[0].IntentID != factIntentID ||
+		updated.RelatedFacts[0].Summary != "8080 的海康路径与服务声明不一致" {
+		t.Fatalf("new fact did not reach the refreshed LLM input: %+v", updated.RelatedFacts)
+	}
+	if err := s.targetHoneypotFactReporter(task)([]agent.TargetHoneypotFact{{
+		FactID: updated.RelatedFacts[0].FactID, IntentID: factIntentID, AssetIDs: []int64{serviceID},
+	}}); err != nil {
+		t.Fatalf("duplicate fact notification failed: %v", err)
+	}
+	duplicate, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{risk.ID})
+	if err != nil || duplicate[risk.ID] == nil || duplicate[risk.ID].ID != after[risk.ID].ID {
+		t.Fatalf("duplicate fact notification created another assessment: latest=%v err=%v", duplicate[risk.ID], err)
+	}
+}
+
+func TestHoneypotFactReassessmentRequiresDirectResponse(t *testing.T) {
+	port, intentID := 8080, int64(42)
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http", IntentID: &intentID,
+		Signal: "service_observation", Confidence: "low",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evidence, hasDirect, err := targetHoneypotAssessmentEvidenceFromSummary(summary); err != nil || hasDirect || evidence != nil {
+		t.Fatalf("inventory-only assessment was treated as direct response: evidence=%+v direct=%v err=%v", evidence, hasDirect, err)
+	}
+}
+
+func TestHoneypotFactReassessmentRestoresBinaryTCPResponse(t *testing.T) {
+	port, intentID := 18888, int64(42)
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "tcp", IntentID: &intentID,
+		Signal: "service_observation", Confidence: "low",
+	}
+	raw := []byte{0x00, 0xff, 'A'}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		TCPProbeAvailable: true, TCPProbeKind: "banner", TCPProbeResponse: raw, TCPProbeTruncated: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, hasDirect, err := targetHoneypotAssessmentEvidenceFromSummary(summary)
+	if err != nil || !hasDirect || evidence == nil {
+		t.Fatalf("binary TCP evidence was not restored: evidence=%+v direct=%v err=%v", evidence, hasDirect, err)
+	}
+	if !bytes.Equal(evidence.TCPProbeResponse, raw) || !evidence.TCPProbeTruncated || evidence.TCPProbeKind != "banner" {
+		t.Fatalf("restored TCP evidence differs: %+v", evidence)
 	}
 }
 

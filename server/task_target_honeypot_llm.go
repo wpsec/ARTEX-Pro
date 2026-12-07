@@ -1054,6 +1054,53 @@ func (s *Server) queueTargetHoneypotLLMAssessment(task *Task, risk *db.TaskTarge
 	s.goBackground(func() { s.runTargetHoneypotLLMAssessment(record, summary, payload) })
 }
 
+func targetHoneypotAssessmentEvidenceFromSummary(summary targetHoneypotLLMSummary) (*targetHoneypotAssessmentEvidence, bool, error) {
+	if err := validateTargetHoneypotLLMSummary(summary); err != nil {
+		return nil, false, err
+	}
+	directTCPResponse := summary.TCPProbeAvailable && (summary.TCPResponse != "" || summary.TCPResponseBase64 != "")
+	if !summary.HTTPExchangeAvailable && !directTCPResponse {
+		return nil, false, nil
+	}
+	observation := &targetHoneypotAssessmentEvidence{
+		TargetURL:               summary.TargetURL,
+		RequestMethod:           summary.RequestMethod,
+		RequestHeaders:          summary.RequestHeaders,
+		RequestBody:             summary.RequestBody,
+		ResponseStatus:          summary.ResponseStatus,
+		ResponseHeaders:         summary.ResponseHeaders,
+		ResponseBodyTruncated:   summary.ResponseBodyTruncated,
+		HTTPProbeAttempted:      summary.HTTPProbeAttempted,
+		HTTPProbeFailed:         summary.HTTPProbeFailed,
+		HTTPAllowInvalidTLSCert: summary.HTTPAllowInvalidTLSCert,
+		TCPProbeAvailable:       summary.TCPProbeAvailable,
+		TCPProbeKind:            summary.TCPProbeKind,
+		TCPProbeTruncated:       summary.TCPResponseTruncated,
+		TCPProbeError:           summary.TCPProbeError,
+		TCPProbeTLS:             summary.TCPProbeTLS,
+		PlannerAnalysisSummary:  summary.PlannerAnalysisSummary,
+	}
+	if summary.ResponseBodyBase64 != "" {
+		body, err := base64.StdEncoding.DecodeString(summary.ResponseBodyBase64)
+		if err != nil {
+			return nil, false, errors.New("蜜罐 LLM 历史 HTTP 响应编码无效")
+		}
+		observation.ResponseBody = body
+	} else {
+		observation.ResponseBody = []byte(summary.ResponseBody)
+	}
+	if summary.TCPResponseBase64 != "" {
+		response, err := base64.StdEncoding.DecodeString(summary.TCPResponseBase64)
+		if err != nil {
+			return nil, false, errors.New("蜜罐 LLM 历史 TCP 响应编码无效")
+		}
+		observation.TCPProbeResponse = response
+	} else {
+		observation.TCPProbeResponse = []byte(summary.TCPResponse)
+	}
+	return observation, true, nil
+}
+
 func logTargetHoneypotLLMAssessmentFailure(riskID int64, failureClass string) {
 	// Provider errors can contain upstream response fragments; only persist/log the
 	// fixed failure class so assessment observability cannot leak target data.

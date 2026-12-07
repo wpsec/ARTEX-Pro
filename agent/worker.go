@@ -60,6 +60,7 @@ type WebSearchOpts struct {
 type Worker struct {
 	findingRecorder            FindingRecorder
 	targetHoneypotReporter     TargetHoneypotReporter
+	targetHoneypotFactReporter TargetHoneypotFactReporter
 	targetHoneypotHTTPReporter TargetHoneypotHTTPDetectionReporter
 	targetHoneypotTCPReporter  TargetHoneypotTCPDetectionReporter
 	requireFindingEndpoint     bool
@@ -177,6 +178,10 @@ func (w *Worker) SetCommandRunner(r WorkerCommandRunner) {
 // isolation or control unrelated task work.
 func (w *Worker) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	w.targetHoneypotReporter = fn
+}
+
+func (w *Worker) SetTargetHoneypotFactReporter(fn TargetHoneypotFactReporter) {
+	w.targetHoneypotFactReporter = fn
 }
 
 // SetRequireFindingEndpoint keeps report_finding endpoint-specific for tasks
@@ -471,6 +476,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTargetHoneypotReporter(w.targetHoneypotReporter)
+	tsx.SetTargetHoneypotFactReporter(w.targetHoneypotFactReporter)
 	tsx.SetRequireFindingEndpoint(w.requireFindingEndpoint)
 	tsx.SetTaskID(taskID)
 	runner := w.commandRunner

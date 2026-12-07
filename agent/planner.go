@@ -24,27 +24,28 @@ import (
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
-	findingRecorder        FindingRecorder
-	targetHoneypotReporter TargetHoneypotReporter
-	requireFindingEndpoint bool
-	prov                   llm.Provider
-	model                  string
-	tx                     *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window                 int                                    // context window in tokens (for compaction)
-	windowFn               func() int                             // optional dynamic task-chain minimum
-	maxTurns               int                                    // max agent turns per run (0 = unlimited)
-	killWork               func(intentID int64) error             // engine callback to terminate a running work (nil = off)
-	steerWork              func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	proxyAddr              string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert            string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch              WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir                string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints      func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	nonStreamingFn         func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn           func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn            func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	compactor              *Compactor                             // cold-node compaction (§7); nil = disabled
-	commandRunner          WorkerCommandRunner                    // task execution boundary for Bash and scratch files
+	findingRecorder            FindingRecorder
+	targetHoneypotReporter     TargetHoneypotReporter
+	targetHoneypotFactReporter TargetHoneypotFactReporter
+	requireFindingEndpoint     bool
+	prov                       llm.Provider
+	model                      string
+	tx                         *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window                     int                                    // context window in tokens (for compaction)
+	windowFn                   func() int                             // optional dynamic task-chain minimum
+	maxTurns                   int                                    // max agent turns per run (0 = unlimited)
+	killWork                   func(intentID int64) error             // engine callback to terminate a running work (nil = off)
+	steerWork                  func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	proxyAddr                  string                                 // recording proxy for WebFetch (empty = direct)
+	proxyCACert                string                                 // recording proxy's CA cert path (HTTPS verify)
+	webSearch                  WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir                    string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	injectConstraints          func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
+	nonStreamingFn             func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn               func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn                func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	compactor                  *Compactor                             // cold-node compaction (§7); nil = disabled
+	commandRunner              WorkerCommandRunner                    // task execution boundary for Bash and scratch files
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -69,6 +70,10 @@ func (p *Planner) SetRequireFindingEndpoint(required bool) {
 
 func (p *Planner) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	p.targetHoneypotReporter = fn
+}
+
+func (p *Planner) SetTargetHoneypotFactReporter(fn TargetHoneypotFactReporter) {
+	p.targetHoneypotFactReporter = fn
 }
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
@@ -475,6 +480,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
 	tsx.SetTargetHoneypotReporter(p.targetHoneypotReporter)
+	tsx.SetTargetHoneypotFactReporter(p.targetHoneypotFactReporter)
 	tsx.SetRequireFindingEndpoint(p.requireFindingEndpoint)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())

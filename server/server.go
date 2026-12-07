@@ -72,6 +72,9 @@ type Server struct {
 	// never snapshot the enabled policy after its runner readiness check was skipped.
 	antiHoneypotMu sync.Mutex
 
+	targetHoneypotFactLocksMu sync.Mutex
+	targetHoneypotFactLocks   map[int64]*targetHoneypotFactLock
+
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)

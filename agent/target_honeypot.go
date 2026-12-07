@@ -110,3 +110,13 @@ type TargetHoneypotTCPDetection struct {
 }
 
 type TargetHoneypotTCPDetectionReporter func(TargetHoneypotTCPDetection) (TargetHoneypotReportResult, error)
+
+// TargetHoneypotFact identifies anchored graph evidence that may enrich one task's endpoint assessment.
+type TargetHoneypotFact struct {
+	FactID   int64
+	IntentID int64
+	AssetIDs []int64
+}
+
+// TargetHoneypotFactReporter asks the control plane to refresh affected endpoint assessments.
+type TargetHoneypotFactReporter func([]TargetHoneypotFact) error

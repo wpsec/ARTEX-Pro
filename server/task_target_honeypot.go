@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -112,6 +114,191 @@ type targetHoneypotAssessmentEvidence struct {
 	PlannerAnalysisSummary  string
 }
 
+type targetHoneypotFactLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// Serialize each task's refresh so a stale fact snapshot cannot become its latest assessment.
+func (s *Server) lockTargetHoneypotFactReassessment(taskID int64) func() {
+	s.targetHoneypotFactLocksMu.Lock()
+	if s.targetHoneypotFactLocks == nil {
+		s.targetHoneypotFactLocks = make(map[int64]*targetHoneypotFactLock)
+	}
+	lock := s.targetHoneypotFactLocks[taskID]
+	if lock == nil {
+		lock = &targetHoneypotFactLock{}
+		s.targetHoneypotFactLocks[taskID] = lock
+	}
+	lock.refs++
+	s.targetHoneypotFactLocksMu.Unlock()
+
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		s.targetHoneypotFactLocksMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(s.targetHoneypotFactLocks, taskID)
+		}
+		s.targetHoneypotFactLocksMu.Unlock()
+	}
+}
+
+func (s *Server) targetHoneypotFactReporter(task *Task) agent.TargetHoneypotFactReporter {
+	if s == nil || task == nil || !task.AntiHoneypotEnabled || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	return func(facts []agent.TargetHoneypotFact) error {
+		taskID, err := parseTaskID(task.ID)
+		if err != nil || taskID <= 0 {
+			return errors.New("蜜罐事实重评估缺少有效任务")
+		}
+		return s.reassessTargetHoneypotsAfterFacts(task, taskID, facts)
+	}
+}
+
+func (s *Server) reassessTargetHoneypotsAfterFacts(task *Task, taskID int64, facts []agent.TargetHoneypotFact) error {
+	if s == nil || task == nil || !task.AntiHoneypotEnabled || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return errors.New("蜜罐事实重评估上下文不可用")
+	}
+	unlock := s.lockTargetHoneypotFactReassessment(taskID)
+	defer unlock()
+
+	factIDs := make(map[int64]struct{}, len(facts))
+	assetIDs := make(map[int64]struct{})
+	currentIntentIDs := make(map[int64]struct{})
+	for _, fact := range facts {
+		if fact.FactID <= 0 || fact.IntentID <= 0 || len(fact.AssetIDs) == 0 {
+			continue
+		}
+		factIDs[fact.FactID] = struct{}{}
+		currentIntentIDs[fact.IntentID] = struct{}{}
+		for _, assetID := range fact.AssetIDs {
+			if assetID > 0 {
+				assetIDs[assetID] = struct{}{}
+			}
+		}
+	}
+	if len(factIDs) == 0 || len(assetIDs) == 0 {
+		return nil
+	}
+	risks, err := s.m.pg.ListTaskTargetHoneypots(taskID)
+	if err != nil {
+		return fmt.Errorf("list task honeypot candidates: %w", err)
+	}
+	riskIDs := make([]int64, 0, len(risks))
+	for _, risk := range risks {
+		if risk != nil && risk.Status == db.TaskTargetHoneypotStatusSuspected && risk.Port != nil && *risk.Port > 0 {
+			riskIDs = append(riskIDs, risk.ID)
+		}
+	}
+	latest, err := s.m.pg.LatestTaskTargetHoneypotLLMAssessments(taskID, riskIDs)
+	if err != nil {
+		return fmt.Errorf("list latest honeypot assessments: %w", err)
+	}
+	var firstErr error
+	for _, risk := range risks {
+		if risk == nil || risk.Status != db.TaskTargetHoneypotStatusSuspected || risk.Port == nil || *risk.Port <= 0 || latest[risk.ID] == nil {
+			continue
+		}
+		assets, err := s.m.Assets().GetByIDs([]int64{risk.AssetID})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("load candidate asset %d: %w", risk.AssetID, err)
+			}
+			continue
+		}
+		if len(assets) != 1 || !targetHoneypotAssetBelongsToTask(assets[0], taskID) {
+			continue
+		}
+		var relatedAssets []db.TargetHoneypotRelatedAsset
+		if _, factAnchoredToCandidate := assetIDs[assets[0].ID]; !factAnchoredToCandidate {
+			if host := targetHoneypotAssetHost(assets[0]); host != "" {
+				relatedAssets, err = s.m.Assets().TargetHoneypotRelatedAssets(taskID, host, *risk.Port, risk.Scheme)
+				if err != nil {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("load related assets for candidate %d: %w", risk.ID, err)
+					}
+					continue
+				}
+			}
+			if !targetHoneypotFactTouchesCandidate(assets[0].ID, relatedAssets, assetIDs) {
+				continue
+			}
+		}
+		currentFacts, err := targetHoneypotRelatedFactsForIntents(task.Store, assets[0], relatedAssets, risk, currentIntentIDs)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("load related facts for candidate %d: %w", risk.ID, err)
+			}
+			continue
+		}
+		if !targetHoneypotFactSetContainsNew(currentFacts, factIDs) {
+			continue
+		}
+		input, err := s.m.pg.TaskTargetHoneypotLLMAssessmentInput(taskID, latest[risk.ID].ID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("load previous assessment input %d: %w", latest[risk.ID].ID, err)
+			}
+			continue
+		}
+		var summary targetHoneypotLLMSummary
+		if err := json.Unmarshal(input, &summary); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("decode previous assessment input %d: %w", latest[risk.ID].ID, err)
+			}
+			continue
+		}
+		evidence, hasDirectEvidence, err := targetHoneypotAssessmentEvidenceFromSummary(summary)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("restore direct evidence for candidate %d: %w", risk.ID, err)
+			}
+			continue
+		}
+		if !hasDirectEvidence {
+			continue
+		}
+		s.queueTargetHoneypotLLMAssessment(task, risk, evidence)
+	}
+	return firstErr
+}
+
+func targetHoneypotFactTouchesCandidate(primaryAssetID int64, related []db.TargetHoneypotRelatedAsset, factAssetIDs map[int64]struct{}) bool {
+	if _, ok := factAssetIDs[primaryAssetID]; ok {
+		return true
+	}
+	for _, asset := range related {
+		if _, ok := factAssetIDs[asset.ID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func targetHoneypotAssetBelongsToTask(asset *db.Asset, taskID int64) bool {
+	if asset == nil || taskID <= 0 {
+		return false
+	}
+	for _, associatedTaskID := range asset.TaskIDs {
+		if associatedTaskID == taskID {
+			return true
+		}
+	}
+	return false
+}
+
+func targetHoneypotFactSetContainsNew(current []targetHoneypotLLMRelatedFact, newFactIDs map[int64]struct{}) bool {
+	for _, fact := range current {
+		if _, isNew := newFactIDs[fact.FactID]; isNew {
+			return true
+		}
+	}
+	return false
+}
+
 type targetHoneypotTLSObservation struct {
 	Version           string   `json:"version"`
 	CipherSuite       string   `json:"cipher_suite,omitempty"`
@@ -187,6 +374,14 @@ type targetHoneypotFactSource struct {
 }
 
 func targetHoneypotRelatedFacts(store *db.ExplorationStore, primary *db.Asset, related []db.TargetHoneypotRelatedAsset, risk *db.TaskTargetHoneypot) ([]targetHoneypotLLMRelatedFact, error) {
+	currentIntentIDs := make(map[int64]struct{}, 1)
+	if risk != nil && risk.IntentID != nil && *risk.IntentID > 0 {
+		currentIntentIDs[*risk.IntentID] = struct{}{}
+	}
+	return targetHoneypotRelatedFactsForIntents(store, primary, related, risk, currentIntentIDs)
+}
+
+func targetHoneypotRelatedFactsForIntents(store *db.ExplorationStore, primary *db.Asset, related []db.TargetHoneypotRelatedAsset, risk *db.TaskTargetHoneypot, currentIntentIDs map[int64]struct{}) ([]targetHoneypotLLMRelatedFact, error) {
 	if store == nil || primary == nil || primary.ID <= 0 || risk == nil || risk.Port == nil || *risk.Port < 1 || *risk.Port > 65535 {
 		return nil, nil
 	}
@@ -237,11 +432,20 @@ func targetHoneypotRelatedFacts(store *db.ExplorationStore, primary *db.Asset, r
 	if primary.Type == "ip" {
 		assetIDs = append(assetIDs, primary.ID)
 	}
-	currentIntentID := int64(0)
-	if risk.IntentID != nil && *risk.IntentID > 0 {
-		currentIntentID = *risk.IntentID
+	activeIntentIDs := make([]int64, 0, len(currentIntentIDs)+1)
+	seenIntentIDs := make(map[int64]struct{}, len(currentIntentIDs)+1)
+	for intentID := range currentIntentIDs {
+		if intentID > 0 {
+			activeIntentIDs = append(activeIntentIDs, intentID)
+			seenIntentIDs[intentID] = struct{}{}
+		}
 	}
-	items, err := store.AssetFactsFromAssetsForIntent(assetIDs, targetHoneypotLLMRelatedFactLimit, currentIntentID)
+	if risk.IntentID != nil && *risk.IntentID > 0 {
+		if _, exists := seenIntentIDs[*risk.IntentID]; !exists {
+			activeIntentIDs = append(activeIntentIDs, *risk.IntentID)
+		}
+	}
+	items, err := store.AssetFactsFromAssetsForIntents(assetIDs, targetHoneypotLLMRelatedFactLimit, activeIntentIDs)
 	if err != nil {
 		return nil, err
 	}
