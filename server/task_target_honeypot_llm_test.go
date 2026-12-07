@@ -201,7 +201,16 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http",
 		IntentID: &intentID, Signal: "inconsistent_service", Confidence: "medium",
 	}
-	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{RelatedFacts: facts})
+	activities := []targetHoneypotLLMRelatedActivity{{
+		AssetID: 3, MatchedEndpoint: "http://192.0.2.10:18080", EndpointMatchBasis: "scheme_host_port", Port: port, Scheme: "http", ContextRelation: "same_asset", ActivityID: 45,
+		IntentID: 41, IntentState: "done", ToolUseID: "fixture-tool-call", Kind: "tool_use",
+		Detail: "GET http://192.0.2.10:18080/fixture-path",
+	}, {
+		AssetID: 3, MatchedEndpoint: "http://192.0.2.10:18080", EndpointMatchBasis: "scheme_host_port", Port: port, Scheme: "http", ContextRelation: "same_asset", ActivityID: 46,
+		IntentID: 41, IntentState: "done", ToolUseID: "fixture-tool-call", Kind: "tool_result",
+		Detail: "HTTP/1.1 404 Not Found; Go http.NotFound",
+	}}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{RelatedFacts: facts, RelatedActivity: activities})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +221,8 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	_, payload, err := targetHoneypotLLMSummaryHash(summary)
 	if err != nil || !strings.Contains(string(payload), `"related_facts"`) ||
 		!strings.Contains(string(payload), `"fact_id":43`) || !strings.Contains(string(payload), `"fact_id":44`) ||
-		!strings.Contains(string(payload), `"intent_id":42`) {
+		!strings.Contains(string(payload), `"intent_id":42`) || !strings.Contains(string(payload), `"related_activity"`) ||
+		!strings.Contains(string(payload), "fixture-tool-call") || !strings.Contains(string(payload), "Go http.NotFound") {
 		t.Fatalf("已完成及当前运行意图的关联事实没有进入 LLM 输入: %s err=%v", payload, err)
 	}
 	foreignRunningFact := summary
@@ -220,6 +230,18 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	foreignRunningFact.RelatedFacts[1].IntentID++
 	if _, _, err := targetHoneypotLLMSummaryHash(foreignRunningFact); err == nil {
 		t.Fatal("其他运行中意图的事实不能进入当前端点的 LLM 输入")
+	}
+	foreignActivityPort := summary
+	foreignActivityPort.RelatedActivity = append([]targetHoneypotLLMRelatedActivity(nil), summary.RelatedActivity...)
+	foreignActivityPort.RelatedActivity[0].Port++
+	if _, _, err := targetHoneypotLLMSummaryHash(foreignActivityPort); err == nil {
+		t.Fatal("其它端口的活动不能进入当前端点的 LLM 输入")
+	}
+	foreignActivityScheme := summary
+	foreignActivityScheme.RelatedActivity = append([]targetHoneypotLLMRelatedActivity(nil), summary.RelatedActivity...)
+	foreignActivityScheme.RelatedActivity[0].MatchedEndpoint = "https://192.0.2.10:18080"
+	if _, _, err := targetHoneypotLLMSummaryHash(foreignActivityScheme); err == nil {
+		t.Fatal("协议不匹配的历史活动不能进入当前端点的 LLM 输入")
 	}
 	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:inconsistent_service"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"已完成事实称服务行为与声明不一致。正常代理或部署解释需要结合直接响应验证。缺少本次服务响应，暂不确认。"}`
 	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
@@ -238,8 +260,14 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, payload, summary, 512); err != nil {
 		t.Fatal(err)
 	}
-	if len(provider.requests) != 1 || !strings.Contains(strings.Join(provider.requests[0].System, "\n"), "intent_state=running") {
-		t.Fatal("蜜罐裁定提示没有标明当前运行事实可能不完整")
+	if len(provider.requests) != 1 || !strings.Contains(strings.Join(provider.requests[0].System, "\n"), "intent_state=running") ||
+		!strings.Contains(strings.Join(provider.requests[0].System, "\n"), "历史工具调用及配对结果") ||
+		!strings.Contains(strings.Join(provider.requests[0].System, "\n"), "endpoint_match_basis") {
+		t.Fatal("蜜罐裁定提示没有说明历史活动来源或当前运行事实的不完整性")
+	}
+	if len(provider.requests[0].Messages) != 1 || !strings.Contains(provider.requests[0].Messages[0].Text(), "Go http.NotFound") ||
+		!strings.Contains(provider.requests[0].Messages[0].Text(), `"matched_endpoint":"http://192.0.2.10:18080"`) {
+		t.Fatal("历史端点活动没有进入实际发送给 LLM 的用户消息")
 	}
 }
 
@@ -496,6 +524,17 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 	if err != nil {
 		t.Fatal(err)
 	}
+	activityNodeID := intentID
+	for _, activity := range []db.Activity{
+		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_use", Tool: "Bash", ToolUseID: "fixture-call-8080", Summary: "请求设备路径", Detail: "curl -i http://192.0.2.209:8080/device/config"},
+		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_result", Tool: "Bash", ToolUseID: "fixture-call-8080", Summary: "统一 Go 风格 404", Detail: "HTTP/1.1 404 Not Found\nContent-Type: text/plain\n404 page not found"},
+		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_use", Tool: "Bash", ToolUseID: "fixture-call-8081", Summary: "其他端口请求", Detail: "curl -i http://192.0.2.209:8081/device/config"},
+		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_result", Tool: "Bash", ToolUseID: "fixture-call-8081", Summary: "其他端口响应", Detail: "HTTP/1.1 200 OK"},
+	} {
+		if _, err := task.Store.AppendActivity(activity); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for i, serviceID := range serviceIDs {
 		port := 8080 + i
 		evidence := fmt.Sprintf("GET /fixture -> 404; port=%d", port)
@@ -602,11 +641,21 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 			t.Errorf("LLM service context missing asset %d", serviceID)
 		}
 	}
+	activities, err := targetHoneypotRelatedActivity(task.Store, &db.Asset{ID: ipID, Type: "ip", IP: host}, related, risk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(activities) != 2 || activities[0].IntentID != intentID || activities[0].IntentState != "done" ||
+		activities[0].ContextRelation != "same_host_asset" || activities[0].ToolUseID != activities[1].ToolUseID ||
+		activities[0].Kind != "tool_use" || activities[1].Kind != "tool_result" ||
+		activities[0].MatchedEndpoint != "http://192.0.2.209:8080" || activities[0].EndpointMatchBasis != "scheme_host_port" {
+		t.Fatalf("8080 historical request/response provenance mismatch: %+v", activities)
+	}
 	if serviceByAsset[sshID].ServiceName != "ssh" {
 		t.Fatalf("SSH normal control metadata missing: %+v", serviceByAsset[sshID])
 	}
 	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
-		RelatedServices: services, RelatedFacts: facts,
+		RelatedServices: services, RelatedFacts: facts, RelatedActivity: activities,
 		TargetURL: "http://192.0.2.209:8080/", RequestMethod: http.MethodGet,
 		ResponseStatus: http.StatusNotFound, ResponseBody: []byte("fixture route not found"),
 	})
@@ -626,12 +675,44 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 		}
 	}
 	for _, value := range []string{
-		`"related_facts"`, `"related_services"`, `"service_name":"ssh"`,
+		`"related_facts"`, `"related_services"`, `"related_activity"`, `"service_name":"ssh"`,
 		`"context_relation":"same_host_service"`, `"context_relation":"same_host_asset"`,
-		`"http_exchange_available":true`,
+		`"http_exchange_available":true`, `fixture-call-8080`, `/device/config`, `404 page not found`,
 	} {
 		if !strings.Contains(string(payload), value) {
 			t.Errorf("LLM payload omitted cross-service or host-level provenance %q", value)
+		}
+	}
+	inconclusive := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"cross_service_comparison","reason_code":"prioritize_independent_verification","adversarial_analysis":"历史端点活动显示 8080 的设备路径返回统一 404。本次直接响应也返回 404，但认证或部分部署仍可能解释路径不可用。需要更多路径和服务对照后再裁定。"}`
+	provider := &honeypotResponseSequenceProvider{responses: []string{inconclusive}}
+	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, payload, summary, 512); err != nil {
+		t.Fatalf("submit graph activity evidence to LLM: %v", err)
+	}
+	if len(provider.requests) != 1 || len(provider.requests[0].Messages) != 1 {
+		t.Fatalf("LLM request count=%d; want one evidence request", len(provider.requests))
+	}
+	llmInput := provider.requests[0].Messages[0].Text()
+	if !strings.Contains(llmInput, "fixture-call-8080") || !strings.Contains(llmInput, "404 page not found") ||
+		strings.Contains(llmInput, "fixture-call-8081") ||
+		!strings.Contains(strings.Join(provider.requests[0].System, "\n"), "endpoint_match_basis") {
+		t.Fatal("实际 LLM 请求未收到 8080 配对历史活动，或混入了其它端口活动")
+	}
+}
+
+func TestTargetHoneypotActivityEndpointMatchPreservesProtocolConfidence(t *testing.T) {
+	if basis, ok := targetHoneypotActivityEndpointMatch("curl http://192.0.2.209:8080/device/config", "192.0.2.209", 8080, "http"); !ok || basis != "scheme_host_port" {
+		t.Fatalf("explicit endpoint URL match: basis=%q matched=%v", basis, ok)
+	}
+	if basis, ok := targetHoneypotActivityEndpointMatch("probe 192.0.2.209:8080/device/config", "192.0.2.209", 8080, "http"); !ok || basis != "host_port" {
+		t.Fatalf("scheme-less endpoint match: basis=%q matched=%v", basis, ok)
+	}
+	for _, input := range []string{
+		"curl https://192.0.2.209:8080/device/config",
+		"curl http://192.0.2.209:8081/device/config",
+		"curl http://192.0.2.210:8080/device/config",
+	} {
+		if basis, ok := targetHoneypotActivityEndpointMatch(input, "192.0.2.209", 8080, "http"); ok {
+			t.Errorf("unrelated endpoint matched as %q: %s", basis, input)
 		}
 	}
 }
@@ -741,7 +822,7 @@ func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 		t.Fatal("actual LLM request omitted the same-host service inventory")
 	}
 	if !strings.Contains(llmInput, `"planner_analysis_summary":"最强蜜罐解释`) ||
-		!strings.Contains(provider.requests[0].System[4], "不是原始观测") {
+		!strings.Contains(strings.Join(provider.requests[0].System, "\n"), "不是原始观测") {
 		t.Fatal("actual LLM request omitted the bounded Planner hypothesis or its trust boundary")
 	}
 	if !strings.Contains(targetHoneypotLLMRelatedFactsSystem, "逐项比较") || !strings.Contains(targetHoneypotLLMSystem, "related_services") {

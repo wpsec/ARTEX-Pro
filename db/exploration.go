@@ -2081,6 +2081,21 @@ type AssetFactEvidence struct {
 	Payload     json.RawMessage
 }
 
+// AssetActivityEvidence is an endpoint-scoped tool call and its result from a
+// terminal Worker intent that was anchored to the asset.
+type AssetActivityEvidence struct {
+	AssetID     int64
+	ActivityID  int64
+	IntentID    int64
+	IntentState string
+	ToolUseID   string
+	Kind        string
+	Tool        string
+	IsError     bool
+	Summary     string
+	Detail      string
+}
+
 // AssetFactsFromTerminalIntents returns the newest facts anchored to an asset
 // that were yielded by completed work. Keeping the joins in one bounded query
 // avoids per-intent round trips while checking the provenance boundary.
@@ -2203,6 +2218,104 @@ FROM eligible
 			return nil, err
 		}
 		item.Payload = json.RawMessage(payload)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// AssetActivitiesForEndpoint returns bounded tool calls that explicitly mention
+// one of the supplied endpoint tokens, plus each matched call's paired result.
+// Only terminal Worker intents anchored to the requested assets are eligible.
+func (s *ExplorationStore) AssetActivitiesForEndpoint(assetIDs []int64, endpointPatterns []string, limit int) ([]AssetActivityEvidence, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || len(assetIDs) == 0 || len(endpointPatterns) == 0 {
+		return nil, nil
+	}
+
+	ordered := make([]int64, 0, len(assetIDs))
+	seenAssets := make(map[int64]struct{}, len(assetIDs))
+	for _, assetID := range assetIDs {
+		if assetID <= 0 {
+			return nil, fmt.Errorf("asset ids must be positive")
+		}
+		if _, exists := seenAssets[assetID]; exists {
+			continue
+		}
+		seenAssets[assetID] = struct{}{}
+		ordered = append(ordered, assetID)
+	}
+	patterns := make([]string, 0, len(endpointPatterns))
+	seenPatterns := make(map[string]struct{}, len(endpointPatterns))
+	for _, pattern := range endpointPatterns {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		if len(pattern) > 512 {
+			return nil, fmt.Errorf("endpoint pattern exceeds 512 bytes")
+		}
+		if _, exists := seenPatterns[pattern]; exists {
+			continue
+		}
+		seenPatterns[pattern] = struct{}{}
+		patterns = append(patterns, pattern)
+	}
+	if len(ordered) == 0 || len(patterns) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 64 {
+		limit = 64
+	}
+
+	rows, err := s.db.Query(`
+WITH asset_priority AS (
+	SELECT requested.asset_id, requested.ordinality AS asset_rank
+	FROM unnest($1::bigint[]) WITH ORDINALITY AS requested(asset_id, ordinality)
+), intent_sources AS (
+	SELECT anchor.asset_id, intent.id AS intent_id, intent.state AS intent_state,
+	       intent.completed_at, asset_priority.asset_rank,
+	       ROW_NUMBER() OVER (PARTITION BY intent.id ORDER BY asset_priority.asset_rank) AS source_rank
+	FROM exploration_anchors anchor
+	JOIN asset_priority ON asset_priority.asset_id=anchor.asset_id
+	JOIN exploration_nodes intent
+	  ON intent.id=anchor.node_id AND intent.exploration_id=$2 AND intent.kind='intent'
+	 AND intent.state IN ('done','blocked','exhausted','stopped')
+), eligible_intents AS (
+	SELECT asset_id, intent_id, intent_state, completed_at, asset_rank
+	FROM intent_sources WHERE source_rank=1
+), matched_calls AS (
+	SELECT eligible.asset_id, eligible.intent_id, eligible.intent_state, eligible.asset_rank,
+	       tool_use.tool_use_id,
+	       ROW_NUMBER() OVER (ORDER BY eligible.asset_rank, eligible.completed_at DESC NULLS LAST, tool_use.id DESC) AS call_rank
+	FROM eligible_intents eligible
+	JOIN activity tool_use
+	  ON tool_use.exploration_id=$2 AND tool_use.node_id=eligible.intent_id
+	 AND tool_use.kind='tool_use' AND COALESCE(tool_use.tool_use_id,'')<>''
+	WHERE tool_use.summary ILIKE ANY($3::text[]) OR tool_use.detail ILIKE ANY($3::text[])
+), selected_calls AS (
+	SELECT * FROM matched_calls WHERE call_rank <= $4
+)
+SELECT DISTINCT ON (activity.id)
+	selected.asset_id, activity.id, selected.intent_id, selected.intent_state,
+	COALESCE(activity.tool_use_id,''), COALESCE(activity.kind,''), COALESCE(activity.tool,''),
+	activity.is_error, COALESCE(activity.summary,''), COALESCE(activity.detail,'')
+FROM selected_calls selected
+JOIN activity
+	ON activity.exploration_id=$2 AND activity.node_id=selected.intent_id
+	AND activity.tool_use_id=selected.tool_use_id
+	AND activity.kind IN ('tool_use','tool_result')
+ORDER BY activity.id, selected.asset_rank`, ordered, s.expID, patterns, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AssetActivityEvidence
+	for rows.Next() {
+		var item AssetActivityEvidence
+		if err := rows.Scan(&item.AssetID, &item.ActivityID, &item.IntentID, &item.IntentState,
+			&item.ToolUseID, &item.Kind, &item.Tool, &item.IsError, &item.Summary, &item.Detail); err != nil {
+			return nil, err
+		}
 		out = append(out, item)
 	}
 	return out, rows.Err()

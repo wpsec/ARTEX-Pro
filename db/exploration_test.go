@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -244,6 +245,95 @@ func TestAssetFactsFromAssetsPrefersEachAssetAndRequiresTerminalWorkerOutput(t *
 		if fact.IntentState == "open" {
 			t.Fatalf("unrelated in-progress output must remain excluded: %+v", fact)
 		}
+	}
+}
+
+func TestAssetActivitiesForEndpointRequiresTerminalAnchoredMatchingCall(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("endpoint activity evidence", "preserve completed route behavior")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	store := d.Exploration(expID)
+
+	assetID, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("activity-evidence-%d.invalid", expID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deleteAsset(d, assetID)
+	unrelatedAssetID, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("activity-unrelated-%d.invalid", expID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deleteAsset(d, unrelatedAssetID)
+
+	completedID, err := store.AddIntent(map[string]any{"summary": "completed endpoint comparison"}, 1, []int64{assetID}, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(completedID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	completedNodeID := completedID
+	for _, activity := range []Activity{
+		{NodeID: &completedNodeID, Worker: "worker", Kind: "tool_use", Tool: "Bash", ToolUseID: "call-8080", Summary: "request captured", Detail: "GET http://192.0.2.55:8080/device/config"},
+		{NodeID: &completedNodeID, Worker: "worker", Kind: "tool_result", Tool: "Bash", ToolUseID: "call-8080", Summary: "response captured", Detail: "HTTP/1.1 404 Not Found; Go http.NotFound"},
+		{NodeID: &completedNodeID, Worker: "worker", Kind: "tool_use", Tool: "Bash", ToolUseID: "call-8081", Summary: "other port request", Detail: "GET http://192.0.2.55:8081/health"},
+		{NodeID: &completedNodeID, Worker: "worker", Kind: "tool_result", Tool: "Bash", ToolUseID: "call-8081", Summary: "other port response", Detail: "HTTP/1.1 200 OK"},
+	} {
+		if _, err := store.AppendActivity(activity); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runningID, err := store.AddIntent(map[string]any{"summary": "unfinished endpoint comparison"}, 1, []int64{assetID}, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := store.ClaimIntent(runningID, "endpoint-activity-test"); err != nil || !claimed {
+		t.Fatalf("claim running intent: claimed=%v err=%v", claimed, err)
+	}
+	runningNodeID := runningID
+	if _, err := store.AppendActivity(Activity{
+		NodeID: &runningNodeID, Worker: "worker", Kind: "tool_use", Tool: "Bash",
+		ToolUseID: "call-running", Summary: "unfinished request", Detail: "GET http://192.0.2.55:8080/private",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	unrelatedID, err := store.AddIntent(map[string]any{"summary": "different asset comparison"}, 1, []int64{unrelatedAssetID}, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(unrelatedID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedNodeID := unrelatedID
+	if _, err := store.AppendActivity(Activity{
+		NodeID: &unrelatedNodeID, Worker: "worker", Kind: "tool_use", Tool: "Bash",
+		ToolUseID: "call-unrelated", Summary: "unrelated request", Detail: "GET http://192.0.2.55:8080/admin",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := store.AssetActivitiesForEndpoint([]int64{assetID}, []string{"%192.0.2.55:8080%"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("endpoint activities=%d, want only matched call and paired result: %+v", len(items), items)
+	}
+	if items[0].Kind != "tool_use" || items[0].IntentID != completedID || items[0].IntentState != "done" || items[0].ToolUseID != "call-8080" || !strings.Contains(items[0].Detail, "/device/config") {
+		t.Fatalf("matched request provenance lost: %+v", items[0])
+	}
+	if items[1].Kind != "tool_result" || items[1].ToolUseID != items[0].ToolUseID || !strings.Contains(items[1].Detail, "404 Not Found") {
+		t.Fatalf("paired response missing: %+v", items[1])
 	}
 }
 
