@@ -242,6 +242,169 @@ func (s *ExplorationStore) OriginFactID() (int64, error) {
 	return id, err
 }
 
+const maxTargetHoneypotServiceAuditAssetBatch = 64
+
+// EnsureTargetHoneypotServiceAuditIntent returns an active audit or schedules one
+// bounded read-only audit for task-authorized service assets not yet audited.
+// The boolean is true while a worker must finish that audit before planning resumes.
+func (s *ExplorationStore) EnsureTargetHoneypotServiceAuditIntent(taskID int64, assetIDs []int64) (int64, bool, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || taskID <= 0 {
+		return 0, false, fmt.Errorf("task and exploration store are required")
+	}
+	if len(assetIDs) == 0 {
+		return 0, false, nil
+	}
+
+	requested := make(map[int64]struct{}, len(assetIDs))
+	for _, id := range assetIDs {
+		if id <= 0 {
+			return 0, false, fmt.Errorf("asset ids must be positive")
+		}
+		requested[id] = struct{}{}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var explorationID int64
+	var enabled bool
+	err = tx.QueryRow(`
+		SELECT exploration_id, anti_honeypot_enabled
+		FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&explorationID, &enabled)
+	if err != nil {
+		return 0, false, err
+	}
+	if explorationID != s.expID {
+		return 0, false, fmt.Errorf("task does not belong to this exploration")
+	}
+	if !enabled {
+		return 0, false, nil
+	}
+
+	var pendingIntentID sql.NullInt64
+	err = tx.QueryRow(`
+		SELECT id
+		FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind='intent'
+		  AND payload->>'target_honeypot_service_audit'='true'
+		  AND state IN ('open','running','paused')
+		ORDER BY id LIMIT 1`, s.expID).Scan(&pendingIntentID)
+	if err != nil && err != sql.ErrNoRows {
+		return 0, false, err
+	}
+	if pendingIntentID.Valid {
+		return pendingIntentID.Int64, true, nil
+	}
+
+	coveredRows, err := tx.Query(`
+		SELECT DISTINCT anchor.asset_id
+		FROM exploration_nodes audit
+		JOIN exploration_anchors anchor ON anchor.node_id=audit.id
+		WHERE audit.exploration_id=$1 AND audit.kind='intent'
+		  AND audit.payload->>'target_honeypot_service_audit'='true'
+		  AND audit.state='done'`, s.expID)
+	if err != nil {
+		return 0, false, err
+	}
+	covered := make(map[int64]struct{})
+	for coveredRows.Next() {
+		var id int64
+		if err := coveredRows.Scan(&id); err != nil {
+			coveredRows.Close()
+			return 0, false, err
+		}
+		covered[id] = struct{}{}
+	}
+	if err := coveredRows.Err(); err != nil {
+		coveredRows.Close()
+		return 0, false, err
+	}
+	if err := coveredRows.Close(); err != nil {
+		return 0, false, err
+	}
+
+	assetIDs = assetIDs[:0]
+	for id := range requested {
+		if _, exists := covered[id]; !exists {
+			assetIDs = append(assetIDs, id)
+		}
+	}
+	sort.Slice(assetIDs, func(i, j int) bool { return assetIDs[i] < assetIDs[j] })
+	if len(assetIDs) == 0 {
+		return 0, false, nil
+	}
+
+	rows, err := tx.Query(`SELECT id FROM assets
+		WHERE id=ANY($2) AND $1=ANY(task_ids)
+		  AND type IN ('ip','service','endpoint') ORDER BY id`, taskID, assetIDs)
+	if err != nil {
+		return 0, false, err
+	}
+	validated := make([]int64, 0, len(assetIDs))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, false, err
+		}
+		validated = append(validated, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, false, err
+	}
+	if len(validated) > maxTargetHoneypotServiceAuditAssetBatch {
+		validated = validated[:maxTargetHoneypotServiceAuditAssetBatch]
+	}
+	if len(validated) == 0 {
+		return 0, false, nil
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"summary":                           "对任务已授权资产清单中的服务执行只读核验，并将响应交由蜜罐识别模型评估",
+		"target_honeypot_service_audit":     true,
+		"target_honeypot_service_asset_ids": validated,
+		"asset_ids":                         validated,
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	var intentID int64
+	if err := tx.QueryRow(`
+		INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
+		VALUES ($1,'intent',$2,9,'open','planner') RETURNING id`, s.expID, string(payload)).Scan(&intentID); err != nil {
+		return 0, false, err
+	}
+	for _, assetID := range validated {
+		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, intentID, assetID); err != nil {
+			return 0, false, err
+		}
+	}
+	var originID sql.NullInt64
+	if err := tx.QueryRow(`
+		SELECT id FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind='fact' AND state='origin' ORDER BY id LIMIT 1`, s.expID).Scan(&originID); err != nil && err != sql.ErrNoRows {
+		return 0, false, err
+	}
+	if originID.Valid {
+		if _, err := tx.Exec(`
+			INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+			VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, s.expID, originID.Int64, RelDerivedFrom, intentID); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return intentID, true, nil
+}
+
 // Anchor records a node→asset reference edge (many-to-many): it captures which
 // global assets an exploration node touched, as lineage/provenance. The asset
 // graph itself is global and shared — anchoring no longer gates visibility (any

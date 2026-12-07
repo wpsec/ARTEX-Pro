@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
+	"sort"
 	"strings"
 	"sync"
 
@@ -176,6 +178,69 @@ func renderPlannerTodos(items []actool.Todo) string {
 	}
 	b.WriteString("据此推进：只对【前置步骤已完成 / 其依赖的 fact 已存在】的下一步派意图；用 TodoWrite 更新清单（把已被 fact 满足的步骤标 completed）。不要重复派已在清单里 pending/in_progress 的步骤。")
 	return b.String()
+}
+
+func ensureTargetHoneypotServiceAuditIntent(taskID int64, assets *db.AssetStore, exploration *db.ExplorationStore) (int64, bool, error) {
+	if taskID <= 0 || assets == nil || exploration == nil {
+		return 0, false, fmt.Errorf("蜜罐服务核验需要任务资产库和探索图")
+	}
+	taskAssets, err := assets.QueryByTask(taskID, "", 0, 0)
+	if err != nil {
+		return 0, false, fmt.Errorf("读取任务授权资产失败: %w", err)
+	}
+	assetIDs := make([]int64, 0)
+	for _, asset := range taskAssets {
+		if asset != nil && hasTargetHoneypotServiceInventory(asset) {
+			assetIDs = append(assetIDs, asset.ID)
+		}
+	}
+	if len(assetIDs) == 0 {
+		return 0, false, nil
+	}
+	sort.Slice(assetIDs, func(i, j int) bool { return assetIDs[i] < assetIDs[j] })
+	unique := assetIDs[:0]
+	for _, id := range assetIDs {
+		if len(unique) == 0 || unique[len(unique)-1] != id {
+			unique = append(unique, id)
+		}
+	}
+	assetIDs = unique
+
+	hits, err := assets.CheckAssetsIntercept(taskID, assetIDs)
+	if err != nil {
+		return 0, false, fmt.Errorf("检查任务资产拦截规则失败: %w", err)
+	}
+	blocked := make(map[int64]struct{}, len(hits))
+	for _, hit := range hits {
+		if hit.Asset != nil {
+			blocked[hit.Asset.ID] = struct{}{}
+		}
+	}
+	allowed := assetIDs[:0]
+	for _, id := range assetIDs {
+		if _, denied := blocked[id]; !denied {
+			allowed = append(allowed, id)
+		}
+	}
+	if len(allowed) == 0 {
+		return 0, false, nil
+	}
+	return exploration.EnsureTargetHoneypotServiceAuditIntent(taskID, allowed)
+}
+
+func hasTargetHoneypotServiceInventory(asset *db.Asset) bool {
+	switch asset.Type {
+	case "ip":
+		return len(asset.OpenPorts) > 0
+	case "service", "endpoint":
+		if asset.Port != nil && *asset.Port > 0 && (asset.URL != "" || asset.IP != "" || asset.Domain != "") {
+			return true
+		}
+		parsed, err := url.Parse(strings.TrimSpace(asset.URL))
+		return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != ""
+	default:
+		return false
+	}
 }
 
 // TriggerEvent describes what concretely caused this planning round to fire, so
@@ -420,6 +485,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
+	}
+	if p.targetHoneypotReporter != nil && as != nil {
+		if intentID, pending, err := ensureTargetHoneypotServiceAuditIntent(taskID, as, ts); err != nil {
+			return false, "", err
+		} else if pending {
+			log.Printf("[target-honeypot] task %d 服务清单核验意图 #%d 尚未完成，本轮延后目标裁定", taskID, intentID)
+			return false, "", nil
+		}
 	}
 	runProxyAddr := p.proxyAddr
 	scopedEgress, networkRestricted, err := taskScopedEgressForRun(ctx, p.proxyAddr, as, taskID, nil)
