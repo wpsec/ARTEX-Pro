@@ -20,8 +20,10 @@ import (
 )
 
 type honeypotResponseSequenceProvider struct {
-	responses []string
-	requests  []llm.CompletionRequest
+	responses  []string
+	toolInputs map[int][]byte
+	failures   map[int]error
+	requests   []llm.CompletionRequest
 }
 
 func (p *honeypotResponseSequenceProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
@@ -30,7 +32,16 @@ func (p *honeypotResponseSequenceProvider) Stream(context.Context, llm.Completio
 
 func (p *honeypotResponseSequenceProvider) Complete(_ context.Context, request llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.requests = append(p.requests, request)
-	response := p.responses[len(p.requests)-1]
+	responseIndex := len(p.requests) - 1
+	if err := p.failures[responseIndex]; err != nil {
+		return llm.Message{}, "", llm.Usage{}, err
+	}
+	if input, ok := p.toolInputs[responseIndex]; ok {
+		return llm.Message{Content: []llm.ContentBlock{{
+			Type: llm.BlockToolUse, Name: targetHoneypotLLMOutputToolName, Input: input,
+		}}}, "tool_use", llm.Usage{}, nil
+	}
+	response := p.responses[responseIndex]
 	accumulator := llm.NewAccumulator()
 	accumulator.Add(llm.StreamEvent{Type: llm.SETextDelta, Text: response})
 	return accumulator.Message(), "stop", llm.Usage{}, nil
@@ -1248,7 +1259,10 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 		HTTPExchangeAvailable: true, TargetURL: "https://target.example.test/", RequestMethod: "GET",
 	}
 	valid := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接交互包含明确诱捕行为。认证、代理或版本差异无法解释它。蜜罐解释胜出，因此确认。"}`
-	provider := &honeypotResponseSequenceProvider{responses: []string{"<svg></svg>", valid}}
+	provider := &honeypotResponseSequenceProvider{
+		responses:  []string{"<svg></svg>"},
+		toolInputs: map[int][]byte{1: []byte(valid)},
+	}
 	output, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512)
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
@@ -1269,6 +1283,9 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 		provider.requests[1].System[7] != targetHoneypotLLMAssetAnchorSystem ||
 		provider.requests[1].System[8] != targetHoneypotLLMPlannerSummarySystem ||
 		provider.requests[1].System[9] != targetHoneypotLLMFormatRetrySystem ||
+		len(provider.requests[0].Tools) != 0 || len(provider.requests[1].Tools) != 1 ||
+		provider.requests[1].Tools[0].Name != targetHoneypotLLMOutputToolName ||
+		provider.requests[1].Tools[0].InputSchema["additionalProperties"] != false ||
 		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() {
 		t.Fatalf("format retry system/evidence mismatch: first_system=%d second_system=%d", len(provider.requests[0].System), len(provider.requests[1].System))
 	}
@@ -1279,8 +1296,39 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	}
 
 	provider = &honeypotResponseSequenceProvider{responses: []string{"<svg></svg>", "<svg></svg>", valid}}
-	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512); err == nil || len(provider.requests) != 2 {
+	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512); err == nil ||
+		!strings.Contains(err.Error(), errTargetHoneypotLLMInvalidOutput.Error()) || len(provider.requests) != 2 {
 		t.Fatalf("repeated malformed output must fail after one retry: calls=%d err=%v", len(provider.requests), err)
+	}
+
+	provider = &honeypotResponseSequenceProvider{
+		responses: []string{"<svg></svg>", "<svg></svg>", valid},
+		failures:  map[int]error{1: fmt.Errorf("status 400: tools are unsupported")},
+	}
+	output, _, err = requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512)
+	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 3 ||
+		len(provider.requests[1].Tools) != 1 || len(provider.requests[2].Tools) != 0 ||
+		provider.requests[2].System[len(provider.requests[2].System)-1] != targetHoneypotLLMTextFormatRetrySystem {
+		t.Fatalf("tool-incompatible model did not fall back to JSON output: output=%+v calls=%d err=%v", output, len(provider.requests), err)
+	}
+}
+
+func TestTargetHoneypotLLMAssessmentFailureClass(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "invalid output", err: fmt.Errorf("%w: malformed response", errTargetHoneypotLLMInvalidOutput), want: "invalid_output"},
+		{name: "timeout", err: context.DeadlineExceeded, want: "timeout"},
+		{name: "provider error", err: fmt.Errorf("connection failed"), want: "provider_error"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := targetHoneypotLLMAssessmentFailureClass(context.Background(), tt.err); got != tt.want {
+				t.Fatalf("failure class = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
