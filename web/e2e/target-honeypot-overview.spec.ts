@@ -1,0 +1,136 @@
+import { expect, test } from "@playwright/test";
+
+import { authCookieName } from "../src/lib/auth-cookie";
+import { randomUUID } from "node:crypto";
+
+test("task overview archives isolation and false-positive actions with a recovery path", async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  if (!baseURL) throw new Error("Playwright baseURL is required");
+
+  const token = randomUUID();
+  await context.addCookies([{ name: authCookieName(new URL(baseURL).port), value: token, url: baseURL }]);
+  await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
+
+  const writes: string[] = [];
+  let risk = {
+    id: 201,
+    task_id: 42,
+    asset_id: 88,
+    asset_label: "合成服务",
+    port: 9443,
+    scheme: "http" as const,
+    source: "operator" as const,
+    signal: "operator_review" as const,
+    confidence: "high" as const,
+    status: "suspected" as "suspected" | "isolated" | "resolved",
+    verified: false,
+    created_at: "2026-12-07T00:00:00Z",
+    updated_at: "2026-12-07T00:00:00Z",
+  };
+
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    let response: unknown = {};
+
+    if (url.pathname === "/api/tasks/42") {
+      response = {
+        id: "42",
+        name: "合成任务",
+        description: "蜜罐线索 UI 功能测试",
+        goal: "验证隔离、误报处置及恢复流程",
+        status: "done",
+        created_at: "2026-12-07T00:00:00Z",
+        paused: false,
+        queued: false,
+        honeypot_avoidance_enabled: true,
+      };
+    } else if (url.pathname === "/api/stats") {
+      response = {};
+    } else if (url.pathname === "/api/exploration/intents" || url.pathname === "/api/exploration/findings") {
+      response = [];
+    } else if (url.pathname === "/api/tasks/42/security-events") {
+      response = { events: [], page: 0, size: 25, total: 0 };
+    } else if (url.pathname === "/api/tasks/42/target-honeypots") {
+      response = {
+        enabled: true,
+        honeypot_avoidance_enabled: true,
+        items: [risk],
+        page: 0,
+        size: 25,
+        total: 1,
+      };
+    } else if (url.pathname === "/api/tasks/42/target-honeypots/201/isolate" && request.method() === "POST") {
+      writes.push("isolate");
+      risk = { ...risk, status: "isolated", verified: true, updated_at: "2026-12-07T00:01:00Z" };
+      response = { risk, blocked_intents: [], stopping_intents: [] };
+    } else if (url.pathname === "/api/tasks/42/target-honeypots/201/restore" && request.method() === "POST") {
+      writes.push("restore");
+      risk = { ...risk, status: "suspected", verified: false, updated_at: "2026-12-07T00:02:00Z" };
+      response = risk;
+    } else if (url.pathname === "/api/tasks/42/target-honeypots/201/resolve" && request.method() === "POST") {
+      writes.push("resolve");
+      risk = { ...risk, status: "resolved", updated_at: "2026-12-07T00:03:00Z" };
+      response = risk;
+    } else if (url.pathname === "/api/tasks/42/coverage") {
+      response = { enabled: false, scope_rows: 0, denominator: 0, tested: 0, pct: null, by_type: [] };
+    } else if (url.pathname === "/api/tasks/42/scope") {
+      response = { scope: [] };
+    } else if (url.pathname === "/api/llm/records/by-model") {
+      response = { models: [] };
+    } else if (url.pathname === "/api/tasks/42/goals") {
+      response = { goals: [] };
+    } else if (url.pathname === "/api/tasks/42/constraints") {
+      response = { constraints: [] };
+    } else if (url.pathname === "/api/tasks/42/intercept-rules") {
+      response = { rules: [] };
+    }
+
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(response),
+    });
+  });
+
+  await page.goto("/function/tasks/detail?id=42");
+  await page.getByRole("tab", { name: "总览" }).click();
+  await expect(page.getByText("蜜罐识别与规避", { exact: false })).toBeVisible();
+  await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
+
+  await page.getByRole("button", { name: "确认隔离端点" }).click();
+  const isolateDialog = page.getByRole("alertdialog");
+  await expect(isolateDialog.getByText("确认隔离该服务端点？")).toBeVisible();
+  await isolateDialog.getByRole("button", { name: "确认隔离", exact: true }).click();
+  await expect(
+    page.getByText("本页没有待评估、可疑或正在规避的线索。已隔离及已解除记录可在上方查看并恢复。"),
+  ).toBeVisible();
+  expect(writes).toEqual(["isolate"]);
+
+  await page.getByRole("button", { name: /已处置记录/ }).click();
+  await expect(page.getByText("已证实并隔离", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "撤销隔离", exact: true }).click();
+  const restoreDialog = page.getByRole("alertdialog");
+  await expect(restoreDialog.getByText("撤销隔离并恢复复核？")).toBeVisible();
+  await restoreDialog.getByRole("button", { name: "撤销隔离", exact: true }).click();
+  await expect(page.getByRole("button", { name: "当前线索", pressed: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
+  expect(writes).toEqual(["isolate", "restore"]);
+
+  await page.getByRole("button", { name: "标记为非蜜罐", exact: true }).click();
+  const resolveDialog = page.getByRole("alertdialog");
+  await expect(resolveDialog.getByText("确认标记为非蜜罐？")).toBeVisible();
+  await resolveDialog.getByRole("button", { name: "确认标记为非蜜罐", exact: true }).click();
+  await page.getByRole("button", { name: /已处置记录/ }).click();
+  await expect(page.getByText("已解除", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "恢复待复核", exact: true }).click();
+  const reviewDialog = page.getByRole("alertdialog");
+  await expect(reviewDialog.getByText("恢复为待复核？")).toBeVisible();
+  await reviewDialog.getByRole("button", { name: "恢复待复核", exact: true }).click();
+  await expect(page.getByRole("button", { name: "当前线索", pressed: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
+  expect(writes).toEqual(["isolate", "restore", "resolve", "restore"]);
+});

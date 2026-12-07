@@ -548,12 +548,16 @@ function TaskTargetHoneypotsCard({
   const [restoreRisk, setRestoreRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [legacyResolveRisk, setLegacyResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
-  const [showResolved, setShowResolved] = React.useState(false);
+  const [showHandled, setShowHandled] = React.useState(false);
 
   React.useEffect(() => setCurrentRisks(risks), [risks]);
 
-  const resolvedRisks = currentRisks.filter((risk) => risk.status === "resolved");
-  const visibleRisks = showResolved ? resolvedRisks : currentRisks.filter((risk) => risk.status !== "resolved");
+  const handledRisks = currentRisks.filter(
+    (risk) => risk.status === "resolved" || risk.status === "isolated",
+  );
+  const visibleRisks = showHandled
+    ? handledRisks
+    : currentRisks.filter((risk) => risk.status !== "resolved" && risk.status !== "isolated");
   const avoidedCount = visibleRisks.filter((risk) => risk.status === "avoided").length;
   const candidateCount = visibleRisks.filter(
     (risk) => risk.status === "suspected" && risk.signal === "service_observation",
@@ -561,15 +565,22 @@ function TaskTargetHoneypotsCard({
   const suspectedCount = visibleRisks.filter(
     (risk) => risk.status === "suspected" && risk.signal !== "service_observation",
   ).length;
-  const isolatedCount = visibleRisks.filter((risk) => risk.status === "isolated").length;
   const identifiedAssetCount = new Set(
     visibleRisks
-      .filter((risk) => risk.status !== "resolved" && (risk.signal !== "service_observation" || risk.status !== "suspected"))
+      .filter((risk) => risk.signal !== "service_observation" || risk.status !== "suspected")
       .map((risk) => risk.asset_id),
   ).size;
+  const isolatedCount = handledRisks.filter((risk) => risk.status === "isolated").length;
+  const resolvedCount = handledRisks.filter((risk) => risk.status === "resolved").length;
   let emptyHoneypotMessage = "当前任务未启用蜜罐识别与规避。";
   if (enabled) emptyHoneypotMessage = "当前任务尚无蜜罐识别线索。";
   if (search) emptyHoneypotMessage = "没有匹配的蜜罐资产线索。";
+  let emptyVisibleMessage = emptyHoneypotMessage;
+  if (showHandled) {
+    emptyVisibleMessage = "本页没有已处置记录。";
+  } else if (currentRisks.length > 0) {
+    emptyVisibleMessage = "本页没有待评估、可疑或正在规避的线索。已隔离及已解除记录可在上方查看并恢复。";
+  }
 
   const applyRisk = (updated: TaskTargetHoneypot) => {
     setCurrentRisks((items) => items.map((item) => (item.id === updated.id ? updated : item)));
@@ -587,7 +598,10 @@ function TaskTargetHoneypotsCard({
           ? { ...isolateRisk.llm_assessment, state: "accepted" }
           : undefined,
       });
-      toast.success(`已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}`);
+      toast.success(
+        `已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}；` +
+          "可在“已处置记录”中撤销隔离",
+      );
       setIsolateRisk(null);
     } catch (reason) {
       toast.error(`隔离失败：${String((reason as Error)?.message ?? reason)}`);
@@ -606,11 +620,17 @@ function TaskTargetHoneypotsCard({
         llm_assessment: risk.llm_assessment ? { ...risk.llm_assessment, state: "rejected" } : undefined,
       });
       if (risk.port == null || risk.scheme === "unknown") {
-        toast.success("已关闭这条历史范围规则");
+        toast.success("已关闭这条历史范围规则；可在“已处置记录”中恢复复核");
       } else if (risk.status === "suspected") {
-        toast.success(`已将 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 标记为非蜜罐线索`);
+        toast.success(
+          `已将 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 标记为非蜜罐线索；` +
+            "可在“已处置记录”中恢复复核",
+        );
       } else {
-        toast.success(`已解除 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 的规避`);
+        toast.success(
+          `已解除 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 的规避；` +
+            "可在“已处置记录”中恢复复核",
+        );
       }
       setResolveRisk(null);
       setLegacyResolveRisk(null);
@@ -632,7 +652,7 @@ function TaskTargetHoneypotsCard({
           ? "已撤销隔离并恢复待复核；端点拦截规则保持关闭"
           : "已恢复为待复核；此前的端点拦截规则保持关闭",
       );
-      setShowResolved(false);
+      setShowHandled(false);
       setRestoreRisk(null);
     } catch (reason) {
       toast.error(`恢复失败：${reason instanceof Error ? reason.message : String(reason)}`);
@@ -670,49 +690,52 @@ function TaskTargetHoneypotsCard({
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        <div className="flex flex-wrap gap-2" aria-label="蜜罐线索状态">
+        <fieldset className="flex flex-wrap gap-2">
+          <legend className="sr-only">蜜罐线索状态</legend>
           <Button
             type="button"
             size="sm"
-            variant={showResolved ? "outline" : "default"}
-            aria-pressed={!showResolved}
-            onClick={() => setShowResolved(false)}
+            variant={showHandled ? "outline" : "default"}
+            aria-pressed={!showHandled}
+            onClick={() => setShowHandled(false)}
           >
             当前线索
           </Button>
           <Button
             type="button"
             size="sm"
-            variant={showResolved ? "default" : "outline"}
-            aria-pressed={showResolved}
-            onClick={() => setShowResolved(true)}
+            variant={showHandled ? "default" : "outline"}
+            aria-pressed={showHandled}
+            onClick={() => setShowHandled(true)}
           >
-            已解除记录（本页 {resolvedRisks.length}）
+            已处置记录（本页 {handledRisks.length}）
           </Button>
-        </div>
+        </fieldset>
         {visibleRisks.length === 0 ? (
-          <p className="text-muted-foreground text-sm">
-            {showResolved
-              ? "本页没有已解除记录。"
-              : currentRisks.length === 0
-                ? emptyHoneypotMessage
-                : "本页没有待评估、可疑或正在隔离的线索。已解除记录可在上方查看并恢复。"}
-          </p>
+          <p className="text-muted-foreground text-sm">{emptyVisibleMessage}</p>
         ) : (
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="text-muted-foreground">当前页统计</span>
-              <span className="rounded bg-muted px-2 py-1">标记资产 {identifiedAssetCount}</span>
-              <span className="rounded bg-red-500/10 px-2 py-1 text-red-700 dark:text-red-300">
-                已规避端点 {avoidedCount}
-              </span>
-              <span className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
-                可疑端点 {suspectedCount}
-              </span>
-              <span className="rounded bg-sky-500/10 px-2 py-1 text-sky-700 dark:text-sky-300">
-                服务评估候选 {candidateCount}
-              </span>
-              <span className="rounded bg-muted px-2 py-1">已隔离端点 {isolatedCount}</span>
+              {showHandled ? (
+                <>
+                  <span className="rounded bg-red-500/10 px-2 py-1 text-red-700 dark:text-red-300">已隔离端点 {isolatedCount}</span>
+                  <span className="rounded bg-muted px-2 py-1">已解除或标记非蜜罐 {resolvedCount}</span>
+                </>
+              ) : (
+                <>
+                  <span className="rounded bg-muted px-2 py-1">标记资产 {identifiedAssetCount}</span>
+                  <span className="rounded bg-red-500/10 px-2 py-1 text-red-700 dark:text-red-300">
+                    已规避端点 {avoidedCount}
+                  </span>
+                  <span className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                    可疑端点 {suspectedCount}
+                  </span>
+                  <span className="rounded bg-sky-500/10 px-2 py-1 text-sky-700 dark:text-sky-300">
+                    服务评估候选 {candidateCount}
+                  </span>
+                </>
+              )}
             </div>
             {visibleRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
