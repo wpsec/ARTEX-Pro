@@ -116,6 +116,82 @@ func TestExplorationFlow(t *testing.T) {
 	}
 }
 
+func TestAssetFactsFromAssetsPrefersEachAssetAndRequiresTerminalWorkerOutput(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("honeypot fact context", "same-host evidence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	store := d.Exploration(expID)
+
+	primaryID, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("honeypot-fact-primary-%d.invalid", expID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deleteAsset(d, primaryID)
+	secondaryID, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("honeypot-fact-secondary-%d.invalid", expID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deleteAsset(d, secondaryID)
+
+	addTerminalFact := func(assetID int64, summary string, terminal bool) int64 {
+		t.Helper()
+		intentID, addErr := store.AddIntent(map[string]any{"summary": summary}, 1, nil, "worker")
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		factID, addErr := store.AddNode(KindFact, map[string]any{"summary": summary}, 0, "confirmed", "worker", []int64{assetID})
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		if addErr = store.Link(intentID, RelYields, factID); addErr != nil {
+			t.Fatal(addErr)
+		}
+		if terminal {
+			if addErr = store.SetIntentState(intentID, "done"); addErr != nil {
+				t.Fatal(addErr)
+			}
+		}
+		return factID
+	}
+	primaryOldestID := addTerminalFact(primaryID, "primary oldest", true)
+	primaryOlderID := addTerminalFact(primaryID, "primary older", true)
+	primaryNewestID := addTerminalFact(primaryID, "primary newest", true)
+	duplicateIntentID, err := store.AddIntent(map[string]any{"summary": "duplicate producer"}, 1, nil, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(duplicateIntentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Link(duplicateIntentID, RelYields, primaryNewestID); err != nil {
+		t.Fatal(err)
+	}
+	secondaryNewestID := addTerminalFact(secondaryID, "secondary newest", true)
+	addTerminalFact(primaryID, "unfinished worker output", false)
+
+	facts, err := store.AssetFactsFromAssets([]int64{primaryID, primaryID, secondaryID}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(facts) != 4 {
+		t.Fatalf("terminal facts=%d, want 4; all completed path facts should fit the limit and unfinished output must be excluded", len(facts))
+	}
+	if facts[0].AssetID != primaryID || facts[0].FactID != primaryNewestID ||
+		facts[1].AssetID != secondaryID || facts[1].FactID != secondaryNewestID ||
+		facts[2].AssetID != primaryID || facts[2].FactID != primaryOlderID ||
+		facts[3].AssetID != primaryID || facts[3].FactID != primaryOldestID {
+		t.Fatalf("fact priority must favor each asset's newest fact before older facts: %+v", facts)
+	}
+}
+
 func TestIntentPauseResumeAndCancelCleanup(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

@@ -27,7 +27,7 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 		},
 		{
 			name:  "Planner 可引用产生观察的意图",
-			input: targetHoneypotSignalInput{AssetID: 7, IntentID: 31, Port: &port, Scheme: "https", Signal: "inconsistent_service", Confidence: "medium"},
+			input: targetHoneypotSignalInput{AssetID: 7, IntentID: 31, Port: &port, Scheme: "https", Signal: "inconsistent_service", Confidence: "medium", AnalysisSummary: "  双向核验摘要  "},
 		},
 		{
 			name:  "允许已确认的服务端口",
@@ -63,6 +63,11 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 			input:   targetHoneypotSignalInput{AssetID: 7, IntentID: -1, Port: &port, Scheme: "https", Signal: "inconsistent_service", Confidence: "medium"},
 			wantErr: true,
 		},
+		{
+			name:    "拒绝超长规划摘要",
+			input:   targetHoneypotSignalInput{AssetID: 7, IntentID: 31, Port: &port, Scheme: "https", Signal: "inconsistent_service", Confidence: "medium", AnalysisSummary: strings.Repeat("测", 2049)},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -77,6 +82,9 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 				}
 				if got.Scheme != "https" {
 					t.Fatalf("normalized endpoint = %v/%q", got.Port, got.Scheme)
+				}
+				if got.AnalysisSummary != strings.TrimSpace(tt.input.AnalysisSummary) {
+					t.Fatalf("normalized analysis summary = %q", got.AnalysisSummary)
 				}
 				if tt.input.Port != nil && (got.Port == nil || *got.Port != *tt.input.Port) {
 					t.Fatalf("normalized port = %v, want %d", got.Port, *tt.input.Port)
@@ -155,6 +163,22 @@ func TestPlannerToolsExposeTargetHoneypotReporterOnlyWhenWired(t *testing.T) {
 	if !containsWorkerTool(toolNames(tools.PlannerTools()), "report_target_honeypot_signal") {
 		t.Fatal("planner with reporter must expose target honeypot signal tool")
 	}
+	for _, tool := range tools.PlannerTools() {
+		if tool.Name() != "report_target_honeypot_signal" {
+			continue
+		}
+		schema := tool.InputSchema()
+		properties, ok := schema["properties"].(map[string]any)
+		if !ok || properties["analysis_summary"] == nil {
+			t.Fatal("Planner signal schema must expose its analysis summary")
+		}
+		required, ok := schema["required"].([]string)
+		if !ok || !containsWorkerTool(required, "analysis_summary") {
+			t.Fatalf("Planner signal schema must require analysis_summary, got %v", schema["required"])
+		}
+		return
+	}
+	t.Fatal("Planner signal tool disappeared while checking its schema")
 }
 
 func TestTargetHoneypotPlannerGuidanceRequiresStructuredHandoff(t *testing.T) {
@@ -165,6 +189,7 @@ func TestTargetHoneypotPlannerGuidanceRequiresStructuredHandoff(t *testing.T) {
 		"risk_id",
 		"HTTP/TCP/TLS",
 		"正常服务",
+		"analysis_summary",
 	} {
 		if !strings.Contains(targetHoneypotPlannerGuidance, phrase) {
 			t.Errorf("Planner 蜜罐提示缺少规则 %q", phrase)

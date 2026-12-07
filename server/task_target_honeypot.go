@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
@@ -55,7 +56,17 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 		return nil
 	}
 	return func(signal agent.TargetHoneypotSignal) (agent.TargetHoneypotReportResult, error) {
+		analysisSummary := strings.TrimSpace(signal.AnalysisSummary)
+		if analysisSummary != "" && source != "planner" {
+			return agent.TargetHoneypotReportResult{}, errors.New("规划摘要仅允许 Planner 提交")
+		}
+		if utf8.RuneCountInString(analysisSummary) > 2048 {
+			return agent.TargetHoneypotReportResult{}, errors.New("规划摘要不能超过 2048 个字符")
+		}
 		if signal.Signal == "service_observation" {
+			if analysisSummary != "" {
+				return agent.TargetHoneypotReportResult{}, errors.New("服务观察候选不能携带规划摘要")
+			}
 			if signal.TaskID != taskID || signal.IntentID <= 0 || signal.AssetID <= 0 {
 				return agent.TargetHoneypotReportResult{}, errors.New("服务评估候选上下文无效")
 			}
@@ -69,7 +80,11 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			}
 			return agent.TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
 		}
-		return s.recordTargetHoneypotSignal(task, taskID, source, preserveHighConfidence, signal, nil)
+		var evidence *targetHoneypotAssessmentEvidence
+		if analysisSummary != "" {
+			evidence = &targetHoneypotAssessmentEvidence{PlannerAnalysisSummary: analysisSummary}
+		}
+		return s.recordTargetHoneypotSignal(task, taskID, source, preserveHighConfidence, signal, evidence)
 	}
 }
 
@@ -92,7 +107,9 @@ type targetHoneypotAssessmentEvidence struct {
 	TCPProbeError           string
 	TCPProbeTLS             *targetHoneypotTLSObservation
 	Asset                   *targetHoneypotAssetContext
+	RelatedServices         []targetHoneypotLLMRelatedService
 	RelatedFacts            []targetHoneypotLLMRelatedFact
+	PlannerAnalysisSummary  string
 }
 
 type targetHoneypotTLSObservation struct {
@@ -155,27 +172,72 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 			return agent.TargetHoneypotReportResult{Status: db.TaskTargetHoneypotStatusAvoided, AutomaticAvoidanceApplied: true}, nil
 		}
 	}
-	assessmentEvidence := evidence
-	if assessmentEvidence == nil {
-		assessmentEvidence = &targetHoneypotAssessmentEvidence{}
-	}
-	if len(assessmentEvidence.RelatedFacts) == 0 && task.Store != nil {
-		facts, factsErr := targetHoneypotRelatedFacts(task.Store, signal.AssetID)
-		if factsErr != nil {
-			log.Printf("[target-honeypot] task %d asset %d 读取已完成探索事实失败: %v", taskID, signal.AssetID, factsErr)
-		} else {
-			assessmentEvidence.RelatedFacts = facts
-		}
-	}
-	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, assessmentEvidence)
+	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, evidence)
 	return agent.TargetHoneypotReportResult{RiskID: decision.Risk.ID, Status: db.TaskTargetHoneypotStatusSuspected}, nil
 }
 
-func targetHoneypotRelatedFacts(store *db.ExplorationStore, assetID int64) ([]targetHoneypotLLMRelatedFact, error) {
-	if store == nil || assetID <= 0 {
+type targetHoneypotFactSource struct {
+	AssetID         int64
+	AssetURL        string
+	Port            int
+	Scheme          string
+	ServiceType     string
+	ServiceName     string
+	ContextRelation string
+}
+
+func targetHoneypotRelatedFacts(store *db.ExplorationStore, primary *db.Asset, related []db.TargetHoneypotRelatedAsset, risk *db.TaskTargetHoneypot) ([]targetHoneypotLLMRelatedFact, error) {
+	if store == nil || primary == nil || primary.ID <= 0 || risk == nil || risk.Port == nil || *risk.Port < 1 || *risk.Port > 65535 {
 		return nil, nil
 	}
-	items, err := store.AssetFactsFromTerminalIntents(assetID, targetHoneypotLLMRelatedFactLimit)
+	primaryHost := targetHoneypotAssetHost(primary)
+	assetIDs := []int64{primary.ID}
+	if primary.Type == "ip" {
+		assetIDs = assetIDs[:0]
+	}
+	primaryRelation := "same_asset"
+	primaryPort, primaryScheme := *risk.Port, risk.Scheme
+	if primary.Type == "ip" {
+		primaryRelation = "same_host_asset"
+		primaryPort, primaryScheme = 0, ""
+	}
+	sources := map[int64]targetHoneypotFactSource{
+		primary.ID: {
+			AssetID: primary.ID, AssetURL: targetHoneypotRelatedAssetURL(primary.URL),
+			Port: primaryPort, Scheme: primaryScheme, ServiceType: primary.ServiceType,
+			ServiceName: primary.ServiceName, ContextRelation: primaryRelation,
+		},
+	}
+	for _, asset := range related {
+		if asset.ID <= 0 || asset.ID == primary.ID || (asset.Type != "service" && asset.Type != "endpoint") {
+			continue
+		}
+		host := targetHoneypotRelatedAssetHost(asset)
+		if primaryHost == "" || host == "" || !targetHoneypotHostsMatch(primaryHost, host) {
+			continue
+		}
+		port, scheme := targetHoneypotRelatedAssetEndpoint(asset)
+		if asset.Type == "endpoint" && (port != *risk.Port || scheme != risk.Scheme) {
+			continue
+		}
+		if _, exists := sources[asset.ID]; exists {
+			continue
+		}
+		relation := "same_host_service"
+		if port == *risk.Port && scheme == risk.Scheme {
+			relation = "same_endpoint_port"
+		}
+		assetIDs = append(assetIDs, asset.ID)
+		sources[asset.ID] = targetHoneypotFactSource{
+			AssetID: asset.ID, AssetURL: targetHoneypotRelatedAssetURL(asset.URL),
+			Port: port, Scheme: scheme, ServiceType: asset.ServiceType,
+			ServiceName: asset.ServiceName, ContextRelation: relation,
+		}
+	}
+	if primary.Type == "ip" {
+		assetIDs = append(assetIDs, primary.ID)
+	}
+	items, err := store.AssetFactsFromAssets(assetIDs, targetHoneypotLLMRelatedFactLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -201,12 +263,73 @@ func targetHoneypotRelatedFacts(store *db.ExplorationStore, assetID int64) ([]ta
 		if confidence != "observed" && confidence != "inferred" {
 			confidence = ""
 		}
+		source, exists := sources[item.AssetID]
+		if !exists {
+			continue
+		}
 		facts = append(facts, targetHoneypotLLMRelatedFact{
+			AssetID: source.AssetID, AssetURL: source.AssetURL, Port: source.Port, Scheme: source.Scheme,
+			ServiceType: source.ServiceType, ServiceName: source.ServiceName, ContextRelation: source.ContextRelation,
 			FactID: item.FactID, IntentID: item.IntentID, IntentState: item.IntentState,
 			Summary: payload.Summary, Detail: payload.Detail, Evidence: payload.Evidence, Confidence: confidence,
 		})
 	}
 	return facts, nil
+}
+
+func targetHoneypotAssetHost(asset *db.Asset) string {
+	if asset == nil {
+		return ""
+	}
+	if parsed, err := url.Parse(strings.TrimSpace(asset.URL)); err == nil && parsed.Hostname() != "" {
+		return parsed.Hostname()
+	}
+	if strings.TrimSpace(asset.Domain) != "" {
+		return asset.Domain
+	}
+	return asset.IP
+}
+
+func targetHoneypotRelatedAssetHost(asset db.TargetHoneypotRelatedAsset) string {
+	if parsed, err := url.Parse(strings.TrimSpace(asset.URL)); err == nil && parsed.Hostname() != "" {
+		return parsed.Hostname()
+	}
+	if strings.TrimSpace(asset.Domain) != "" {
+		return asset.Domain
+	}
+	return asset.IP
+}
+
+func targetHoneypotRelatedAssetEndpoint(asset db.TargetHoneypotRelatedAsset) (int, string) {
+	port := asset.Port
+	scheme := ""
+	if parsed, err := url.Parse(strings.TrimSpace(asset.URL)); err == nil {
+		scheme = strings.ToLower(parsed.Scheme)
+		if parsedPort := parsed.Port(); parsedPort != "" {
+			if value, err := strconv.Atoi(parsedPort); err == nil {
+				port = value
+			}
+		}
+		if port == 0 {
+			switch scheme {
+			case "http":
+				port = 80
+			case "https":
+				port = 443
+			}
+		}
+	}
+	if scheme == "" {
+		switch strings.ToLower(strings.TrimSpace(asset.ServiceType)) {
+		case "http":
+			scheme = "http"
+		case "https":
+			scheme = "https"
+		default:
+			scheme = "tcp"
+		}
+	}
+	return port, scheme
 }
 
 // corroboratedTargetHoneypotInput records the control-plane conclusion, rather

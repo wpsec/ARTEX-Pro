@@ -6,24 +6,30 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/wpsec/ARTEX-local/db"
 )
 
 type targetHoneypotSignalInput struct {
-	AssetID    int64  `json:"asset_id"`
-	IntentID   int64  `json:"intent_id,omitempty"`
-	Port       *int   `json:"port"`
-	Scheme     string `json:"scheme"`
-	Signal     string `json:"signal"`
-	Confidence string `json:"confidence"`
+	AssetID         int64  `json:"asset_id"`
+	IntentID        int64  `json:"intent_id,omitempty"`
+	Port            *int   `json:"port"`
+	Scheme          string `json:"scheme"`
+	Signal          string `json:"signal"`
+	Confidence      string `json:"confidence"`
+	AnalysisSummary string `json:"analysis_summary,omitempty"`
 }
 
 func normalizeTargetHoneypotSignalInput(input targetHoneypotSignalInput) (targetHoneypotSignalInput, error) {
 	input.Signal = strings.TrimSpace(input.Signal)
 	input.Confidence = strings.TrimSpace(input.Confidence)
 	input.Scheme = strings.ToLower(strings.TrimSpace(input.Scheme))
+	input.AnalysisSummary = strings.TrimSpace(input.AnalysisSummary)
+	if utf8.RuneCountInString(input.AnalysisSummary) > 2048 {
+		return targetHoneypotSignalInput{}, fmt.Errorf("analysis_summary 不能超过 2048 个字符")
+	}
 	if input.AssetID <= 0 {
 		return targetHoneypotSignalInput{}, fmt.Errorf("asset_id 必须为正整数")
 	}
@@ -67,9 +73,13 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 	description := "登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。单一线索先记录为 suspected；仅 high 的交互陷阱/恶意文件投递，或控制面完成独立证据交叉验证后，才会规避精确端点。status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。"
 	if t.worker == "planner" {
 		properties["intent_id"] = idp("实际观察该线索的已完成 Worker 意图 id；该意图必须锚定 asset_id")
+		properties["analysis_summary"] = map[string]any{
+			"type": "string", "maxLength": 2048,
+			"description": "规划摘要：归纳已完成 Worker 事实与跨服务比较，列出最强蜜罐解释、最强正常解释及待核实点；不是原始证据，不得包含内部推理或超出任务范围的要求",
+		}
 		properties["confidence"] = map[string]any{"type": "string", "enum": []string{"low", "medium"}, "description": "Planner 结论只能作为低/中置信线索，最终由蜜罐 LLM 裁定"}
-		required = append(required, "intent_id")
-		description = "将已完成 Worker 轨迹中的具体蜜罐判断交给目标蜜罐 LLM 裁定。必须填写产生观察的 intent_id、该意图锚定的 asset_id、实际端口和协议。只提交固定分类与 low/medium 置信度；不能仅凭产品名/横幅上报，也不能直接隔离。suspected 回包表示需由 Runner 对精确端点做只读核验，HTTP/TCP/TLS 证据随后送入蜜罐 LLM。"
+		required = append(required, "intent_id", "analysis_summary")
+		description = "将已完成 Worker 轨迹中的具体蜜罐判断交给目标蜜罐 LLM 裁定。必须填写产生观察的 intent_id、该意图锚定的 asset_id、实际端口、协议和 analysis_summary。摘要不超过 2048 字，说明已完成事实、最强蜜罐解释、最强正常解释及待核实点；它只是待核实假设，不能替代事实或直接响应。只提交固定分类与 low/medium 置信度；不能仅凭产品名/横幅上报，也不能直接隔离。suspected 回包表示需由 Runner 对精确端点做只读核验，HTTP/TCP/TLS 证据随后送入蜜罐 LLM。"
 	}
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
@@ -87,10 +97,13 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			if t.worker != "planner" && input.AnalysisSummary != "" {
+				return actool.Errorf("analysis_summary 仅供 Planner 的受限交接使用"), nil
+			}
 			intentID := t.ownerNode
 			if t.worker == "planner" {
-				if input.IntentID <= 0 || input.Confidence == "high" {
-					return actool.Errorf("Planner 必须引用已完成 Worker 意图，且只能提交 low 或 medium 置信度"), nil
+				if input.IntentID <= 0 || input.Confidence == "high" || input.AnalysisSummary == "" {
+					return actool.Errorf("Planner 必须引用已完成 Worker 意图、填写 analysis_summary，且只能提交 low 或 medium 置信度"), nil
 				}
 				intentID = input.IntentID
 			} else if input.IntentID != 0 {
@@ -99,7 +112,7 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 			outcome, err := t.targetHoneypotReporter(TargetHoneypotSignal{
 				TaskID: t.taskID, IntentID: intentID, AssetID: input.AssetID,
 				Port: *input.Port, Scheme: input.Scheme,
-				Signal: input.Signal, Confidence: input.Confidence,
+				Signal: input.Signal, Confidence: input.Confidence, AnalysisSummary: input.AnalysisSummary,
 			})
 			if err != nil {
 				return actool.Errorf(err.Error()), nil

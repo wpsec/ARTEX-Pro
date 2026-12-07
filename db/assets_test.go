@@ -540,6 +540,61 @@ func TestQueryByType(t *testing.T) {
 }
 
 // TestDeleteByTaskID: 独有资产被删,与其他任务共享的资产仅解除关联(保留),host 反查正确。
+func TestTargetHoneypotRelatedAssetsReturnsTaskScopedHostServicesAndPortPaths(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	defer d.Close()
+	taskID := time.Now().UnixNano()
+	otherTaskID := taskID + 1
+	host := fmt.Sprintf("honeypot-context-%d.invalid", taskID)
+	defer func() {
+		if _, err := d.Exec(`DELETE FROM assets WHERE $1=ANY(task_ids) OR $2=ANY(task_ids)`, taskID, otherTaskID); err != nil {
+			t.Errorf("clean honeypot context assets: %v", err)
+		}
+	}()
+
+	service8080, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + host + ":8080/", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssh22, err := assets.UpsertOtherService(UpsertOtherServiceReq{Domain: host, Port: 22, ServiceName: "ssh", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service9000, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + host + ":9000/", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path8080, err := assets.UpsertEndpoint(UpsertEndpointReq{URL: "http://" + host + ":8080/login", Method: "GET", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path9000, err := assets.UpsertEndpoint(UpsertEndpointReq{URL: "http://" + host + ":9000/admin", Method: "GET", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTaskService, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + host + ":9443/", TaskID: otherTaskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	related, err := assets.TargetHoneypotRelatedAssets(taskID, host, 8080, "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[int64]bool, len(related))
+	for _, asset := range related {
+		got[asset.ID] = true
+	}
+	for _, want := range []int64{service8080, ssh22, service9000, path8080} {
+		if !got[want] {
+			t.Errorf("same-host context omitted asset %d: %+v", want, related)
+		}
+	}
+	if got[path9000] || got[otherTaskService] {
+		t.Fatalf("context included another port's path or another task's service: %+v", related)
+	}
+}
+
 func TestDeleteByTaskID(t *testing.T) {
 	d, av2, _ := testSetup(t)
 	defer d.Close()
@@ -1025,11 +1080,11 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 	}
 
 	stamp := time.Now().UnixNano()
-	root := fmt.Sprintf("sc%d.invalid", stamp)           // in-scope root domain (task)
-	srcRoot := fmt.Sprintf("src%d.invalid", stamp)       // in-scope via source task
-	out := fmt.Sprintf("out%d.invalid", stamp)           // out of every scope
-	marker := fmt.Sprintf("mk%d", stamp)                 // bare-text token present in all rows
-	foreignTask := stamp + 777                           // asset produced by an unrelated task
+	root := fmt.Sprintf("sc%d.invalid", stamp)     // in-scope root domain (task)
+	srcRoot := fmt.Sprintf("src%d.invalid", stamp) // in-scope via source task
+	out := fmt.Sprintf("out%d.invalid", stamp)     // out of every scope
+	marker := fmt.Sprintf("mk%d", stamp)           // bare-text token present in all rows
+	foreignTask := stamp + 777                     // asset produced by an unrelated task
 
 	// Scope: task owns root; source task owns srcRoot; task owns an IP /24.
 	for _, sc := range []struct {
@@ -1057,7 +1112,7 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		{"subdomain", "api." + root, root, "", "", "", marker},                        // under task root
 		{"service", "www." + root, root, "https://www." + root + "/", "", "", marker}, // service under task root
 		{"endpoint", "www." + root, root, "https://www." + root + "/a?" + marker + "=1", "GET", "", ""},
-		{"subdomain", "dev." + srcRoot, srcRoot, "", "", "", marker}, // under source-task root
+		{"subdomain", "dev." + srcRoot, srcRoot, "", "", "", marker},                                      // under source-task root
 		{"endpoint", "198.51.100.9", "198.51.100.9", "http://198.51.100.9:8080/" + marker, "GET", "", ""}, // IP-literal host, ip col empty
 		{"subdomain", "x." + out, out, "", "", "", marker},                                                // out of scope
 	}

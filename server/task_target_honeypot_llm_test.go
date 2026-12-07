@@ -231,9 +231,47 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 
 func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 	port, intentID := 8080, int64(42)
+	primary := &db.Asset{ID: 3, Type: "ip", IP: "192.0.2.10"}
+	relatedAssets := make([]db.TargetHoneypotRelatedAsset, 0, 20)
+	ports := append([]int{22}, make([]int, 18)...)
+	for i := 0; i < 18; i++ {
+		ports[i+1] = 8080 + i
+	}
+	for i, relatedPort := range ports {
+		serviceURL := fmt.Sprintf("http://192.0.2.10:%d/", relatedPort)
+		serviceName, serviceType := "httpd", "http"
+		if relatedPort == 22 {
+			serviceURL = ""
+			serviceName, serviceType = "OpenSSH", "ssh"
+		}
+		if relatedPort == 8080 {
+			serviceURL = "http://fixture-user:fixture-secret@192.0.2.10:8080/login?token=fixture#section"
+		}
+		statusCode := http.StatusOK
+		contentLength := int64(2048)
+		relatedAssets = append(relatedAssets, db.TargetHoneypotRelatedAsset{
+			ID: int64(1000 + i), Type: "service", IP: "192.0.2.10", URL: serviceURL,
+			Port: relatedPort, ServiceType: serviceType, ServiceName: serviceName,
+			StatusCode: &statusCode, ContentLength: &contentLength, PageTitle: fmt.Sprintf("Service %d", relatedPort),
+			Technologies: []string{"Go"},
+		})
+	}
+	relatedAssets = append(relatedAssets,
+		db.TargetHoneypotRelatedAsset{ID: 2000, Type: "service", IP: "192.0.2.11", URL: "http://192.0.2.11:8080/", Port: 8080},
+		db.TargetHoneypotRelatedAsset{ID: 2001, Type: "endpoint", IP: "192.0.2.10", URL: "http://192.0.2.10:8080/login", Port: 8080},
+	)
+	services := targetHoneypotRelatedServicesFromAssets(primary, relatedAssets)
+	if len(services) != 19 {
+		t.Fatalf("related service count=%d, want 19 (18 web services and SSH)", len(services))
+	}
+	if services[1].URL != "http://192.0.2.10:8080/login" {
+		t.Fatalf("service URL retained credentials, query, or fragment: %q", services[1].URL)
+	}
 	facts := make([]targetHoneypotLLMRelatedFact, 18)
 	for i := range facts {
 		facts[i] = targetHoneypotLLMRelatedFact{
+			AssetID: services[1].AssetID, AssetURL: services[1].URL, Port: port, Scheme: "http",
+			ServiceType: "http", ServiceName: "httpd", ContextRelation: "same_endpoint_port",
 			FactID: int64(100 + i), IntentID: intentID, IntentState: "done",
 			Summary:    "同一服务路径核验",
 			Evidence:   fmt.Sprintf("GET /fixture/routes/%02d status 404", i+1),
@@ -245,7 +283,9 @@ func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 		IntentID: &intentID, Signal: "service_observation", Confidence: "low",
 	}
 	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
-		RelatedFacts: facts, TargetURL: "http://fixture.example.test/", RequestMethod: http.MethodGet,
+		Asset: targetHoneypotAssetContextFromAsset(primary), RelatedServices: services, RelatedFacts: facts,
+		PlannerAnalysisSummary: "最强蜜罐解释：多条声明能力的路径统一返回 404；最强正常解释：服务可能只开放认证路由。",
+		TargetURL:              "http://192.0.2.10:8080/", RequestMethod: http.MethodGet,
 		ResponseStatus: http.StatusNotFound, ResponseBody: []byte("fixture route not found"),
 	})
 	if err != nil {
@@ -258,10 +298,21 @@ func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 	if len(summary.RelatedFacts) != len(facts) || len(payload) > targetHoneypotLLMMaxInputBytes {
 		t.Fatalf("related fact count=%d payload=%d; want all %d facts within %d bytes", len(summary.RelatedFacts), len(payload), len(facts), targetHoneypotLLMMaxInputBytes)
 	}
+	if len(summary.RelatedServices) != 19 || !strings.Contains(string(payload), `"port":22`) || !strings.Contains(string(payload), `"service_name":"OpenSSH"`) {
+		t.Fatalf("LLM payload omitted the normal SSH comparison service: %s", payload)
+	}
+	if !strings.Contains(string(payload), `"planner_analysis_summary":"最强蜜罐解释`) {
+		t.Fatal("LLM payload omitted the Planner analysis summary")
+	}
 	for i := range facts {
 		route := fmt.Sprintf("GET /fixture/routes/%02d status 404", i+1)
 		if !strings.Contains(string(payload), route) {
 			t.Errorf("LLM input omitted path evidence %q", route)
+		}
+	}
+	for _, service := range services {
+		if !strings.Contains(string(payload), fmt.Sprintf(`"asset_id":%d`, service.AssetID)) {
+			t.Errorf("LLM input omitted service asset %d on port %d", service.AssetID, service.Port)
 		}
 	}
 	inconclusive := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"cross_service_comparison","reason_code":"prioritize_independent_verification","adversarial_analysis":"多条路径均返回 404，提示服务行为需要核验。认证、部分部署或默认路由也可能造成该结果。应结合本次直接响应继续比较，暂不确认。"}`
@@ -279,8 +330,44 @@ func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 			t.Errorf("actual LLM request omitted path evidence %q", route)
 		}
 	}
-	if !strings.Contains(targetHoneypotLLMRelatedFactsSystem, "逐项比较") {
+	if !strings.Contains(llmInput, `"related_services"`) || !strings.Contains(llmInput, `"service_name":"OpenSSH"`) {
+		t.Fatal("actual LLM request omitted the same-host service inventory")
+	}
+	if !strings.Contains(llmInput, `"planner_analysis_summary":"最强蜜罐解释`) ||
+		!strings.Contains(provider.requests[0].System[4], "不是原始观测") {
+		t.Fatal("actual LLM request omitted the bounded Planner hypothesis or its trust boundary")
+	}
+	if !strings.Contains(targetHoneypotLLMRelatedFactsSystem, "逐项比较") || !strings.Contains(targetHoneypotLLMSystem, "related_services") {
 		t.Fatal("LLM instructions must require a route-by-route comparison")
+	}
+}
+
+func TestTargetHoneypotLLMKeepsIPAnchoredFactsAtHostScope(t *testing.T) {
+	port, intentID := 8080, int64(42)
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http",
+		IntentID: &intentID, Signal: "service_observation", Confidence: "low",
+	}
+	fact := targetHoneypotLLMRelatedFact{
+		AssetID: 3, ContextRelation: "same_host_asset", FactID: 100, IntentID: intentID,
+		IntentState: "done", Summary: "主机级事实提到 22 与 8080 端口", Confidence: "observed",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		RelatedFacts:           []targetHoneypotLLMRelatedFact{fact},
+		PlannerAnalysisSummary: "Planner 判断该端点很像蜜罐，但当前端口直接响应仍需核验。",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.RelatedFacts[0].ContextRelation != "same_host_asset" || summary.RelatedFacts[0].Port != 0 || summary.RelatedFacts[0].Scheme != "" {
+		t.Fatalf("IP-anchored fact was attributed to a service endpoint: %+v", summary.RelatedFacts[0])
+	}
+	if _, _, err := targetHoneypotLLMSummaryHash(summary); err != nil {
+		t.Fatalf("host-level provenance should be valid: %v", err)
+	}
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"主机级事实记录了端口行为差异。代理或部分部署也可能解释该现象。没有当前端口直接响应，暂不确认。"}`
+	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
+		t.Fatal("host-level historical facts cannot bypass the direct endpoint evidence gate")
 	}
 }
 
@@ -524,10 +611,14 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
-	if len(provider.requests[0].System) != 3 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
+	if len(provider.requests[0].System) != 5 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
 		provider.requests[0].System[2] != targetHoneypotLLMRelatedFactsSystem ||
-		len(provider.requests[1].System) != 4 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
-		provider.requests[1].System[3] != targetHoneypotLLMFormatRetrySystem ||
+		provider.requests[0].System[3] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[0].System[4] != targetHoneypotLLMPlannerSummarySystem ||
+		len(provider.requests[1].System) != 6 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
+		provider.requests[1].System[3] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[1].System[4] != targetHoneypotLLMPlannerSummarySystem ||
+		provider.requests[1].System[5] != targetHoneypotLLMFormatRetrySystem ||
 		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() {
 		t.Fatalf("format retry changed evidence or omitted correction instruction: requests=%+v", provider.requests)
 	}

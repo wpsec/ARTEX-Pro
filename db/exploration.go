@@ -2074,6 +2074,7 @@ type AssetRef struct {
 // AssetFactEvidence is a fact anchored to one asset and produced by a terminal
 // intent in this exploration.
 type AssetFactEvidence struct {
+	AssetID     int64
 	FactID      int64
 	IntentID    int64
 	IntentState string
@@ -2087,6 +2088,31 @@ func (s *ExplorationStore) AssetFactsFromTerminalIntents(assetID int64, limit in
 	if assetID <= 0 {
 		return nil, nil
 	}
+	return s.AssetFactsFromAssets([]int64{assetID}, limit)
+}
+
+// AssetFactsFromAssets returns task-exploration facts for an ordered set of
+// task-scoped assets. The asset order preserves endpoint relevance while one
+// latest fact per asset is favored before additional facts from any asset.
+func (s *ExplorationStore) AssetFactsFromAssets(assetIDs []int64, limit int) ([]AssetFactEvidence, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || len(assetIDs) == 0 {
+		return nil, nil
+	}
+	ordered := make([]int64, 0, len(assetIDs))
+	seen := make(map[int64]struct{}, len(assetIDs))
+	for _, assetID := range assetIDs {
+		if assetID <= 0 {
+			return nil, fmt.Errorf("asset ids must be positive")
+		}
+		if _, exists := seen[assetID]; exists {
+			continue
+		}
+		seen[assetID] = struct{}{}
+		ordered = append(ordered, assetID)
+	}
+	if len(ordered) == 0 {
+		return nil, nil
+	}
 	if limit <= 0 {
 		limit = 8
 	}
@@ -2094,14 +2120,18 @@ func (s *ExplorationStore) AssetFactsFromTerminalIntents(assetID int64, limit in
 		limit = 64
 	}
 	rows, err := s.db.Query(`
-WITH eligible AS (
-	SELECT fact.id AS fact_id, intent.id AS intent_id, intent.state AS intent_state,
-	       fact.payload, intent.completed_at,
+WITH asset_priority AS (
+	SELECT requested.asset_id, requested.ordinality AS asset_rank
+	FROM unnest($1::bigint[]) WITH ORDINALITY AS requested(asset_id, ordinality)
+	), fact_sources AS (
+	SELECT ea.asset_id, fact.id AS fact_id, intent.id AS intent_id, intent.state AS intent_state,
+	       fact.payload, intent.completed_at, asset_priority.asset_rank,
 	       ROW_NUMBER() OVER (
 		   PARTITION BY fact.id
-		   ORDER BY intent.completed_at DESC NULLS LAST, intent.id DESC
+		   ORDER BY asset_priority.asset_rank, intent.completed_at DESC NULLS LAST, intent.id DESC
 	       ) AS source_rank
 	FROM exploration_anchors ea
+	JOIN asset_priority ON asset_priority.asset_id = ea.asset_id
 	JOIN exploration_nodes fact
 	  ON fact.id = ea.node_id AND fact.exploration_id = $2 AND fact.kind = $4
 	JOIN exploration_edges yielded
@@ -2110,13 +2140,19 @@ WITH eligible AS (
 	JOIN exploration_nodes intent
 	  ON intent.id = yielded.src_id AND intent.exploration_id = fact.exploration_id
 	 AND intent.kind = $6 AND intent.state IN ('done','blocked','exhausted','stopped')
-	WHERE ea.asset_id = $1
+), eligible AS (
+	SELECT asset_id, fact_id, intent_id, intent_state, payload, completed_at, asset_rank,
+	       ROW_NUMBER() OVER (
+		   PARTITION BY asset_id
+		   ORDER BY completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
+	       ) AS asset_fact_rank
+	FROM fact_sources
+	WHERE source_rank=1
 )
-SELECT fact_id, intent_id, intent_state, payload
+SELECT asset_id, fact_id, intent_id, intent_state, payload
 FROM eligible
-WHERE source_rank = 1
-ORDER BY completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
-LIMIT $3`, assetID, s.expID, limit, KindFact, RelYields, KindIntent)
+	ORDER BY asset_fact_rank, asset_rank, completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
+	LIMIT $3`, ordered, s.expID, limit, KindFact, RelYields, KindIntent)
 	if err != nil {
 		return nil, err
 	}
@@ -2126,7 +2162,7 @@ LIMIT $3`, assetID, s.expID, limit, KindFact, RelYields, KindIntent)
 	for rows.Next() {
 		var item AssetFactEvidence
 		var payload []byte
-		if err := rows.Scan(&item.FactID, &item.IntentID, &item.IntentState, &payload); err != nil {
+		if err := rows.Scan(&item.AssetID, &item.FactID, &item.IntentID, &item.IntentState, &payload); err != nil {
 			return nil, err
 		}
 		item.Payload = json.RawMessage(payload)

@@ -278,6 +278,7 @@ func TestPlannerHoneypotSignalRequiresCompletedAnchoredIntent(t *testing.T) {
 	signal := agent.TargetHoneypotSignal{
 		TaskID: taskID, IntentID: intentID, AssetID: assetID, Port: 9448, Scheme: "https",
 		Signal: "inconsistent_service", Confidence: "high",
+		AnalysisSummary: "最强蜜罐解释：声明为设备登录服务的路径持续返回不匹配响应。最强正常解释：可能只开放认证路由，需直接核验。",
 	}
 	if _, err := reporter(signal); err == nil {
 		t.Fatal("Planner must not cite an intent before its Worker has completed")
@@ -326,6 +327,9 @@ func TestPlannerHoneypotSignalRequiresCompletedAnchoredIntent(t *testing.T) {
 		summary.RelatedFacts[0].IntentID != intentID || summary.RelatedFacts[0].IntentState != "done" ||
 		summary.RelatedFacts[0].Detail == "" || summary.RelatedFacts[0].Evidence == "" {
 		t.Fatalf("Planner 完成的资产事实没有随线索进入 LLM 输入: %+v", summary.RelatedFacts)
+	}
+	if summary.PlannerAnalysisSummary != signal.AnalysisSummary {
+		t.Fatalf("Planner 分析摘要没有进入 LLM 输入: got %q want %q", summary.PlannerAnalysisSummary, signal.AnalysisSummary)
 	}
 	if summary.RelatedFacts[0].FactID == pendingFactID {
 		t.Fatal("尚未完成 Worker 意图的事实不能进入蜜罐裁定")
