@@ -189,6 +189,9 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 		Summary:  "服务页面与端口声明不一致",
 		Detail:   strings.Repeat("x", targetHoneypotLLMFactDetailLimit+10),
 		Evidence: "GET /fixture-path -> 404", Confidence: "observed",
+	}, {
+		FactID: 44, IntentID: intentID, IntentState: "running",
+		Summary: "当前意图另一条路径返回 Go 风格 404", Evidence: "GET /fixture-other-path -> 404", Confidence: "observed",
 	}}
 	risk := &db.TaskTargetHoneypot{
 		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http",
@@ -198,14 +201,21 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(summary.RelatedFacts) != 1 || summary.RelatedFacts[0].Detail == "" ||
+	if len(summary.RelatedFacts) != 2 || summary.RelatedFacts[0].Detail == "" ||
 		len([]rune(summary.RelatedFacts[0].Detail)) != targetHoneypotLLMFactDetailLimit {
 		t.Fatalf("关联事实没有按上限保留: %+v", summary.RelatedFacts)
 	}
 	_, payload, err := targetHoneypotLLMSummaryHash(summary)
 	if err != nil || !strings.Contains(string(payload), `"related_facts"`) ||
-		!strings.Contains(string(payload), `"fact_id":43`) || !strings.Contains(string(payload), `"intent_id":42`) {
-		t.Fatalf("已完成的关联事实没有进入 LLM 输入: %s err=%v", payload, err)
+		!strings.Contains(string(payload), `"fact_id":43`) || !strings.Contains(string(payload), `"fact_id":44`) ||
+		!strings.Contains(string(payload), `"intent_id":42`) {
+		t.Fatalf("已完成及当前运行意图的关联事实没有进入 LLM 输入: %s err=%v", payload, err)
+	}
+	foreignRunningFact := summary
+	foreignRunningFact.RelatedFacts = append([]targetHoneypotLLMRelatedFact(nil), summary.RelatedFacts...)
+	foreignRunningFact.RelatedFacts[1].IntentID++
+	if _, _, err := targetHoneypotLLMSummaryHash(foreignRunningFact); err == nil {
+		t.Fatal("其他运行中意图的事实不能进入当前端点的 LLM 输入")
 	}
 	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:inconsistent_service"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"已完成事实称服务行为与声明不一致。正常代理或部署解释需要结合直接响应验证。缺少本次服务响应，暂不确认。"}`
 	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
@@ -224,8 +234,8 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, payload, summary, 512); err != nil {
 		t.Fatal(err)
 	}
-	if len(provider.requests) != 1 || !strings.Contains(strings.Join(provider.requests[0].System, "\n"), "related_facts") {
-		t.Fatal("蜜罐裁定提示没有指导模型使用相关事实并保持不可信边界")
+	if len(provider.requests) != 1 || !strings.Contains(strings.Join(provider.requests[0].System, "\n"), "intent_state=running") {
+		t.Fatal("蜜罐裁定提示没有标明当前运行事实可能不完整")
 	}
 }
 

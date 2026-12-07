@@ -2095,8 +2095,18 @@ func (s *ExplorationStore) AssetFactsFromTerminalIntents(assetID int64, limit in
 // task-scoped assets. The asset order preserves endpoint relevance while one
 // latest fact per asset is favored before additional facts from any asset.
 func (s *ExplorationStore) AssetFactsFromAssets(assetIDs []int64, limit int) ([]AssetFactEvidence, error) {
+	return s.AssetFactsFromAssetsForIntent(assetIDs, limit, 0)
+}
+
+// AssetFactsFromAssetsForIntent also admits facts from the named running intent.
+// Other in-progress intents remain excluded so endpoint assessments can compare
+// routes already observed by their own Worker without reading unrelated drafts.
+func (s *ExplorationStore) AssetFactsFromAssetsForIntent(assetIDs []int64, limit int, currentIntentID int64) ([]AssetFactEvidence, error) {
 	if s == nil || s.db == nil || s.expID <= 0 || len(assetIDs) == 0 {
 		return nil, nil
+	}
+	if currentIntentID < 0 {
+		return nil, fmt.Errorf("current intent id must not be negative")
 	}
 	ordered := make([]int64, 0, len(assetIDs))
 	seen := make(map[int64]struct{}, len(assetIDs))
@@ -2128,7 +2138,8 @@ WITH asset_priority AS (
 	       fact.payload, intent.completed_at, asset_priority.asset_rank,
 	       ROW_NUMBER() OVER (
 		   PARTITION BY fact.id
-		   ORDER BY asset_priority.asset_rank, intent.completed_at DESC NULLS LAST, intent.id DESC
+		   ORDER BY asset_priority.asset_rank, CASE WHEN intent.id=$7 THEN 0 ELSE 1 END,
+		            intent.completed_at DESC NULLS LAST, intent.id DESC
 	       ) AS source_rank
 	FROM exploration_anchors ea
 	JOIN asset_priority ON asset_priority.asset_id = ea.asset_id
@@ -2139,20 +2150,24 @@ WITH asset_priority AS (
 	 AND yielded.dst_id = fact.id AND yielded.rel = $5
 	JOIN exploration_nodes intent
 	  ON intent.id = yielded.src_id AND intent.exploration_id = fact.exploration_id
-	 AND intent.kind = $6 AND intent.state IN ('done','blocked','exhausted','stopped')
+	 AND intent.kind = $6
+	 AND (intent.state IN ('done','blocked','exhausted','stopped') OR
+	      (intent.id=$7 AND intent.state='running'))
 ), eligible AS (
 	SELECT asset_id, fact_id, intent_id, intent_state, payload, completed_at, asset_rank,
 	       ROW_NUMBER() OVER (
 		   PARTITION BY asset_id
-		   ORDER BY completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
+	   ORDER BY CASE WHEN intent_id=$7 THEN 0 ELSE 1 END,
+	            completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
 	       ) AS asset_fact_rank
 	FROM fact_sources
 	WHERE source_rank=1
 )
 SELECT asset_id, fact_id, intent_id, intent_state, payload
 FROM eligible
-	ORDER BY asset_fact_rank, asset_rank, completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
-	LIMIT $3`, ordered, s.expID, limit, KindFact, RelYields, KindIntent)
+	ORDER BY asset_fact_rank, asset_rank, CASE WHEN intent_id=$7 THEN 0 ELSE 1 END,
+	         completed_at DESC NULLS LAST, intent_id DESC, fact_id DESC
+	LIMIT $3`, ordered, s.expID, limit, KindFact, RelYields, KindIntent, currentIntentID)
 	if err != nil {
 		return nil, err
 	}

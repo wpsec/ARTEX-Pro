@@ -237,7 +237,11 @@ func targetHoneypotRelatedFacts(store *db.ExplorationStore, primary *db.Asset, r
 	if primary.Type == "ip" {
 		assetIDs = append(assetIDs, primary.ID)
 	}
-	items, err := store.AssetFactsFromAssets(assetIDs, targetHoneypotLLMRelatedFactLimit)
+	currentIntentID := int64(0)
+	if risk.IntentID != nil && *risk.IntentID > 0 {
+		currentIntentID = *risk.IntentID
+	}
+	items, err := store.AssetFactsFromAssetsForIntent(assetIDs, targetHoneypotLLMRelatedFactLimit, currentIntentID)
 	if err != nil {
 		return nil, err
 	}

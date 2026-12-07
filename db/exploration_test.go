@@ -190,6 +190,61 @@ func TestAssetFactsFromAssetsPrefersEachAssetAndRequiresTerminalWorkerOutput(t *
 		facts[3].AssetID != primaryID || facts[3].FactID != primaryOldestID {
 		t.Fatalf("fact priority must favor each asset's newest fact before older facts: %+v", facts)
 	}
+
+	currentIntentID, err := store.AddIntent(map[string]any{"summary": "current route audit"}, 1, nil, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, claimErr := store.ClaimIntent(currentIntentID, "honeypot-current-worker"); claimErr != nil || !claimed {
+		t.Fatalf("claim current route audit: claimed=%v err=%v", claimed, claimErr)
+	}
+	currentFactID, err := store.AddNode(KindFact, map[string]any{"summary": "current route returned a Go-style 404"}, 0, "confirmed", "worker", []int64{primaryID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Link(currentIntentID, RelYields, currentFactID); err != nil {
+		t.Fatal(err)
+	}
+
+	terminalFacts, err := store.AssetFactsFromAssets([]int64{primaryID}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(terminalFacts) != 3 {
+		t.Fatalf("terminal-only lookup included a running fact: %+v", terminalFacts)
+	}
+	unrelatedIntentID, err := store.AddIntent(map[string]any{"summary": "unrelated route audit"}, 1, nil, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, claimErr := store.ClaimIntent(unrelatedIntentID, "honeypot-unrelated-worker"); claimErr != nil || !claimed {
+		t.Fatalf("claim unrelated route audit: claimed=%v err=%v", claimed, claimErr)
+	}
+	unrelatedFactID, err := store.AddNode(KindFact, map[string]any{"summary": "unrelated running worker fact"}, 0, "confirmed", "worker", []int64{primaryID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Link(unrelatedIntentID, RelYields, unrelatedFactID); err != nil {
+		t.Fatal(err)
+	}
+	currentFacts, err := store.AssetFactsFromAssetsForIntent([]int64{primaryID}, 64, currentIntentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(currentFacts) != 4 || currentFacts[0].FactID != currentFactID || currentFacts[0].IntentID != currentIntentID || currentFacts[0].IntentState != "running" {
+		t.Fatalf("current intent facts must lead the endpoint evidence: %+v", currentFacts)
+	}
+	for _, fact := range currentFacts {
+		if fact.FactID == secondaryNewestID || fact.FactID == unrelatedFactID {
+			t.Fatalf("asset or current-intent filter leaked unrelated fact: %+v", fact)
+		}
+		if fact.FactID == currentFactID {
+			continue
+		}
+		if fact.IntentState == "open" {
+			t.Fatalf("unrelated in-progress output must remain excluded: %+v", fact)
+		}
+	}
 }
 
 func TestIntentPauseResumeAndCancelCleanup(t *testing.T) {
