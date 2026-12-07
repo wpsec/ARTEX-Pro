@@ -339,6 +339,7 @@ const TARGET_HONEYPOT_SIGNAL_LABELS: Record<TaskTargetHoneypot["signal"], string
   malicious_file_delivery: "恶意文件投递",
   inconsistent_service: "服务行为不一致",
   corroborated_behavior: "独立行为证据已收敛",
+  service_observation: "引擎服务覆盖候选",
 };
 
 const TARGET_HONEYPOT_SOURCE_LABELS: Record<TaskTargetHoneypot["source"], string> = {
@@ -367,7 +368,10 @@ const TARGET_HONEYPOT_VERIFICATION_BASIS_LABELS: Record<NonNullable<TaskTargetHo
 function targetHoneypotEndpoint(risk: TaskTargetHoneypot): { href?: string; label: string; scheme: string } | null {
   if (risk.port == null || risk.scheme === "unknown") return null;
   const host = risk.asset_label?.trim();
-  const scheme = (risk.application_protocol || risk.scheme).trim().toLowerCase();
+  const applicationProtocol = risk.application_protocol?.trim();
+  const scheme = (applicationProtocol === undefined || applicationProtocol === "" ? risk.scheme : applicationProtocol)
+    .trim()
+    .toLowerCase();
   if (!host || !/^[a-z][a-z0-9+.-]*$/.test(scheme) || /[\s/?#@\\]/.test(host)) return null;
 
   const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -400,6 +404,20 @@ function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; 
 }
 
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
+  if (risk.status === "suspected" && risk.signal === "service_observation") {
+    const assessment = risk.llm_assessment;
+    let label = "服务待 LLM 评估";
+    if (assessment?.state === "failed") {
+      label = "服务待复核";
+    } else if (assessment?.assessment === "inconclusive" || assessment?.assessment === "needs_verification") {
+      label = "待主动核验";
+    } else if (assessment?.assessment === "normal") {
+      label = "LLM 倾向正常";
+    } else if (assessment?.assessment === "suspected") {
+      label = "LLM 倾向可疑";
+    }
+    return { label, className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+  }
   if (risk.status === "avoided") {
     if (risk.source !== "operator") {
       return {
@@ -435,12 +453,17 @@ function targetHoneypotResolveLabel(risk: TaskTargetHoneypot): string {
   }
 }
 
+function targetHoneypotRestoreLabel(risk: TaskTargetHoneypot): string {
+  return risk.status === "isolated" ? "撤销隔离" : "恢复待复核";
+}
+
 function targetHoneypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
   const assessment = risk.llm_assessment;
   if (!assessment) return null;
   if (assessment.state === "failed") {
     return assessment.failure_class === "verdict_action_failed" ? "LLM 自动处置失败" : "LLM 建议不可用";
   }
+  if (assessment.state === "rejected") return "LLM 裁定已人工撤销";
   switch (assessment.assessment) {
     case "confirmed_honeypot":
       if (risk.status === "isolated" && risk.verification_basis === "llm_confirmed") {
@@ -527,11 +550,21 @@ function TaskTargetHoneypotsCard({
   React.useEffect(() => setCurrentRisks(risks), [risks]);
 
   const avoidedCount = currentRisks.filter((risk) => risk.status === "avoided").length;
-  const suspectedCount = currentRisks.filter((risk) => risk.status === "suspected").length;
+  const candidateCount = currentRisks.filter(
+    (risk) => risk.status === "suspected" && risk.signal === "service_observation",
+  ).length;
+  const suspectedCount = currentRisks.filter(
+    (risk) => risk.status === "suspected" && risk.signal !== "service_observation",
+  ).length;
   const isolatedCount = currentRisks.filter((risk) => risk.status === "isolated").length;
   const identifiedAssetCount = new Set(
-    currentRisks.filter((risk) => risk.status !== "resolved").map((risk) => risk.asset_id),
+    currentRisks
+      .filter((risk) => risk.status !== "resolved" && (risk.signal !== "service_observation" || risk.status !== "suspected"))
+      .map((risk) => risk.asset_id),
   ).size;
+  let emptyHoneypotMessage = "当前任务未启用蜜罐识别与规避。";
+  if (enabled) emptyHoneypotMessage = "当前任务尚无蜜罐识别线索。";
+  if (search) emptyHoneypotMessage = "没有匹配的蜜罐资产线索。";
 
   const applyRisk = (updated: TaskTargetHoneypot) => {
     setCurrentRisks((items) => items.map((item) => (item.id === updated.id ? updated : item)));
@@ -589,7 +622,11 @@ function TaskTargetHoneypotsCard({
     try {
       const updated = await api.restoreTaskTargetHoneypot(taskId, restoreRisk.id);
       applyRisk({ ...updated, asset_label: restoreRisk.asset_label, llm_assessment: undefined });
-      toast.success("已恢复为待复核；此前的端点拦截规则保持关闭");
+      toast.success(
+        restoreRisk.status === "isolated"
+          ? "已撤销隔离并恢复待复核；端点拦截规则保持关闭"
+          : "已恢复为待复核；此前的端点拦截规则保持关闭",
+      );
       setRestoreRisk(null);
     } catch (reason) {
       toast.error(`恢复失败：${reason instanceof Error ? reason.message : String(reason)}`);
@@ -599,6 +636,8 @@ function TaskTargetHoneypotsCard({
   };
 
   const resolveActionIsFalsePositive = resolveRisk?.status === "suspected";
+  let restoreConfirmLabel = restoreRisk ? targetHoneypotRestoreLabel(restoreRisk) : "恢复待复核";
+  if (busyRiskID != null) restoreConfirmLabel = "恢复中";
   let resolveDialogTitle = "确认解除端点规避？";
   let resolveDialogDescription = "仅在确认当前线索为误报时继续。";
   let resolveConfirmLabel = busyRiskID != null ? "解除中" : "确认解除规避";
@@ -619,20 +658,14 @@ function TaskTargetHoneypotsCard({
         </CardTitle>
         <div className="flex flex-col gap-3">
           <CardDescription>
-            单条线索只标记为可疑，不会阻塞测试；高置信直接交互证据或独立证据交叉验证后才自动规避。展示地址采用已识别应用协议，执行拦截仍按 HTTP/HTTPS/TCP 传输层生效。
+            引擎会把任务资产中登记的服务端点列为评估候选；候选本身不是蜜罐线索，也不会隔离。高置信交互证据或独立证据交叉验证后才自动规避。
           </CardDescription>
           <TaskCollectionSearch search={search} placeholder="搜索蜜罐资产、端口或识别依据" onSearch={onSearch} />
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         {currentRisks.length === 0 ? (
-          <p className="text-muted-foreground text-sm">
-            {search
-              ? "没有匹配的蜜罐资产线索。"
-              : enabled
-                ? "当前任务尚无蜜罐识别线索。"
-                : "当前任务未启用蜜罐识别与规避。"}
-          </p>
+          <p className="text-muted-foreground text-sm">{emptyHoneypotMessage}</p>
         ) : (
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -643,6 +676,9 @@ function TaskTargetHoneypotsCard({
               </span>
               <span className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
                 可疑端点 {suspectedCount}
+              </span>
+              <span className="rounded bg-sky-500/10 px-2 py-1 text-sky-700 dark:text-sky-300">
+                服务评估候选 {candidateCount}
               </span>
               <span className="rounded bg-muted px-2 py-1">已隔离端点 {isolatedCount}</span>
             </div>
@@ -663,6 +699,12 @@ function TaskTargetHoneypotsCard({
                 risk.intent_id == null
                   ? null
                   : `/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=sessions&intent=${encodeURIComponent(String(risk.intent_id))}`;
+              let verificationStatus = "尚未证实；单条线索不会自动规避。";
+              if (risk.signal === "service_observation") {
+                verificationStatus = "资产入库候选尚未完成服务核验；候选本身不会触发隔离。";
+              } else if (risk.verified) {
+                verificationStatus = `已证实${risk.verification_basis ? ` · ${TARGET_HONEYPOT_VERIFICATION_BASIS_LABELS[risk.verification_basis]}` : ""}`;
+              }
               return (
                 <div
                   key={risk.id}
@@ -708,9 +750,7 @@ function TaskTargetHoneypotsCard({
                       ) : null}
                       <p>
                         <span className="text-foreground">证实状态：</span>
-                        {risk.verified
-                          ? `已证实${risk.verification_basis ? ` · ${TARGET_HONEYPOT_VERIFICATION_BASIS_LABELS[risk.verification_basis]}` : ""}`
-                          : "尚未证实；单条线索不会自动规避。"}
+                        {verificationStatus}
                       </p>
                       {risk.application_protocol && risk.scheme === "tcp" ? (
                         <p>
@@ -755,17 +795,20 @@ function TaskTargetHoneypotsCard({
                       ))}
                     {!legacy && (
                       <>
-                        {enabled && (risk.status === "suspected" || (risk.status === "avoided" && !autoAvoided)) && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={busyRiskID === risk.id}
-                            onClick={() => setIsolateRisk(risk)}
-                          >
-                            确认隔离端点
-                          </Button>
-                        )}
-                        {risk.status !== "resolved" && (
+                        {enabled &&
+                          (risk.signal !== "service_observation" ||
+                            risk.llm_assessment?.assessment === "confirmed_honeypot") &&
+                          (risk.status === "suspected" || (risk.status === "avoided" && !autoAvoided)) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busyRiskID === risk.id}
+                              onClick={() => setIsolateRisk(risk)}
+                            >
+                              确认隔离端点
+                            </Button>
+                          )}
+                        {risk.status !== "resolved" && risk.status !== "isolated" && (
                           <Button
                             size="sm"
                             variant={risk.status === "suspected" ? "destructive" : "ghost"}
@@ -777,14 +820,14 @@ function TaskTargetHoneypotsCard({
                             {targetHoneypotResolveLabel(risk)}
                           </Button>
                         )}
-                        {risk.status === "resolved" && !legacy && (
+                        {(risk.status === "resolved" || risk.status === "isolated") && !legacy && (
                           <Button
                             size="sm"
                             variant="outline"
                             disabled={busyRiskID === risk.id}
                             onClick={() => setRestoreRisk(risk)}
                           >
-                            恢复待复核
+                            {targetHoneypotRestoreLabel(risk)}
                           </Button>
                         )}
                       </>
@@ -825,10 +868,10 @@ function TaskTargetHoneypotsCard({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>恢复为待复核？</AlertDialogTitle>
+            <AlertDialogTitle>{restoreRisk?.status === "isolated" ? "撤销隔离并恢复复核？" : "恢复为待复核？"}</AlertDialogTitle>
             <AlertDialogDescription>
               {restoreRisk
-                ? `${restoreRisk.asset_label || "目标服务"} · ${restoreRisk.port}/${restoreRisk.scheme} 将重新列为可疑并可继续复核。此前关闭的端点拦截规则不会自动启用。`
+                ? `${restoreRisk.asset_label || "目标服务"} · ${restoreRisk.port}/${restoreRisk.scheme} 将重新列为可疑并可继续复核。对应的端点拦截规则会保持关闭。`
                 : "该端点将重新进入蜜罐复核状态。"}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -842,7 +885,7 @@ function TaskTargetHoneypotsCard({
               }}
             >
               {busyRiskID != null ? <Spinner data-icon="inline-start" /> : null}
-              {busyRiskID != null ? "恢复中" : "恢复待复核"}
+              {restoreConfirmLabel}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -352,24 +352,140 @@ func TestRestoreResolvedTaskTargetHoneypotReturnsToReviewWithoutReenablingRule(t
 	if err != nil || isolation == nil || isolation.Risk == nil || !isolation.Risk.BlockRuleIDValid() {
 		t.Fatalf("isolate risk=(%+v), err=%v", isolation, err)
 	}
-	resolved, err := d.ResolveTaskTargetHoneypot(task.ID, risk.ID)
-	if err != nil || resolved.Status != TaskTargetHoneypotStatusResolved {
-		t.Fatalf("resolve risk=(%+v), err=%v", resolved, err)
-	}
-
 	restored, err := d.RestoreTaskTargetHoneypot(task.ID, risk.ID)
 	if err != nil {
-		t.Fatalf("restore risk: %v", err)
+		t.Fatalf("undo isolation: %v", err)
 	}
 	if restored.Status != TaskTargetHoneypotStatusSuspected || restored.Verified || restored.VerificationBasis != "" ||
 		restored.ResolvedAt != nil || restored.IsolatedAt != nil || restored.AvoidedAt != nil {
-		t.Fatalf("restored risk retained stale containment state: %+v", restored)
+		t.Fatalf("undoing isolation retained stale containment state: %+v", restored)
 	}
 	var ruleEnabled bool
 	if err := d.QueryRow(`SELECT enabled FROM task_intercept_rules WHERE id=$1`, *restored.BlockRuleID).Scan(&ruleEnabled); err != nil {
 		t.Fatal(err)
 	}
 	if ruleEnabled {
-		t.Fatal("restoring a resolved risk must not silently re-enable its old containment rule")
+		t.Fatal("undoing isolation must disable the exact containment rule")
+	}
+	resolved, err := d.ResolveTaskTargetHoneypot(task.ID, risk.ID)
+	if err != nil || resolved.Status != TaskTargetHoneypotStatusResolved {
+		t.Fatalf("resolve risk=(%+v), err=%v", resolved, err)
+	}
+	restored, err = d.RestoreTaskTargetHoneypot(task.ID, risk.ID)
+	if err != nil || restored.Status != TaskTargetHoneypotStatusSuspected {
+		t.Fatalf("restore resolved risk=(%+v), err=%v", restored, err)
+	}
+}
+
+func TestCompleteNormalTaskTargetHoneypotLLMAssessmentResolvesRisk(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("LLM 正常裁定", "自动关闭非蜜罐候选", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-normal-%d.example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1`, domain); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 8080, Scheme: "http",
+		Source: "detector", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat("b", 64),
+		RuleVersion: "target-honeypot-rules-v1", PromptVersion: "target-honeypot-assessment-v7",
+		AssessmentInput: []byte(`{"http_exchange_available":true,"target_url":"http://fixture.example/","request_method":"GET","response_status":200,"response_body":"ordinary fixture page"}`),
+	})
+	if err != nil || !created || assessment == nil {
+		t.Fatalf("create assessment=(%+v, %v), err=%v", assessment, created, err)
+	}
+	completed, isolation, err := d.CompleteTaskTargetHoneypotLLMAssessment(assessment.ID, TaskTargetHoneypotLLMAssessmentResult{
+		Assessment: "normal", Confidence: "high", CounterSignalIDs: []string{"target_honeypot:service_observation"},
+		RecommendedVerification: "none", ReasonCode: "normal_behavior_explained", ModelID: "fixture-model",
+	})
+	if err != nil || completed == nil || completed.State != TaskTargetHoneypotLLMAssessmentDisplayed || isolation != nil {
+		t.Fatalf("complete normal assessment=(%+v, %+v), err=%v", completed, isolation, err)
+	}
+	var resolvedStatus string
+	if err := d.QueryRow(`SELECT status FROM task_target_honeypots WHERE id=$1 AND task_id=$2`, risk.ID, task.ID).Scan(&resolvedStatus); err != nil {
+		t.Fatal(err)
+	}
+	if resolvedStatus != TaskTargetHoneypotStatusResolved {
+		t.Fatalf("normal LLM verdict status=%q, want %q", resolvedStatus, TaskTargetHoneypotStatusResolved)
+	}
+}
+
+func TestRecordTaskTargetHoneypotCandidateIsIdempotentAndNotCorroboratingEvidence(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTaskWithOptions("蜜罐服务覆盖测试", "验证服务候选登记", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-candidate-%d.example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1`, domain); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "核验任务资产服务"}, 5, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatalf("create anchored intent: %v", err)
+	}
+	input := TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, IntentID: intentID, Port: 2222, Scheme: "tcp",
+		ApplicationProtocol: "ssh", Source: "worker", Signal: "service_observation", Confidence: "low",
+	}
+	first, created, err := d.RecordTaskTargetHoneypotCandidate(input)
+	if err != nil || !created || first == nil || first.Status != TaskTargetHoneypotStatusSuspected || first.ApplicationProtocol != "ssh" {
+		t.Fatalf("create candidate=(%+v, created=%v), err=%v", first, created, err)
+	}
+	second, created, err := d.RecordTaskTargetHoneypotCandidate(input)
+	if err != nil || created || second == nil || second.ID != first.ID {
+		t.Fatalf("duplicate candidate=(%+v, created=%v), first=%+v, err=%v", second, created, first, err)
+	}
+	if _, err := d.ResolveTaskTargetHoneypot(task.ID, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	resolved, created, err := d.RecordTaskTargetHoneypotCandidate(input)
+	if err != nil || created || resolved == nil || resolved.Status != TaskTargetHoneypotStatusResolved {
+		t.Fatalf("existing operator decision changed by inventory=(%+v, created=%v), err=%v", resolved, created, err)
+	}
+
+	port := input.Port
+	if CorroboratesTaskTargetHoneypotSignal(&TaskTargetHoneypot{
+		AssetID: assetID, Port: &port, Scheme: "tcp", Source: "detector", Signal: "inconsistent_service",
+		Confidence: "medium", Status: TaskTargetHoneypotStatusSuspected, IntentID: &intentID,
+	}, input) {
+		t.Fatal("asset inventory must not count as an independent behavioral signal")
 	}
 }

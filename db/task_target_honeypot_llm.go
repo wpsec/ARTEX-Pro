@@ -308,6 +308,11 @@ func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentI
 	var result *TaskTargetHoneypotIsolation
 	if assessment == "confirmed_honeypot" && confidence == "high" {
 		result, err = containTaskTargetHoneypotTx(tx, taskID, riskID, llmConfirmedTargetHoneypotIsolation)
+	} else if assessment == "normal" && confidence == "high" {
+		_, err = tx.Exec(`
+			UPDATE task_target_honeypots
+			SET status='resolved', resolved_at=now(), verified_at=NULL, verification_basis=''
+			WHERE id=$1 AND task_id=$2 AND status='suspected'`, riskID, taskID)
 	}
 	if err != nil {
 		return nil, false, err

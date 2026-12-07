@@ -86,7 +86,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/v1/commands", "/v1/files", "/v1/http":
+	case "/v1/commands", "/v1/files", "/v1/http", "/v1/probe":
 		endpoint, err := s.resolver.Ensure(r.Context(), claim.TaskID)
 		if err != nil {
 			// Preserve a generic response because this boundary faces the control plane,
@@ -195,6 +195,8 @@ func pathMatchesOperation(path, operation string) bool {
 		return operation == runner.OperationFile
 	case "/v1/http":
 		return operation == runner.OperationHTTP
+	case "/v1/probe":
+		return operation == runner.OperationProbe
 	case "/v1/tasks/revoke":
 		return operation == runner.OperationRevokeTask
 	case "/v1/tasks/close":

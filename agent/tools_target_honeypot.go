@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 type targetHoneypotSignalInput struct {
@@ -89,6 +91,71 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 				"additional_evidence_required": outcome.Status == "suspected",
 				"automatic_avoidance_applied":  outcome.AutomaticAvoidanceApplied,
 			})
+		},
+	)
+}
+
+func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
+	return writeTool(
+		"probe_target_honeypot_services",
+		"主动核验当前意图已锚定的蜜罐服务候选。只探测任务资产中登记的端点，经专用 Runner 和任务出口执行；HTTP 使用 GET，TCP 仅采集服务横幅、TLS 握手或固定的只读协议查询。开始服务识别时必须调用一次；本意图新增资产后再调用。采集到的响应会进入对应端点的 LLM 裁定。",
+		obj(map[string]any{}),
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			if t.as == nil || t.taskID <= 0 || t.ownerNode <= 0 || t.targetHoneypotServiceProbe == nil {
+				return actool.Errorf("服务探测需要任务资产、当前意图和专用 Runner"), nil
+			}
+			targets, err := t.as.ListTaskTargetHoneypotProbeTargets(t.taskID, t.ownerNode, 32)
+			if err != nil {
+				return actool.Errorf("读取当前意图的服务候选失败"), nil
+			}
+			type probeJob struct {
+				target db.TaskTargetHoneypotProbeTarget
+				result map[string]any
+				err    error
+			}
+			jobs := make([]probeJob, 0, len(targets))
+			for _, target := range targets {
+				t.targetHoneypotProbeMu.Lock()
+				if _, done := t.targetHoneypotProbed[target.RiskID]; done {
+					t.targetHoneypotProbeMu.Unlock()
+					continue
+				}
+				t.targetHoneypotProbed[target.RiskID] = struct{}{}
+				t.targetHoneypotProbeMu.Unlock()
+				jobs = append(jobs, probeJob{target: target})
+			}
+			sem := make(chan struct{}, 4)
+			var wg sync.WaitGroup
+			for i := range jobs {
+				wg.Add(1)
+				go func(index int) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-ctx.Done():
+						jobs[index].err = ctx.Err()
+						return
+					}
+					jobs[index].result, jobs[index].err = t.targetHoneypotServiceProbe(ctx, jobs[index].target)
+				}(i)
+			}
+			wg.Wait()
+			results := make([]map[string]any, 0, len(jobs))
+			for _, job := range jobs {
+				if job.err != nil {
+					t.targetHoneypotProbeMu.Lock()
+					delete(t.targetHoneypotProbed, job.target.RiskID)
+					t.targetHoneypotProbeMu.Unlock()
+					results = append(results, map[string]any{"risk_id": job.target.RiskID, "port": job.target.Port, "scheme": job.target.Scheme, "error": "服务探测失败"})
+					continue
+				}
+				results = append(results, job.result)
+			}
+			if len(results) == 0 {
+				return jsonResult(map[string]any{"probed": 0, "message": "当前意图没有新的待核验服务候选"})
+			}
+			return jsonResult(map[string]any{"probed": len(results), "results": results})
 		},
 	)
 }

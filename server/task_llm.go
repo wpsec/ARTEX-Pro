@@ -621,6 +621,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		wk.SetRequireFindingEndpoint(true)
 		wk.SetTargetHoneypotReporter(s.targetHoneypotSignalReporter(t))
 		wk.SetTargetHoneypotHTTPDetectionReporter(s.targetHoneypotHTTPDetectionReporter(t))
+		wk.SetTargetHoneypotTCPDetectionReporter(s.targetHoneypotTCPDetectionReporter(t))
 	}
 	if t.AntiHoneypotEnabled && s.antiHoneypotRunnerAvailable() {
 		wk.SetCommandRunner(s.workerCommandRunner)

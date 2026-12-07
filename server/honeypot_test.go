@@ -253,9 +253,6 @@ func TestRestoreTaskTargetHoneypotHandlerReopensRiskAndRecordsAudit(t *testing.T
 	if _, err := pg.IsolateTaskTargetHoneypot(taskRow.ID, risk.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pg.ResolveTaskTargetHoneypot(taskRow.ID, risk.ID); err != nil {
-		t.Fatal(err)
-	}
 
 	task := taskFromPG(taskRow, nil, nil)
 	s := &Server{m: &Manager{pg: pg, assets: pg.Assets(), tasks: map[string]*Task{task.ID: task}}}
@@ -273,6 +270,13 @@ func TestRestoreTaskTargetHoneypotHandlerReopensRiskAndRecordsAudit(t *testing.T
 	}
 	if restored.ID != risk.ID || restored.Status != db.TaskTargetHoneypotStatusSuspected {
 		t.Fatalf("restored response=%+v", restored)
+	}
+	var ruleEnabled bool
+	if err := pg.QueryRow(`SELECT enabled FROM task_intercept_rules WHERE id=$1`, *restored.BlockRuleID).Scan(&ruleEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if ruleEnabled {
+		t.Fatal("restoring an isolated risk must disable its endpoint rule")
 	}
 	var auditCount int
 	if err := pg.QueryRow(`SELECT count(*) FROM task_security_events WHERE task_id=$1 AND event_type='target_honeypot_restored'`, taskRow.ID).Scan(&auditCount); err != nil {

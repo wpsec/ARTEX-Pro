@@ -139,7 +139,8 @@ export interface TaskTargetHoneypot {
     | "interaction_trap"
     | "malicious_file_delivery"
     | "inconsistent_service"
-    | "corroborated_behavior";
+    | "corroborated_behavior"
+    | "service_observation";
   confidence: "low" | "medium" | "high";
   status: "suspected" | "avoided" | "isolated" | "resolved";
   verified: boolean;

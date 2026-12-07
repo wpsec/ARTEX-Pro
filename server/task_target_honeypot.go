@@ -55,6 +55,20 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 		return nil
 	}
 	return func(signal agent.TargetHoneypotSignal) (agent.TargetHoneypotReportResult, error) {
+		if signal.Signal == "service_observation" {
+			if signal.TaskID != taskID || signal.IntentID <= 0 || signal.AssetID <= 0 {
+				return agent.TargetHoneypotReportResult{}, errors.New("服务评估候选上下文无效")
+			}
+			risk, _, err := s.m.pg.RecordTaskTargetHoneypotCandidate(db.TaskTargetHoneypotInput{
+				TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
+				Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
+				Source: source, Signal: signal.Signal, Confidence: "low",
+			})
+			if err != nil {
+				return agent.TargetHoneypotReportResult{}, err
+			}
+			return agent.TargetHoneypotReportResult{Status: risk.Status}, nil
+		}
 		return s.recordTargetHoneypotSignal(task, taskID, source, preserveHighConfidence, signal, nil)
 	}
 }
@@ -68,6 +82,25 @@ type targetHoneypotAssessmentEvidence struct {
 	ResponseHeaders       map[string][]string
 	ResponseBody          []byte
 	ResponseBodyTruncated bool
+	TCPProbeAvailable     bool
+	TCPProbeKind          string
+	TCPProbeResponse      []byte
+	TCPProbeTruncated     bool
+	TCPProbeError         string
+	TCPProbeTLS           *targetHoneypotTLSObservation
+	Asset                 *targetHoneypotAssetContext
+}
+
+type targetHoneypotTLSObservation struct {
+	Version           string   `json:"version"`
+	CipherSuite       string   `json:"cipher_suite,omitempty"`
+	ALPN              string   `json:"alpn,omitempty"`
+	Subject           string   `json:"subject,omitempty"`
+	Issuer            string   `json:"issuer,omitempty"`
+	DNSNames          []string `json:"dns_names,omitempty"`
+	NotBefore         string   `json:"not_before,omitempty"`
+	NotAfter          string   `json:"not_after,omitempty"`
+	SHA256Fingerprint string   `json:"sha256_fingerprint,omitempty"`
 }
 
 func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source string, preserveHighConfidence bool, signal agent.TargetHoneypotSignal, evidence *targetHoneypotAssessmentEvidence) (agent.TargetHoneypotReportResult, error) {
@@ -75,7 +108,7 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索上下文无效")
 	}
 	switch signal.Signal {
-	case "deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service":
+	case "deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service", "service_observation":
 	default:
 		return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索分类无效")
 	}
@@ -90,7 +123,7 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 	}
 	input := db.TaskTargetHoneypotInput{
 		TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
-		Port: signal.Port, Scheme: signal.Scheme,
+		Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
 		Source: source, Signal: signal.Signal, Confidence: confidence,
 	}
 	if agent.AutomaticTargetHoneypotAvoidanceApplies(input.Signal, input.Confidence) {
@@ -186,6 +219,56 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 			TaskID: taskID, IntentID: detection.IntentID, AssetID: assetID,
 			Port: port, Scheme: strings.ToLower(targetURL.Scheme),
 			Signal: detection.Signal, Confidence: detection.Confidence,
+		}, evidence)
+	}
+}
+
+func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHoneypotTCPDetectionReporter {
+	if task == nil || !task.AntiHoneypotEnabled || s.m.pg == nil {
+		return nil
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		log.Printf("[target-honeypot] 无法为任务 %q 配置 Runner TCP 探测: %v", task.ID, err)
+		return nil
+	}
+	return func(detection agent.TargetHoneypotTCPDetection) (agent.TargetHoneypotReportResult, error) {
+		if detection.TaskID != taskID || detection.IntentID <= 0 || detection.RiskID <= 0 || detection.Port < 1 || detection.Port > 65535 {
+			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐检测上下文无效")
+		}
+		targets, err := s.m.Assets().ListTaskTargetHoneypotProbeTargets(taskID, detection.IntentID, 32)
+		if err != nil {
+			return agent.TargetHoneypotReportResult{}, err
+		}
+		var target *db.TaskTargetHoneypotProbeTarget
+		for i := range targets {
+			candidate := &targets[i]
+			if candidate.RiskID == detection.RiskID && candidate.Host == detection.Host && candidate.Port == detection.Port && candidate.Scheme == "tcp" {
+				target = candidate
+				break
+			}
+		}
+		if target == nil {
+			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐信号未匹配到当前 Intent 已锚定候选服务")
+		}
+		evidence := &targetHoneypotAssessmentEvidence{
+			TCPProbeAvailable: true, TCPProbeKind: detection.ProbeKind,
+			TCPProbeResponse:  append([]byte(nil), detection.Response...),
+			TCPProbeTruncated: detection.Truncated, TCPProbeError: detection.ProbeError,
+		}
+		if detection.TLS != nil {
+			evidence.TCPProbeTLS = &targetHoneypotTLSObservation{
+				Version: detection.TLS.Version, CipherSuite: detection.TLS.CipherSuite,
+				ALPN: detection.TLS.ALPN, Subject: detection.TLS.Subject, Issuer: detection.TLS.Issuer,
+				DNSNames:  append([]string(nil), detection.TLS.DNSNames...),
+				NotBefore: detection.TLS.NotBefore, NotAfter: detection.TLS.NotAfter,
+				SHA256Fingerprint: detection.TLS.SHA256Fingerprint,
+			}
+		}
+		return s.recordTargetHoneypotSignal(task, taskID, "detector", true, agent.TargetHoneypotSignal{
+			TaskID: taskID, IntentID: detection.IntentID, AssetID: target.AssetID,
+			Port: target.Port, Scheme: "tcp", ApplicationProtocol: target.ApplicationProtocol,
+			Signal: "service_observation", Confidence: "low",
 		}, evidence)
 	}
 }
@@ -763,6 +846,7 @@ func (s *Server) restoreTaskTargetHoneypot(w http.ResponseWriter, r *http.Reques
 	}); err != nil {
 		log.Printf("[honeypot-avoidance] task %d 写入恢复复核审计事件失败: %v", taskID, err)
 	}
+	taskTargetHoneypotLLMAssessmentFeedback(s, taskID, riskID, db.TaskTargetHoneypotLLMAssessmentRejected)
 	task.Notify()
 	writeJSON(w, http.StatusOK, risk)
 }

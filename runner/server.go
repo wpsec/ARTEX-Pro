@@ -200,6 +200,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.file(w, r)
 	case "/v1/http":
 		s.httpRequest(w, r)
+	case "/v1/probe":
+		s.tcpProbe(w, r)
 	case "/v1/tasks/revoke":
 		s.revoke(w, r)
 	case "/v1/tasks/close":

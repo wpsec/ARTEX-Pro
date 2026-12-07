@@ -53,14 +53,17 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
-	findingRecorder        FindingRecorder
-	targetHoneypotReporter TargetHoneypotReporter
-	requireFindingEndpoint bool
-	as                     *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs                     *db.CompanyStore // company store (optional)
-	ts                     *db.ExplorationStore
-	worker                 string
-	taskID                 int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	findingRecorder            FindingRecorder
+	targetHoneypotReporter     TargetHoneypotReporter
+	targetHoneypotServiceProbe func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)
+	targetHoneypotProbeMu      sync.Mutex
+	targetHoneypotProbed       map[int64]struct{}
+	requireFindingEndpoint     bool
+	as                         *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs                         *db.CompanyStore // company store (optional)
+	ts                         *db.ExplorationStore
+	worker                     string
+	taskID                     int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -136,6 +139,11 @@ func (t *ToolSet) SetNotifyHint(fn func([]string)) { t.notifyHint = fn }
 // choose a broader scope, confirm isolation, or resume work.
 func (t *ToolSet) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	t.targetHoneypotReporter = fn
+}
+
+func (t *ToolSet) SetTargetHoneypotServiceProbe(fn func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)) {
+	t.targetHoneypotServiceProbe = fn
+	t.targetHoneypotProbed = make(map[int64]struct{})
 }
 
 // SetRequireFindingEndpoint enables service-level provenance for a task whose

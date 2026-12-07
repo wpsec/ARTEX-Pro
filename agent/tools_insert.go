@@ -212,6 +212,80 @@ type assetInputItem struct {
 	Params []map[string]any `json:"params"`
 }
 
+type targetHoneypotServiceCandidate struct {
+	Host                string
+	Port                int
+	Scheme              string
+	ApplicationProtocol string
+}
+
+func targetHoneypotServiceCandidates(item assetInputItem) []targetHoneypotServiceCandidate {
+	candidates := make([]targetHoneypotServiceCandidate, 0)
+	seen := make(map[string]struct{})
+	add := func(host string, port int, scheme, service string) {
+		host = normalizeServiceHost(host)
+		if host == "" || port < 1 || port > 65535 || (scheme != "http" && scheme != "https" && scheme != "tcp") {
+			return
+		}
+		key := fmt.Sprintf("%s:%d:%s", host, port, scheme)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, targetHoneypotServiceCandidate{
+			Host: host, Port: port, Scheme: scheme,
+			ApplicationProtocol: db.TargetHoneypotApplicationProtocol("", service),
+		})
+	}
+	schemeForService := func(service string) string {
+		service = strings.ToLower(strings.TrimSpace(service))
+		if strings.Contains(service, "https") || strings.Contains(service, "tls") || strings.Contains(service, "ssl") {
+			return "https"
+		}
+		if strings.Contains(service, "http") {
+			return "http"
+		}
+		return "tcp"
+	}
+
+	switch strings.TrimSpace(item.Type) {
+	case "ip":
+		for _, service := range item.OpenPorts {
+			add(item.IP, service.Port, schemeForService(service.Service), service.Service)
+		}
+	case "service":
+		if strings.TrimSpace(item.URL) != "" {
+			target, err := url.Parse(strings.TrimSpace(item.URL))
+			if err != nil || target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" {
+				break
+			}
+			portText := target.Port()
+			var port int
+			if portText == "" {
+				if target.Scheme == "https" {
+					port = 443
+				} else {
+					port = 80
+				}
+			} else {
+				var err error
+				port, err = strconv.Atoi(portText)
+				if err != nil {
+					break
+				}
+			}
+			add(target.Hostname(), port, target.Scheme, "")
+		} else {
+			host := item.IP
+			if strings.TrimSpace(host) == "" {
+				host = item.Domain
+			}
+			add(host, item.Port, "tcp", item.ServiceName)
+		}
+	}
+	return candidates
+}
+
 // insertAssets is the unified insert_assets agent tool.
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
@@ -320,6 +394,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 
 			var results []result
 			var errs []errEntry
+			reportedHoneypotEndpoints := make(map[string]struct{})
 			cyberspaceAuthorized := false
 			if taskID > 0 {
 				var err error
@@ -492,6 +567,24 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						svcIP = item.IP
 					}
 					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+				}
+				if t.targetHoneypotReporter != nil && taskID > 0 && t.ownerNode > 0 {
+					for _, candidate := range targetHoneypotServiceCandidates(item) {
+						key := fmt.Sprintf("%d:%s:%d:%s", id, candidate.Host, candidate.Port, candidate.Scheme)
+						if _, exists := reportedHoneypotEndpoints[key]; exists {
+							continue
+						}
+						reportedHoneypotEndpoints[key] = struct{}{}
+						_, reportErr := t.targetHoneypotReporter(TargetHoneypotSignal{
+							TaskID: taskID, IntentID: t.ownerNode, AssetID: id,
+							Port: candidate.Port, Scheme: candidate.Scheme,
+							ApplicationProtocol: candidate.ApplicationProtocol,
+							Signal:              "service_observation", Confidence: "low",
+						})
+						if reportErr != nil {
+							errs = append(errs, errEntry{Index: i, Error: "登记服务蜜罐评估候选失败"})
+						}
+					}
 				}
 			}
 
@@ -790,6 +883,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	}
 	if t.targetHoneypotReporter != nil {
 		tools = append(tools, t.reportTargetHoneypotSignal())
+	}
+	if t.targetHoneypotServiceProbe != nil {
+		tools = append(tools, t.probeTargetHoneypotServices())
 	}
 	if len(t.approvedServices) > 0 {
 		tools = append(tools, t.approvedServiceRequest(), t.wafw00fProbe())

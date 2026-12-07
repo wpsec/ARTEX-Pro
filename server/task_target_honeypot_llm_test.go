@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"iter"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/wpsec/ARTEX-local/db"
@@ -32,9 +34,12 @@ func TestTargetHoneypotLLMInputRetainsOriginalHTTPContentAndHashesPayload(t *tes
 	port, intentID := 8443, int64(42)
 	evidence := &targetHoneypotAssessmentEvidence{
 		TargetURL:     "https://target.example.test/login?flow=fixture",
-		RequestMethod: "POST", RequestHeaders: map[string]string{"Cookie": "session=fixture-session"},
+		RequestMethod: "POST", RequestHeaders: map[string]string{
+			"Cookie": "session=fixture-session", "Content-Type": "application/x-www-form-urlencoded",
+			"X-Artex-Egress-Capability": "fixture-capability",
+		},
 		RequestBody:    "username=fixture-user&password=fixture-password",
-		ResponseStatus: 200, ResponseHeaders: map[string][]string{"Set-Cookie": {"session=fixture-response"}},
+		ResponseStatus: 200, ResponseHeaders: map[string][]string{"Set-Cookie": {"session=fixture-response"}, "Content-Type": {"text/plain"}},
 		ResponseBody: []byte("fixture response includes unmodified lure content"),
 	}
 	summary, err := targetHoneypotLLMSummaryForRisk(&db.TaskTargetHoneypot{
@@ -64,11 +69,172 @@ func TestTargetHoneypotLLMInputRetainsOriginalHTTPContentAndHashesPayload(t *tes
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.TargetURL != evidence.TargetURL || decoded.RequestBody != evidence.RequestBody || decoded.ResponseBody != string(evidence.ResponseBody) ||
-		decoded.RequestHeaders["Cookie"] != evidence.RequestHeaders["Cookie"] ||
-		len(decoded.ResponseHeaders["Set-Cookie"]) != 1 || decoded.ResponseHeaders["Set-Cookie"][0] != evidence.ResponseHeaders["Set-Cookie"][0] {
-		t.Fatalf("full HTTP evidence changed after JSON decoding: target=%q request_body=%q response_body=%q",
+	if decoded.TargetURL != evidence.TargetURL || decoded.RequestBody != evidence.RequestBody || decoded.ResponseBody != string(evidence.ResponseBody) {
+		t.Fatalf("HTTP evidence changed unexpectedly: target=%q request_body=%q response_body=%q",
 			decoded.TargetURL, decoded.RequestBody, decoded.ResponseBody)
+	}
+	if decoded.RequestHeaders["Cookie"] != evidence.RequestHeaders["Cookie"] {
+		t.Fatal("request cookie was lost from the honeypot LLM evidence")
+	}
+	if decoded.ResponseHeaders["Set-Cookie"][0] != evidence.ResponseHeaders["Set-Cookie"][0] {
+		t.Fatal("response cookie was lost from the honeypot LLM evidence")
+	}
+	if decoded.RequestHeaders["Content-Type"] != "application/x-www-form-urlencoded" || decoded.ResponseHeaders["Content-Type"][0] != "text/plain" {
+		t.Fatalf("HTTP headers were lost: request=%v response=%v", decoded.RequestHeaders, decoded.ResponseHeaders)
+	}
+	if _, found := decoded.RequestHeaders["X-Artex-Egress-Capability"]; found {
+		t.Fatal("Runner egress capability must not be forwarded to the honeypot LLM")
+	}
+}
+
+func TestTargetHoneypotLLMInputPreservesAndBoundsBody(t *testing.T) {
+	value := `{"password":"fixture-secret","token":"fixture-token","note":"` + strings.Repeat("x", targetHoneypotLLMResponseBodyLimit) + `"}`
+	limited, truncated := targetHoneypotLimitBody(value, targetHoneypotLLMRequestBodyLimit)
+	if !truncated || !strings.Contains(limited, "fixture-secret") || !strings.Contains(limited, "fixture-token") {
+		t.Fatalf("body preservation/limit failed: truncated=%v, missing evidence=%v", truncated,
+			!strings.Contains(limited, "fixture-secret") || !strings.Contains(limited, "fixture-token"))
+	}
+	unicodeBody, truncated := targetHoneypotLimitBody("界界界", 7)
+	if !truncated || unicodeBody != "界界" || !utf8.ValidString(unicodeBody) {
+		t.Fatalf("UTF-8 truncation split a character: body=%q truncated=%v", unicodeBody, truncated)
+	}
+	invalidUTF8, truncated := targetHoneypotLimitBody(string([]byte{0xff, 'x'}), 8)
+	if truncated || !utf8.ValidString(invalidUTF8) {
+		t.Fatalf("invalid UTF-8 body was not normalized: body=%q truncated=%v", invalidUTF8, truncated)
+	}
+	port := 443
+	summary, err := targetHoneypotLLMSummaryForRisk(&db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, Port: &port, Scheme: "https", Signal: "service_observation", Confidence: "low",
+	}, &targetHoneypotAssessmentEvidence{
+		TargetURL:     "https://user:password@target.example.test/login?access_token=fixture-query",
+		RequestMethod: "POST", RequestHeaders: map[string]string{
+			"Authorization": "Bearer fixture-header", "Content-Type": "application/json",
+		},
+		RequestBody:    value,
+		ResponseStatus: 200, ResponseHeaders: map[string][]string{
+			"Set-Cookie": {"session=fixture-cookie"}, "Content-Type": {"text/html"},
+		},
+		ResponseBody: []byte(strings.Repeat("x", targetHoneypotLLMResponseBodyLimit-1) + "界"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.TargetURL != "https://user:password@target.example.test/login?access_token=fixture-query" || !summary.RequestBodyTruncated || !summary.ResponseBodyTruncated ||
+		len(summary.RequestBody) > targetHoneypotLLMRequestBodyLimit || len(summary.ResponseBody) > targetHoneypotLLMResponseBodyLimit ||
+		!strings.Contains(summary.RequestBody, "fixture-secret") || !strings.Contains(summary.RequestBody, "fixture-token") ||
+		len(summary.RequestHeaders) != 2 || summary.RequestHeaders["Authorization"] != "Bearer fixture-header" || len(summary.ResponseHeaders) != 2 ||
+		len(summary.ResponseBody) != targetHoneypotLLMResponseBodyLimit-1 || summary.ResponseBodyBase64 != "" {
+		t.Fatalf("HTTP evidence was not preserved and bounded: %+v", summary)
+	}
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil || len(payload) > targetHoneypotLLMMaxInputBytes {
+		t.Fatalf("bounded summary size=%d err=%v", len(payload), err)
+	}
+}
+
+func TestTargetHoneypotLLMInventoryContextAddsServiceMetadataWithoutPretendingItIsHTTP(t *testing.T) {
+	port, statusCode := 9443, 200
+	contentLength := int64(4096)
+	asset := &db.Asset{
+		Type: "service", URL: "https://198.51.100.23:9443/login?view=fixture",
+		ServiceType: "http", ServiceName: "https", PageTitle: "Gateway console",
+		StatusCode: &statusCode, ContentLength: &contentLength,
+		FaviconMMH3: "fixture-favicon", Technologies: []string{"Go", "Vue"},
+	}
+	asset.OpenPorts = []map[string]any{
+		{"port": float64(22), "service": "ssh"},
+		{"port": float64(9443), "service": "https"},
+	}
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "https",
+		Signal: "service_observation", Confidence: "low",
+	}
+	evidence := &targetHoneypotAssessmentEvidence{Asset: targetHoneypotAssetContextFromAsset(asset)}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.HTTPExchangeAvailable || summary.AssetType != "service" || summary.AssetURL != "https://198.51.100.23:9443/login?view=fixture" ||
+		summary.PageTitle != "Gateway console" || summary.HTTPStatusCode != 200 || summary.HTTPContentLength != contentLength ||
+		len(summary.Technologies) != 2 || len(summary.OpenServices) != 2 {
+		t.Fatalf("unexpected task asset context in LLM summary: %+v", summary)
+	}
+	hash, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil || len(hash) != 64 {
+		t.Fatalf("summary hash=%q err=%v", hash, err)
+	}
+	if !strings.Contains(string(payload), "view=fixture") || !strings.Contains(string(payload), "/login") {
+		t.Fatalf("asset URL path or query was omitted from summary: %s", payload)
+	}
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence"}`
+	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
+		t.Fatal("inventory metadata alone must not produce a final honeypot verdict")
+	}
+	summary.HTTPExchangeAvailable = true
+	summary.TargetURL = "https://198.51.100.23:9443/"
+	summary.RequestMethod = "GET"
+	summary.ResponseStatus = 200
+	summary.ResponseBody = "<main>fixture response</main>"
+	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err != nil {
+		t.Fatalf("captured HTTP exchange should let the LLM assess a service candidate: %v", err)
+	}
+}
+
+func TestTargetHoneypotLLMIncludesTCPProtocolAndTLSEvidence(t *testing.T) {
+	port, intentID := 6379, int64(42)
+	risk := &db.TaskTargetHoneypot{
+		ID: 7, TaskID: 2, AssetID: 3, Port: &port, Scheme: "tcp", ApplicationProtocol: "redis",
+		IntentID: &intentID, Signal: "service_observation", Confidence: "low",
+	}
+	evidence := &targetHoneypotAssessmentEvidence{
+		TCPProbeAvailable: true, TCPProbeKind: "banner",
+		TCPProbeResponse: []byte{0x00, 0xff, 'R', 'E', 'D', 'I', 'S'}, TCPProbeTruncated: true,
+		TCPProbeTLS: &targetHoneypotTLSObservation{
+			Version: "TLS 1.3", Subject: "CN=fixture", DNSNames: []string{"fixture.internal"},
+			SHA256Fingerprint: strings.Repeat("a", 64),
+		},
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !summary.TCPProbeAvailable || summary.TCPProbeKind != "banner" || summary.TCPResponse != "" ||
+		summary.TCPResponseBase64 != base64.StdEncoding.EncodeToString(evidence.TCPProbeResponse) ||
+		!summary.TCPResponseTruncated || summary.TCPProbeTLS == nil || summary.TCPProbeTLS.Version != "TLS 1.3" {
+		t.Fatalf("TCP/TLS evidence was not retained: %+v", summary)
+	}
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil || !strings.Contains(string(payload), "tcp_response_base64") || !strings.Contains(string(payload), "sha256_fingerprint") {
+		t.Fatalf("TCP/TLS evidence was not included in bounded LLM input: %s err=%v", payload, err)
+	}
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence"}`
+	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err != nil {
+		t.Fatalf("direct TCP evidence should be assessable: %v", err)
+	}
+}
+
+func TestTargetHoneypotLLMProbeFailureCannotProduceFinalVerdict(t *testing.T) {
+	port := 6379
+	risk := &db.TaskTargetHoneypot{
+		ID: 7, TaskID: 2, AssetID: 3, Port: &port, Scheme: "tcp", ApplicationProtocol: "redis",
+		Signal: "service_observation", Confidence: "low",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		TCPProbeAvailable: true, TCPProbeKind: "auto", TCPProbeError: "TLS 握手未完成",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence"}`
+	normal := `{"assessment":"normal","confidence":"high","supporting_signal_ids":[],"counter_signal_ids":["target_honeypot:service_observation"],"recommended_verification":"none","reason_code":"normal_behavior_explained"}`
+	inconclusive := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"cross_service_comparison","reason_code":"prioritize_independent_verification"}`
+	for _, raw := range []string{confirmed, normal} {
+		if _, err := parseTargetHoneypotLLMOutput(raw, summary); err == nil {
+			t.Fatalf("probe error without response produced final verdict: %s", raw)
+		}
+	}
+	if _, err := parseTargetHoneypotLLMOutput(inconclusive, summary); err != nil {
+		t.Fatalf("probe error should allow inconclusive result: %v", err)
 	}
 }
 

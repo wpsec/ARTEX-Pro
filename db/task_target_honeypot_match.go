@@ -7,6 +7,82 @@ import (
 	"strings"
 )
 
+type TaskTargetHoneypotProbeTarget struct {
+	RiskID              int64
+	AssetID             int64
+	Host                string
+	Port                int
+	Scheme              string
+	ApplicationProtocol string
+	TargetURL           string
+}
+
+// ListTaskTargetHoneypotProbeTargets returns only suspected engine candidates
+// whose assets are anchored to the current intent.
+func (s *AssetStore) ListTaskTargetHoneypotProbeTargets(taskID, intentID int64, limit int) ([]TaskTargetHoneypotProbeTarget, error) {
+	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 {
+		return nil, fmt.Errorf("task, intent and asset store are required")
+	}
+	if limit <= 0 || limit > 64 {
+		limit = 64
+	}
+	rows, err := s.db.Query(`
+		SELECT risk.id, asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,''),
+		       risk.target_port, risk.target_scheme, risk.application_protocol
+		FROM tasks task
+		JOIN exploration_nodes intent
+		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
+		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
+		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+		JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
+		WHERE task.id=$1 AND task.deleted_at IS NULL
+		  AND risk.status='suspected' AND risk.signal='service_observation'
+		  AND risk.target_port BETWEEN 1 AND 65535
+		ORDER BY risk.id
+		LIMIT $3`, taskID, intentID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	targets := make([]TaskTargetHoneypotProbeTarget, 0)
+	seen := make(map[string]struct{})
+	for rows.Next() {
+		var target TaskTargetHoneypotProbeTarget
+		var assetURL, domain, ip string
+		if err := rows.Scan(&target.RiskID, &target.AssetID, &assetURL, &domain, &ip,
+			&target.Port, &target.Scheme, &target.ApplicationProtocol); err != nil {
+			return nil, err
+		}
+		if target.Scheme != "http" && target.Scheme != "https" && target.Scheme != "tcp" {
+			continue
+		}
+		if parsed, parseErr := url.Parse(strings.TrimSpace(assetURL)); parseErr == nil &&
+			(parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" {
+			target.Host = normalizeHoneypotTargetHost(parsed.Hostname())
+			if target.Scheme == parsed.Scheme {
+				target.TargetURL = assetURL
+			}
+		}
+		if target.Host == "" {
+			target.Host = normalizeHoneypotTargetHost(domain)
+		}
+		if target.Host == "" {
+			target.Host = normalizeHoneypotTargetHost(ip)
+		}
+		if target.Host == "" {
+			continue
+		}
+		key := fmt.Sprintf("%d:%s:%d:%s", target.AssetID, target.Host, target.Port, target.Scheme)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		targets = append(targets, target)
+	}
+	return targets, rows.Err()
+}
+
 // MatchIntentTargetURL resolves a Runner request only to an asset that is both
 // task-local and anchored to the current intent. Ambiguous matches deliberately
 // return false so an automatic stop-loss can never expand to a guessed asset.

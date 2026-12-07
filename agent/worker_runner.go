@@ -76,6 +76,10 @@ type TaskHTTPExecutor interface {
 	ExecuteHTTP(context.Context, WorkerCommandRun, runner.HTTPRequest) (runner.HTTPResponse, error)
 }
 
+type TaskTCPProbeExecutor interface {
+	ExecuteTCPProbe(context.Context, WorkerCommandRun, runner.ProbeRequest) (runner.ProbeResponse, error)
+}
+
 // DedicatedWorkerRunnerHealthChecker verifies that a dedicated Runner remains
 // eligible for 蜜罐识别与规避任务 without exposing its control-plane state.
 type DedicatedWorkerRunnerHealthChecker interface {
@@ -191,6 +195,9 @@ func (r *RemoteWorkerCommandRunner) CloseTaskWithCause(ctx context.Context, task
 }
 
 func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerCommandRun, request runner.HTTPRequest) (runner.HTTPResponse, error) {
+	if run.TargetHoneypotDetectionReporter != nil {
+		request.CaptureHoneypotEvidence = true
+	}
 	response, err := r.client.HTTP(ctx, run.TaskID, run.IntentID, request)
 	if err != nil {
 		return runner.HTTPResponse{}, err
@@ -212,6 +219,9 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 		}
 		signals = []runner.HoneypotSignal{selected}
 	}
+	if len(signals) == 0 && run.TargetHoneypotDetectionReporter != nil {
+		signals = []runner.HoneypotSignal{{Signal: "service_observation", Confidence: "low"}}
+	}
 	for _, signal := range signals {
 		if run.TargetHoneypotDetectionReporter == nil {
 			break
@@ -219,6 +229,9 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 		var evidence runner.HoneypotEvidence
 		if response.HoneypotEvidence != nil {
 			evidence = *response.HoneypotEvidence
+		} else {
+			evidence.Status = response.Status
+			evidence.Body = []byte(response.Body)
 		}
 		requestHeaders := make(map[string]string, len(request.Headers))
 		for name, value := range request.Headers {
@@ -244,6 +257,10 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 	}
 	response.HoneypotEvidence = nil
 	return response, nil
+}
+
+func (r *RemoteWorkerCommandRunner) ExecuteTCPProbe(ctx context.Context, run WorkerCommandRun, request runner.ProbeRequest) (runner.ProbeResponse, error) {
+	return r.client.TCPProbe(ctx, run.TaskID, run.IntentID, request)
 }
 
 func (r *RemoteWorkerCommandRunner) CheckDedicatedRunner(ctx context.Context) error {

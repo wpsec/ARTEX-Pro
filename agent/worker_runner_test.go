@@ -319,6 +319,60 @@ func TestRemoteRunnerReportsBehavioralHTTPHoneypotSignal(t *testing.T) {
 	}
 }
 
+func TestRemoteRunnerReportsUnclassifiedHTTPExchangeForLLMAssessment(t *testing.T) {
+	base := t.TempDir()
+	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := runnerpkg.NewServer(runnerpkg.ServerConfig{PublicKeyPath: filepath.Join(base, "public", "runner.pub"), Workspace: filepath.Join(base, "workspace")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerServer := httptest.NewServer(handler)
+	defer runnerServer.Close()
+	client, err := runnerpkg.NewClient(runnerServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Fixture", "response-header")
+		_, _ = w.Write([]byte("<title>Internal Device Console</title><main>Decoy records for a fictional plant</main>"))
+	}))
+	defer target.Close()
+
+	detections := make(chan TargetHoneypotHTTPDetection, 1)
+	run := WorkerCommandRun{
+		TaskID: 12, IntentID: 34,
+		TargetHoneypotDetectionReporter: func(detection TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error) {
+			detections <- detection
+			return TargetHoneypotReportResult{Status: "suspected"}, nil
+		},
+	}
+	response, err := remote.ExecuteHTTP(context.Background(), run, runnerpkg.HTTPRequest{Method: http.MethodGet, URL: target.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Body == "" || response.HoneypotEvidence != nil {
+		t.Fatalf("worker response was lost or leaked internal evidence: %+v", response)
+	}
+	select {
+	case detection := <-detections:
+		if detection.Signal != "service_observation" || detection.Confidence != "low" ||
+			detection.ResponseStatus != http.StatusOK || !strings.Contains(string(detection.ResponseBody), "fictional plant") ||
+			len(detection.ResponseHeaders["X-Fixture"]) != 1 || detection.ResponseHeaders["X-Fixture"][0] != "response-header" {
+			t.Fatalf("unclassified exchange was not preserved as LLM evidence: %+v", detection)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Runner did not report an unclassified HTTP exchange")
+	}
+}
+
 func TestRemoteRunnerWithholdsHoneypotResponseWhenReportingFails(t *testing.T) {
 	base := t.TempDir()
 	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))

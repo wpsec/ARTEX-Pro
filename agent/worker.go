@@ -3,8 +3,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +21,7 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/intercept"
+	runpkg "github.com/wpsec/ARTEX-local/runner"
 )
 
 // Worker is an LLM work agent (docs §4.4): it claims ONE intent, completes it
@@ -56,6 +59,7 @@ type Worker struct {
 	findingRecorder            FindingRecorder
 	targetHoneypotReporter     TargetHoneypotReporter
 	targetHoneypotHTTPReporter TargetHoneypotHTTPDetectionReporter
+	targetHoneypotTCPReporter  TargetHoneypotTCPDetectionReporter
 	requireFindingEndpoint     bool
 	prov                       llm.Provider
 	model                      string
@@ -183,6 +187,10 @@ func (w *Worker) SetRequireFindingEndpoint(required bool) {
 // classifications and leaves task-asset resolution to the control plane.
 func (w *Worker) SetTargetHoneypotHTTPDetectionReporter(fn TargetHoneypotHTTPDetectionReporter) {
 	w.targetHoneypotHTTPReporter = fn
+}
+
+func (w *Worker) SetTargetHoneypotTCPDetectionReporter(fn TargetHoneypotTCPDetectionReporter) {
+	w.targetHoneypotTCPReporter = fn
 }
 
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
@@ -498,6 +506,64 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	commandRun := WorkerCommandRun{
 		TaskID: taskID, IntentID: intent.ID, WorkingDir: runDir, ProxyAddr: runProxyAddr, ProxyCACert: w.proxyCACert,
 		TargetHoneypotDetectionReporter: w.targetHoneypotHTTPReporter,
+	}
+	if w.targetHoneypotReporter != nil {
+		httpProbe, canProbeHTTP := runner.(TaskHTTPExecutor)
+		tcpProbe, canProbeTCP := runner.(TaskTCPProbeExecutor)
+		if canProbeHTTP || canProbeTCP {
+			tsx.SetTargetHoneypotServiceProbe(func(probeCtx context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+				if target.Scheme == "http" || target.Scheme == "https" {
+					if !canProbeHTTP || target.TargetURL == "" {
+						return nil, errors.New("authorized HTTP Runner is unavailable")
+					}
+					response, err := httpProbe.ExecuteHTTP(probeCtx, commandRun, runpkg.HTTPRequest{
+						Method: http.MethodGet, URL: target.TargetURL, TimeoutMS: 4000,
+					})
+					if err != nil {
+						return nil, err
+					}
+					body := strings.ToValidUTF8(response.Body, "�")
+					runes := []rune(body)
+					truncated := len(runes) > 4096
+					if truncated {
+						body = string(runes[:4096])
+					}
+					return map[string]any{
+						"risk_id": target.RiskID, "asset_id": target.AssetID, "port": target.Port,
+						"scheme": target.Scheme, "http_status": response.Status,
+						"redirect_url": response.RedirectURL, "response_body": body,
+						"response_body_truncated": truncated || response.HoneypotEvidence != nil && response.HoneypotEvidence.BodyTruncated,
+					}, nil
+				}
+				if !canProbeTCP {
+					return nil, errors.New("authorized TCP Runner is unavailable")
+				}
+				response, err := tcpProbe.ExecuteTCPProbe(probeCtx, commandRun, runpkg.ProbeRequest{
+					Host: target.Host, Port: target.Port, ApplicationProtocol: target.ApplicationProtocol,
+					Kind: "auto", TimeoutMS: 3000,
+				})
+				if err != nil {
+					return nil, err
+				}
+				if w.targetHoneypotTCPReporter != nil {
+					_, err := w.targetHoneypotTCPReporter(TargetHoneypotTCPDetection{
+						TaskID: taskID, IntentID: intent.ID, RiskID: target.RiskID,
+						Host: target.Host, Port: target.Port, ApplicationProtocol: target.ApplicationProtocol,
+						ProbeKind: response.Kind, Response: response.Data, Truncated: response.Truncated,
+						ProbeError: response.Error, TLS: response.TLS,
+					})
+					if err != nil {
+						return nil, err
+					}
+				}
+				return map[string]any{
+					"risk_id": target.RiskID, "asset_id": target.AssetID, "host": target.Host,
+					"port": target.Port, "scheme": target.Scheme, "application_protocol": target.ApplicationProtocol,
+					"probe_kind": response.Kind, "response": response.Data, "truncated": response.Truncated,
+					"tls": response.TLS, "error": response.Error,
+				}, nil
+			})
+		}
 	}
 	domainTools := tsx.WorkerTools()
 	if isolationEnabled {

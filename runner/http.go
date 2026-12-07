@@ -27,14 +27,15 @@ type activeHTTPRequest struct{ cancel context.CancelFunc }
 // HTTPRequest is an already-rendered custom HTTP tool request. The capability
 // binds every field that can affect the Runner's network behavior.
 type HTTPRequest struct {
-	Capability       string            `json:"capability"`
-	EgressCapability string            `json:"egress_capability,omitempty"`
-	Method           string            `json:"method"`
-	URL              string            `json:"url"`
-	Headers          map[string]string `json:"headers"`
-	Body             string            `json:"body"`
-	TimeoutMS        int               `json:"timeout_ms"`
-	Proxy            string            `json:"proxy,omitempty"`
+	Capability              string            `json:"capability"`
+	EgressCapability        string            `json:"egress_capability,omitempty"`
+	CaptureHoneypotEvidence bool              `json:"capture_honeypot_evidence,omitempty"`
+	Method                  string            `json:"method"`
+	URL                     string            `json:"url"`
+	Headers                 map[string]string `json:"headers"`
+	Body                    string            `json:"body"`
+	TimeoutMS               int               `json:"timeout_ms"`
+	Proxy                   string            `json:"proxy,omitempty"`
 }
 
 // HTTPResponse returns the same status and body shape as the existing custom
@@ -208,6 +209,8 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	}
 	if len(signals) > 0 {
 		response.HoneypotSignal = &response.HoneypotSignals[0]
+	}
+	if len(signals) > 0 || request.CaptureHoneypotEvidence {
 		response.HoneypotEvidence = &HoneypotEvidence{
 			Status: resp.StatusCode, Headers: resp.Header.Clone(), Body: append([]byte(nil), body...), BodyTruncated: bodyTruncated,
 		}

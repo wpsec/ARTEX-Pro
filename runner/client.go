@@ -216,6 +216,55 @@ func (c *Client) HTTP(ctx context.Context, taskID, intentID int64, request HTTPR
 	return result, nil
 }
 
+// TCPProbe observes one exact task-authorized service through the Sandbox egress tunnel.
+func (c *Client) TCPProbe(ctx context.Context, taskID, intentID int64, request ProbeRequest) (ProbeResponse, error) {
+	if c == nil || c.signer == nil {
+		return ProbeResponse{}, fmt.Errorf("runner client is unavailable")
+	}
+	if intentID <= 0 {
+		return ProbeResponse{}, fmt.Errorf("task and intent ids must be positive")
+	}
+	lifetime := 15 * time.Second
+	if request.TimeoutMS > 0 {
+		lifetime = time.Duration(request.TimeoutMS)*time.Millisecond + 10*time.Second
+	}
+	egress, err := NewEgressRequest(request.Host, request.Port, "https")
+	if err != nil {
+		return ProbeResponse{}, err
+	}
+	request.EgressCapability, err = c.signer.IssueEgress(taskID, intentID, egress, lifetime)
+	if err != nil {
+		return ProbeResponse{}, err
+	}
+	request.Capability, err = c.signer.IssueProbe(taskID, intentID, request, lifetime)
+	if err != nil {
+		return ProbeResponse{}, err
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return ProbeResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+"/v1/probe", bytes.NewReader(body))
+	if err != nil {
+		return ProbeResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return ProbeResponse{}, fmt.Errorf("runner TCP probe request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return ProbeResponse{}, fmt.Errorf("runner rejected TCP probe: status %d", resp.StatusCode)
+	}
+	var result ProbeResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxRunnerHTTPResponsePayload)).Decode(&result); err != nil {
+		return ProbeResponse{}, fmt.Errorf("decode Runner TCP probe response: %w", err)
+	}
+	return result, nil
+}
+
 // Execute issues a one-time command capability and invokes the configured
 // Runner. The timeout is carried in both the capability lifetime and request.
 func (c *Client) Execute(ctx context.Context, taskID, intentID int64, command string, timeoutMS int) (CommandResponse, error) {

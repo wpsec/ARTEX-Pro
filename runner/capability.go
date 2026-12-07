@@ -31,6 +31,7 @@ const (
 	OperationCommand    = "command"
 	OperationFile       = "file"
 	OperationHTTP       = "http"
+	OperationProbe      = "probe"
 	OperationEgress     = "egress"
 	OperationRevokeTask = "revoke_task"
 	OperationCloseTask  = "close_task"
@@ -38,6 +39,7 @@ const (
 	operationCommand    = OperationCommand
 	operationFile       = OperationFile
 	operationHTTP       = OperationHTTP
+	operationProbe      = OperationProbe
 	operationEgress     = OperationEgress
 	operationRevokeTask = OperationRevokeTask
 	operationCloseTask  = OperationCloseTask
@@ -337,7 +339,7 @@ func verifyCapability(public ed25519.PublicKey, raw string, now time.Time) (Capa
 		return Capability{}, fmt.Errorf("runner capability is invalid or expired")
 	}
 	switch claim.Operation {
-	case operationCommand, operationFile, operationHTTP:
+	case operationCommand, operationFile, operationHTTP, operationProbe:
 		// intent=0 is reserved for a task's human-facing main-agent scratch;
 		// positive ids remain isolated worker intent directories.
 		if claim.IntentID < 0 || claim.RequestHash == "" {
@@ -355,6 +357,18 @@ func verifyCapability(public ed25519.PublicKey, raw string, now time.Time) (Capa
 		return Capability{}, fmt.Errorf("runner capability operation is invalid")
 	}
 	return claim, nil
+}
+
+// IssueProbe authorizes one exact, read-only TCP service observation.
+func (s *Signer) IssueProbe(taskID, intentID int64, request ProbeRequest, lifetime time.Duration) (string, error) {
+	if taskID <= 0 || intentID <= 0 {
+		return "", fmt.Errorf("task and intent ids must be positive")
+	}
+	requestHash, err := probeRequestHash(request)
+	if err != nil {
+		return "", err
+	}
+	return s.issue(Capability{TaskID: taskID, IntentID: intentID, Operation: operationProbe, RequestHash: requestHash}, lifetime)
 }
 
 func commandRequestHash(request CommandRequest) (string, error) {
@@ -388,15 +402,17 @@ func fileRequestHash(request FileRequest) (string, error) {
 
 func httpRequestHash(request HTTPRequest) (string, error) {
 	return requestHash(struct {
-		EgressCapability string            `json:"egress_capability"`
-		Method           string            `json:"method"`
-		URL              string            `json:"url"`
-		Headers          map[string]string `json:"headers"`
-		Body             string            `json:"body"`
-		TimeoutMS        int               `json:"timeout_ms"`
-		Proxy            string            `json:"proxy"`
+		EgressCapability        string            `json:"egress_capability"`
+		CaptureHoneypotEvidence bool              `json:"capture_honeypot_evidence"`
+		Method                  string            `json:"method"`
+		URL                     string            `json:"url"`
+		Headers                 map[string]string `json:"headers"`
+		Body                    string            `json:"body"`
+		TimeoutMS               int               `json:"timeout_ms"`
+		Proxy                   string            `json:"proxy"`
 	}{
-		EgressCapability: request.EgressCapability, Method: request.Method, URL: request.URL, Headers: request.Headers,
+		EgressCapability: request.EgressCapability, CaptureHoneypotEvidence: request.CaptureHoneypotEvidence,
+		Method: request.Method, URL: request.URL, Headers: request.Headers,
 		Body: request.Body, TimeoutMS: request.TimeoutMS, Proxy: request.Proxy,
 	})
 }

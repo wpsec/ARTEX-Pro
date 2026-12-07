@@ -135,6 +135,46 @@ func TestSandboxServerForwardsOnlyVerifiedTaskHTTP(t *testing.T) {
 	}
 }
 
+func TestSandboxServerForwardsOnlyVerifiedTaskTCPProbe(t *testing.T) {
+	var forwarded []byte
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/probe" {
+			t.Fatalf("backend path = %q", r.URL.Path)
+		}
+		var err error
+		forwarded, err = readRequestBody(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"banner","data":"K1BPTkcNCg==","is_error":false}`))
+	}))
+	t.Cleanup(backend.Close)
+	resolver := &fakeResolver{endpoint: backend.URL}
+	signer, gateway := newSandboxServer(t, resolver)
+	request := runner.ProbeRequest{
+		EgressCapability: "bound-egress-capability", Host: "service.example.test", Port: 6379,
+		ApplicationProtocol: "redis", Kind: "auto", TimeoutMS: 3000,
+	}
+	capability, err := signer.IssueProbe(42, 9, request, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Capability = capability
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	gateway.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/probe", bytes.NewReader(body)))
+	if recorder.Code != http.StatusOK || !bytes.Contains(recorder.Body.Bytes(), []byte(`"kind":"banner"`)) {
+		t.Fatalf("gateway response=%d %s", recorder.Code, recorder.Body.String())
+	}
+	if !bytes.Equal(forwarded, body) || len(resolver.ensure) != 1 || resolver.ensure[0] != 42 {
+		t.Fatalf("forwarded request mismatch or wrong task runner: forwarded=%q want=%q ensure=%v", forwarded, body, resolver.ensure)
+	}
+}
+
 func TestSandboxGatewayIsCompatibleWithRunnerClient(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/commands" {
