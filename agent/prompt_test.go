@@ -116,3 +116,14 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestPlannerPromptSchedulesUnassessedHoneypotCandidates(t *testing.T) {
+	previous := PromptOverride
+	PromptOverride = nil
+	t.Cleanup(func() { PromptOverride = previous })
+
+	prompt := plannerSystem("目标", "", "", false)
+	if !strings.Contains(prompt, "needs_direct_probe=true") || !strings.Contains(prompt, "不是蜜罐结论") {
+		t.Fatalf("planner prompt does not distinguish unassessed candidates from a verdict: %q", prompt)
+	}
+}

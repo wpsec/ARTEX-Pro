@@ -326,6 +326,76 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 	}
 }
 
+func TestUnassessedServiceCandidateReachesBoundedVerification(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTaskWithOptions("未评估蜜罐候选", "只读核验精确服务端点", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ports := make([]PortService, 18)
+	for index := range ports {
+		ports[index] = PortService{Port: 18080 + index, Service: "http"}
+	}
+	assetID, err := assets.UpsertIP(UpsertIPReq{IP: "192.0.2.10", OpenPorts: ports, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exploration := d.Exploration(task.ExplorationID)
+	intentID, err := exploration.AddIntent(map[string]any{"summary": "核验已发现的服务"}, 5, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRiskIDs := make(map[int64]int, len(ports))
+	for _, port := range ports {
+		candidate, _, err := d.RecordTaskTargetHoneypotCandidate(TaskTargetHoneypotInput{
+			TaskID: task.ID, AssetID: assetID, IntentID: intentID, Port: port.Port, Scheme: "http",
+			Source: "worker", Signal: "service_observation", Confidence: "low",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRiskIDs[candidate.ID] = port.Port
+	}
+	manualRisk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, IntentID: intentID, Port: 18200, Scheme: "http",
+		Source: "operator", Signal: "inconsistent_service", Confidence: "medium",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	candidates, err := exploration.ListSuspectedTargetHoneypots(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 18 {
+		t.Fatalf("unassessed service candidates exposed=%d, want all 18", len(candidates))
+	}
+	for _, candidate := range candidates {
+		port, exists := wantRiskIDs[candidate.RiskID]
+		if !exists || !candidate.NeedsDirectProbe || candidate.LLMAssessment != "" || candidate.RecommendedVerification != "" {
+			t.Fatalf("unassessed service candidate was not exposed for direct verification: %+v", candidate)
+		}
+		allowed, err := exploration.TargetHoneypotVerificationAllowed(candidate.RiskID, assetID)
+		if err != nil || !allowed {
+			t.Fatalf("unassessed service candidate on port %d verification allowed=%v err=%v", port, allowed, err)
+		}
+		endpoint, err := assets.TargetHoneypotVerificationEndpoint(task.ID, candidate.RiskID)
+		if err != nil || endpoint.Host != "192.0.2.10" || endpoint.Port != port || endpoint.Scheme != "http" {
+			t.Fatalf("candidate on port %d was not bound to its exact endpoint: %+v err=%v", port, endpoint, err)
+		}
+	}
+	if allowed, err := exploration.TargetHoneypotVerificationAllowed(manualRisk.ID, assetID); err != nil || allowed {
+		t.Fatalf("unassessed manual report must not enter the service-probe path: allowed=%v err=%v", allowed, err)
+	}
+}
+
 func TestRestoreResolvedTaskTargetHoneypotReturnsToReviewWithoutReenablingRule(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() {

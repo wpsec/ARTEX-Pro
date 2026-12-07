@@ -18,6 +18,7 @@ type TaskTargetHoneypotPlannerCandidate struct {
 	Signal                  string `json:"signal"`
 	Confidence              string `json:"confidence"`
 	LLMAssessment           string `json:"llm_assessment"`
+	NeedsDirectProbe        bool   `json:"needs_direct_probe"`
 	RecommendedVerification string `json:"recommended_verification"`
 	IntentID                *int64 `json:"intent_id,omitempty"`
 	VerificationIntentID    *int64 `json:"verification_intent_id,omitempty"`
@@ -291,19 +292,18 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	rows, err := s.db.Query(`
 	SELECT risk.id, risk.asset_id, risk.target_port, risk.target_scheme,
 	       risk.source, risk.signal, risk.confidence, risk.intent_id,
-	       assessment.assessment, assessment.recommended_verification,
+	       COALESCE(assessment.assessment,''), COALESCE(assessment.recommended_verification,''),
+	       COALESCE(assessment.state,''),
 	       COALESCE(verifier.id,0), COALESCE(verifier.state,''), COALESCE(verifier.attempts,0)
 	FROM task_target_honeypots risk
 	JOIN tasks task ON task.id=risk.task_id
 	 AND task.exploration_id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
-	JOIN LATERAL (
+	LEFT JOIN LATERAL (
 	 SELECT llm.assessment, llm.recommended_verification, llm.state
 	 FROM task_target_honeypot_llm_assessments llm
 	 WHERE llm.task_id=risk.task_id AND llm.risk_id=risk.id
 	 ORDER BY llm.created_at DESC, llm.id DESC LIMIT 1
-	) assessment ON assessment.state IN ('shadow','displayed')
-	  AND assessment.assessment IN ('needs_verification','inconclusive')
-	  AND assessment.recommended_verification <> 'none'
+	) assessment ON true
 	LEFT JOIN LATERAL (
 	 SELECT node.id, node.state, count(*) OVER() AS attempts
 	 FROM exploration_nodes node
@@ -313,6 +313,12 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	) verifier ON true
 	WHERE risk.status='suspected' AND risk.target_port IS NOT NULL
 	  AND risk.target_scheme IN ('http','https','tcp')
+	  AND (
+		(assessment.state IS NULL AND risk.source='worker' AND risk.signal='service_observation' AND risk.confidence='low')
+		OR (assessment.state IN ('shadow','displayed')
+		    AND assessment.assessment IN ('needs_verification','inconclusive')
+		    AND assessment.recommended_verification <> 'none')
+	  )
 	ORDER BY risk.updated_at DESC, risk.id DESC
 	LIMIT $2`, s.expID, limit)
 	if err != nil {
@@ -325,14 +331,17 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 		var candidate TaskTargetHoneypotPlannerCandidate
 		var intentID sql.NullInt64
 		var verifierID int64
+		var assessmentState string
 		if err := rows.Scan(
 			&candidate.RiskID, &candidate.AssetID, &candidate.Port, &candidate.Scheme,
 			&candidate.Source, &candidate.Signal, &candidate.Confidence, &intentID,
 			&candidate.LLMAssessment, &candidate.RecommendedVerification,
+			&assessmentState,
 			&verifierID, &candidate.VerificationIntentState, &candidate.VerificationAttempts,
 		); err != nil {
 			return nil, err
 		}
+		candidate.NeedsDirectProbe = assessmentState == ""
 		if intentID.Valid {
 			candidate.IntentID = &intentID.Int64
 		}
@@ -353,22 +362,25 @@ func (s *ExplorationStore) TargetHoneypotVerificationAllowed(riskID, assetID int
 	var allowed bool
 	err := s.db.QueryRow(`
 	SELECT EXISTS (
-	 SELECT 1
-	 FROM task_target_honeypots risk
-	 JOIN tasks task ON task.id=risk.task_id
-	  AND task.exploration_id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
-	 JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
-	 JOIN LATERAL (
-		 SELECT llm.assessment, llm.recommended_verification, llm.state
-	  FROM task_target_honeypot_llm_assessments llm
-	  WHERE llm.task_id=risk.task_id AND llm.risk_id=risk.id
-	  ORDER BY llm.created_at DESC, llm.id DESC LIMIT 1
-	 ) assessment ON true
-	 WHERE risk.id=$2 AND risk.asset_id=$3 AND risk.status='suspected'
-	   AND risk.target_port IS NOT NULL AND risk.target_scheme IN ('http','https','tcp')
-		   AND assessment.assessment IN ('needs_verification','inconclusive')
-		   AND assessment.recommended_verification <> 'none'
-	   AND assessment.state IN ('shadow','displayed')
+		SELECT 1
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id
+		 AND task.exploration_id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+		LEFT JOIN LATERAL (
+			SELECT llm.assessment, llm.recommended_verification, llm.state
+			FROM task_target_honeypot_llm_assessments llm
+			WHERE llm.task_id=risk.task_id AND llm.risk_id=risk.id
+			ORDER BY llm.created_at DESC, llm.id DESC LIMIT 1
+		) assessment ON true
+		WHERE risk.id=$2 AND risk.asset_id=$3 AND risk.status='suspected'
+		  AND risk.target_port IS NOT NULL AND risk.target_scheme IN ('http','https','tcp')
+		  AND (
+			(assessment.state IS NULL AND risk.source='worker' AND risk.signal='service_observation' AND risk.confidence='low')
+			OR (assessment.assessment IN ('needs_verification','inconclusive')
+			    AND assessment.recommended_verification <> 'none'
+			    AND assessment.state IN ('shadow','displayed'))
+		  )
 	)`, s.expID, riskID, assetID).Scan(&allowed)
 	return allowed, err
 }
@@ -403,17 +415,20 @@ func (s *AssetStore) TargetHoneypotVerificationEndpoint(taskID, riskID int64) (T
 	JOIN tasks task ON task.id=risk.task_id
 	 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 	JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
-	JOIN LATERAL (
-		 SELECT llm.assessment, llm.recommended_verification, llm.state
-	 FROM task_target_honeypot_llm_assessments llm
-	 WHERE llm.task_id=risk.task_id AND llm.risk_id=risk.id
-	 ORDER BY llm.created_at DESC, llm.id DESC LIMIT 1
+	LEFT JOIN LATERAL (
+		SELECT llm.assessment, llm.recommended_verification, llm.state
+		FROM task_target_honeypot_llm_assessments llm
+		WHERE llm.task_id=risk.task_id AND llm.risk_id=risk.id
+		ORDER BY llm.created_at DESC, llm.id DESC LIMIT 1
 	) assessment ON true
 	WHERE task.id=$1 AND risk.id=$2 AND risk.status='suspected'
 	  AND risk.target_port IS NOT NULL AND risk.target_scheme IN ('http','https','tcp')
-		  AND assessment.assessment IN ('needs_verification','inconclusive')
-		  AND assessment.recommended_verification <> 'none'
-	  AND assessment.state IN ('shadow','displayed')`, taskID, riskID).
+	  AND (
+		(assessment.state IS NULL AND risk.source='worker' AND risk.signal='service_observation' AND risk.confidence='low')
+		OR (assessment.assessment IN ('needs_verification','inconclusive')
+		    AND assessment.recommended_verification <> 'none'
+		    AND assessment.state IN ('shadow','displayed'))
+	  )`, taskID, riskID).
 		Scan(&assetID, &endpoint.Port, &endpoint.Scheme)
 	if err != nil {
 		return TaskTargetHoneypotVerificationEndpoint{}, fmt.Errorf("suspected endpoint is no longer available: %w", err)

@@ -20,7 +20,7 @@ HTTP/HTTPS 工具使用既定 HTTP 代理并保留流量记录；非 HTTP TCP �
 const targetHoneypotPlannerGuidance = `【Planner 蜜罐线索交接】
 复核已完成 Worker 的轨迹和输出。若其中有具体资产、服务端口、协议及可观察到的诱饵交互、协议语义矛盾、跨请求状态矛盾、明确反制行为或服务自述与实际行为不一致，必须调用 report_target_honeypot_signal，把结论交给目标蜜罐 LLM 裁定。intent_id 必须是产生该观察的已完成 Worker 意图，asset_id 必须是该意图锚定的资产；端口和协议必须来自实际观察。产品名、横幅、登录页外观、WAF、限流、普通错误页或服务不完整本身不是确认依据。调用时必须填写 analysis_summary：用简短中文概括已完成事实、最强蜜罐解释、最强正常服务解释和待核实点；不要提交内部推理或原始目标内容。Planner 只能使用 low 或 medium 置信度，不能凭自身结论直接隔离。控制面会将该精确资产锚定且由已结束 Worker 意图产出的事实摘要、细节和证据摘录一并交给 LLM；仍须等待 Runner 对同一端点的直接响应后才能自动裁定。
 
-上报结果为 suspected 且包含 risk_id 时，若没有同一端点的待执行验证意图，必须新增一条只读核验意图，asset_ids 只含该 asset_id，summary 写明精确端点和需比较的正反证据；Runner 会在执行前探测当前意图锚定的服务，并把 HTTP/TCP/TLS 证据送入目标蜜罐 LLM。已返回 avoided 或 isolated 的端点不得再次访问。正常解释成立、证据不足、探测失败与确认蜜罐必须分别处理，不能把“未证实”当成“正常”或“蜜罐”。`
+graph_overview 的 suspected_target_honeypots 也可能包含 needs_direct_probe=true 的低置信度服务候选。这表示当前还没有 LLM 评估记录：必须按同样的精确端点范围新增一次只读核验意图，不能把它当作蜜罐结论。对已有 LLM 评估的记录，只处理 needs_verification 或 inconclusive 且建议了进一步核验的候选。两类候选都仅在 verification_attempts=0 且没有 verification_intent_id 时派发；每轮最多新增一条蜜罐核验意图，使用 add_intent 的 target_honeypot_risk_id，并把 asset_ids 限定为该记录唯一的 asset_id；summary 写明 scheme、端口、精确主机和需要比较的正反证据。Runner 会在执行前通过任务签名出口对同一端点做只读探测，并把 HTTP/TCP/TLS 证据送入目标蜜罐 LLM。已返回 avoided 或 isolated 的端点不得再次访问。正常解释成立、证据不足、探测失败与确认蜜罐必须分别处理，不能把“未证实”当成“正常”或“蜜罐”。`
 
 // TargetHoneypotSignal carries fixed labels and a bounded Planner hypothesis;
 // raw target evidence stays in its existing task evidence records.

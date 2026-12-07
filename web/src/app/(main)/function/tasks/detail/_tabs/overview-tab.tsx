@@ -537,6 +537,7 @@ function TaskTargetHoneypotsCard({
   onPageChange,
   onSearch,
   onViewChange,
+  onRefresh,
 }: {
   taskId: string;
   risks: TaskTargetHoneypot[];
@@ -549,6 +550,7 @@ function TaskTargetHoneypotsCard({
   onPageChange: (page: number) => void;
   onSearch: (search: string) => void;
   onViewChange: (showHandled: boolean) => void;
+  onRefresh: () => Promise<void>;
 }) {
   const [currentRisks, setCurrentRisks] = React.useState(risks);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
@@ -600,14 +602,12 @@ function TaskTargetHoneypotsCard({
       applyRisk({
         ...result.risk,
         asset_label: isolateRisk.asset_label,
-        llm_assessment: isolateRisk.llm_assessment
-          ? { ...isolateRisk.llm_assessment, state: "accepted" }
-          : undefined,
+        llm_assessment: isolateRisk.llm_assessment ? { ...isolateRisk.llm_assessment, state: "accepted" } : undefined,
       });
-      onViewChange(true);
+      await onRefresh();
       toast.success(
         `已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}；` +
-          "已切换到“已处置记录”，可立即撤销隔离",
+          "已从当前线索移入“已处置记录”，可在那里撤销隔离",
       );
       setIsolateRisk(null);
     } catch (reason) {
@@ -626,18 +626,18 @@ function TaskTargetHoneypotsCard({
         asset_label: risk.asset_label,
         llm_assessment: risk.llm_assessment ? { ...risk.llm_assessment, state: "rejected" } : undefined,
       });
-      onViewChange(true);
+      await onRefresh();
       if (risk.port == null || risk.scheme === "unknown") {
         toast.success("已关闭这条历史范围规则；可在“已处置记录”中恢复复核");
       } else if (risk.status === "suspected") {
         toast.success(
           `已将 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 标记为非蜜罐线索；` +
-            "可在“已处置记录”中恢复复核",
+            "已从当前线索移入“已处置记录”，可在那里恢复复核",
         );
       } else {
         toast.success(
           `已解除 ${risk.asset_label ?? "目标服务"} · ${risk.port}/${risk.scheme} 的规避；` +
-            "可在“已处置记录”中恢复复核",
+            "已从当前线索移入“已处置记录”，可在那里恢复复核",
         );
       }
       setResolveRisk(null);
@@ -1139,20 +1139,25 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
 
-  const refreshTargetHoneypots = React.useCallback(async () => {
-    try {
-      const response = await api.taskTargetHoneypots(taskId, {
-        page: targetHoneypotsPage,
-        search: targetHoneypotsSearch,
-        handled: targetHoneypotsHandled,
-      });
-      setTargetHoneypots(response.items);
-      setTargetHoneypotsTotal(response.total);
-      setTargetHoneypotsAllTotal(response.allTotal);
-    } catch (reason) {
-      toast.error(`蜜罐记录已更新，但列表刷新失败：${String((reason as Error)?.message ?? reason)}`);
-    }
-  }, [taskId, targetHoneypotsPage, targetHoneypotsSearch, targetHoneypotsHandled]);
+  const refreshTargetHoneypots = React.useCallback(
+    async (resetPage = false) => {
+      try {
+        const page = resetPage ? 0 : targetHoneypotsPage;
+        if (resetPage && targetHoneypotsPage !== 0) setTargetHoneypotsPage(0);
+        const response = await api.taskTargetHoneypots(taskId, {
+          page,
+          search: targetHoneypotsSearch,
+          handled: targetHoneypotsHandled,
+        });
+        setTargetHoneypots(response.items);
+        setTargetHoneypotsTotal(response.total);
+        setTargetHoneypotsAllTotal(response.allTotal);
+      } catch (reason) {
+        toast.error(`蜜罐记录已更新，但列表刷新失败：${String((reason as Error)?.message ?? reason)}`);
+      }
+    },
+    [taskId, targetHoneypotsPage, targetHoneypotsSearch, targetHoneypotsHandled],
+  );
 
   const loadTokens = React.useCallback(async () => {
     try {
@@ -1531,6 +1536,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             setTargetHoneypots([]);
             setTargetHoneypotsTotal(0);
           }}
+          onRefresh={() => refreshTargetHoneypots(true)}
           onSearch={(search) => {
             setTargetHoneypotsSearch(search);
             setTargetHoneypotsPage(0);

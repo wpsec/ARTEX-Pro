@@ -157,6 +157,8 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargets(taskID, intentID int64, 
 		WHERE task.id=$1 AND task.deleted_at IS NULL
 		  AND task.anti_honeypot_enabled AND risk.status='suspected' AND risk.signal='service_observation'
 		  AND risk.target_port BETWEEN 1 AND 65535
+		  AND (intent.payload->>'target_honeypot_risk_id' IS NULL
+		       OR intent.payload->>'target_honeypot_risk_id'=risk.id::text)
 		ORDER BY risk.id
 		LIMIT $3`, taskID, intentID, limit)
 	if err != nil {
