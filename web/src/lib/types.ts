@@ -89,6 +89,7 @@ export interface TaskTargetHoneypotLLMAssessment {
   supporting_signal_ids: string[];
   counter_signal_ids: string[];
   recommended_verification?: "none" | "independent_request" | "cross_service_comparison";
+  adversarial_analysis?: string;
   reason_code?:
     | "fixed_signals_support_suspicion"
     | "fixed_signals_inconclusive"

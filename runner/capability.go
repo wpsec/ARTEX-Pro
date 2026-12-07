@@ -404,6 +404,7 @@ func httpRequestHash(request HTTPRequest) (string, error) {
 	return requestHash(struct {
 		EgressCapability        string            `json:"egress_capability"`
 		CaptureHoneypotEvidence bool              `json:"capture_honeypot_evidence"`
+		AllowInvalidTLSCert     bool              `json:"allow_invalid_tls_cert"`
 		Method                  string            `json:"method"`
 		URL                     string            `json:"url"`
 		Headers                 map[string]string `json:"headers"`
@@ -412,7 +413,8 @@ func httpRequestHash(request HTTPRequest) (string, error) {
 		Proxy                   string            `json:"proxy"`
 	}{
 		EgressCapability: request.EgressCapability, CaptureHoneypotEvidence: request.CaptureHoneypotEvidence,
-		Method: request.Method, URL: request.URL, Headers: request.Headers,
+		AllowInvalidTLSCert: request.AllowInvalidTLSCert,
+		Method:              request.Method, URL: request.URL, Headers: request.Headers,
 		Body: request.Body, TimeoutMS: request.TimeoutMS, Proxy: request.Proxy,
 	})
 }

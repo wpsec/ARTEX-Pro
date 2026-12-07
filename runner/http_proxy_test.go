@@ -2,6 +2,10 @@ package runner
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -65,5 +69,79 @@ func TestRunnerOnlyForwardsEgressCapabilityToConfiguredSandboxProxy(t *testing.T
 				t.Fatalf("proxy egress capability = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestRunnerHTTPSProbeReadsSelfSignedServiceThroughSignedEgress(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "<title>local service</title>")
+	}))
+	target.Config.ErrorLog = log.New(io.Discard, "", 0)
+	t.Cleanup(target.Close)
+
+	egressCapability := "signed-egress-capability"
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			t.Errorf("proxy method=%q, want CONNECT", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if got := r.Header.Get(EgressCapabilityHeader); got != egressCapability {
+			t.Errorf("proxy egress capability=%q, want signed value", got)
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("proxy response writer does not support CONNECT")
+			return
+		}
+		clientConn, buffered, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack CONNECT: %v", err)
+			return
+		}
+		upstream, err := net.Dial("tcp", r.Host)
+		if err != nil {
+			_ = clientConn.Close()
+			t.Errorf("dial local TLS service: %v", err)
+			return
+		}
+		if _, err := fmt.Fprint(buffered, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			_ = clientConn.Close()
+			_ = upstream.Close()
+			t.Errorf("write CONNECT response: %v", err)
+			return
+		}
+		if err := buffered.Flush(); err != nil {
+			_ = clientConn.Close()
+			_ = upstream.Close()
+			t.Errorf("flush CONNECT response: %v", err)
+			return
+		}
+		go func() {
+			_, _ = io.Copy(upstream, clientConn)
+			_ = upstream.Close()
+		}()
+		go func() {
+			_, _ = io.Copy(clientConn, upstream)
+			_ = clientConn.Close()
+			_ = upstream.Close()
+		}()
+	}))
+	t.Cleanup(proxy.Close)
+
+	server := &Server{proxyAddr: proxy.URL, egressCapabilityProxy: true}
+	request := HTTPRequest{
+		Method: http.MethodGet, URL: target.URL + "/", EgressCapability: egressCapability,
+		CaptureHoneypotEvidence: true,
+	}
+	verifiedResponse := server.runHTTP(context.Background(), request)
+	if !verifiedResponse.IsError {
+		t.Fatalf("self-signed target unexpectedly passed normal certificate verification: %+v", verifiedResponse)
+	}
+	request.AllowInvalidTLSCert = true
+	response := server.runHTTP(context.Background(), request)
+	if response.IsError || response.Status != http.StatusOK || response.HoneypotEvidence == nil ||
+		string(response.HoneypotEvidence.Body) != "<title>local service</title>" {
+		t.Fatalf("signed self-signed HTTPS observation response=%+v", response)
 	}
 }

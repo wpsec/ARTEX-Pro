@@ -489,3 +489,145 @@ func TestRecordTaskTargetHoneypotCandidateIsIdempotentAndNotCorroboratingEvidenc
 		t.Fatal("asset inventory must not count as an independent behavioral signal")
 	}
 }
+
+func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("多协议蜜罐覆盖", "覆盖所有锚定的开放服务", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := uint64(time.Now().UnixNano())
+	ip := fmt.Sprintf("198.18.%d.%d", byte(now>>8), byte(now))
+	unanchoredIP := fmt.Sprintf("203.0.113.%d", byte(now%240+1))
+	var disabledTaskID int64
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if disabledTaskID > 0 {
+			if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, disabledTaskID); err != nil {
+				t.Errorf("delete disabled fixture task: %v", err)
+			}
+		}
+		for _, address := range []string{ip, unanchoredIP} {
+			if _, err := d.Exec(`DELETE FROM assets WHERE ip=$1`, address); err != nil {
+				t.Errorf("delete fixture asset %s: %v", address, err)
+			}
+		}
+	})
+
+	ports := []PortService{
+		{Port: 22, Service: "ssh"}, {Port: 80, Service: "http"}, {Port: 443, Service: "tcp"},
+		{Port: 4433, Service: "https"}, {Port: 4434, Service: "https"}, {Port: 6379, Service: "redis"},
+		{Port: 7879, Service: "http"}, {Port: 8080, Service: "http"}, {Port: 8081, Service: "http"},
+		{Port: 9000, Service: "http"}, {Port: 9200, Service: "http"}, {Port: 18001, Service: "tcp"},
+		{Port: 18002, Service: "http"}, {Port: 18003, Service: "http"}, {Port: 18004, Service: "http"},
+		{Port: 18005, Service: "http"}, {Port: 18006, Service: "http"}, {Port: 18080, Service: "tcp"},
+		{Port: 62311, Service: "tcp"},
+	}
+	assetID, err := assets.UpsertIP(UpsertIPReq{IP: ip, OpenPorts: ports, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.UpsertIP(UpsertIPReq{
+		IP: unanchoredIP, OpenPorts: []PortService{{Port: 65000, Service: "tcp"}}, TaskID: task.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "探测锚定资产的服务"}, 5, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatalf("create anchored intent: %v", err)
+	}
+	legacyRisk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 6379, Scheme: "tcp",
+		Source: "detector", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatalf("create pre-existing detector candidate: %v", err)
+	}
+
+	created, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
+	if err != nil || created != len(ports)-1 {
+		t.Fatalf("candidate backfill created=%d, err=%v; want %d", created, err, len(ports)-1)
+	}
+	created, err = assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
+	if err != nil || created != 0 {
+		t.Fatalf("repeated candidate backfill created=%d, err=%v; want 0", created, err)
+	}
+
+	targets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != len(ports) {
+		t.Fatalf("anchored probe targets=%d, want all %d open ports", len(targets), len(ports))
+	}
+	want := map[int]struct {
+		scheme string
+		proto  string
+	}{
+		22: {scheme: "tcp", proto: "ssh"}, 80: {scheme: "http"}, 443: {scheme: "tcp"},
+		4433: {scheme: "https"}, 4434: {scheme: "https"}, 6379: {scheme: "tcp", proto: "redis"},
+		7879: {scheme: "http"}, 8080: {scheme: "http"}, 8081: {scheme: "http"},
+		9000: {scheme: "http"}, 9200: {scheme: "http"}, 18001: {scheme: "tcp"},
+		18002: {scheme: "http"}, 18003: {scheme: "http"}, 18004: {scheme: "http"},
+		18005: {scheme: "http"}, 18006: {scheme: "http"}, 18080: {scheme: "tcp"}, 62311: {scheme: "tcp"},
+	}
+	for _, target := range targets {
+		expected, ok := want[target.Port]
+		if !ok {
+			t.Errorf("unexpected unanchored or unknown target port %d", target.Port)
+			continue
+		}
+		delete(want, target.Port)
+		if target.Host != ip || target.Scheme != expected.scheme || target.ApplicationProtocol != expected.proto {
+			t.Errorf("port %d target=(host=%q, scheme=%q, protocol=%q), want (%q, %q, %q)",
+				target.Port, target.Host, target.Scheme, target.ApplicationProtocol, ip, expected.scheme, expected.proto)
+		}
+		if expected.scheme == "http" || expected.scheme == "https" {
+			wantURL := fmt.Sprintf("%s://%s:%d/", expected.scheme, ip, target.Port)
+			if target.TargetURL != wantURL {
+				t.Errorf("port %d TargetURL=%q, want %q", target.Port, target.TargetURL, wantURL)
+			}
+		} else if target.TargetURL != "" {
+			t.Errorf("TCP port %d unexpectedly has TargetURL %q", target.Port, target.TargetURL)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("open ports missing probe candidates: %v", want)
+	}
+	updatedLegacy, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, legacyRisk.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedLegacy.Source != "detector" || updatedLegacy.Signal != "service_observation" ||
+		updatedLegacy.ApplicationProtocol != "redis" || updatedLegacy.IntentID == nil || *updatedLegacy.IntentID != intentID {
+		t.Fatalf("existing candidate metadata was not safely completed: %+v", updatedLegacy)
+	}
+
+	disabledTask, err := d.CreateTaskWithOptions("蜜罐识别关闭", "不生成服务候选", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledTaskID = disabledTask.ID
+	if _, err := assets.UpsertIP(UpsertIPReq{IP: ip, OpenPorts: ports, TaskID: disabledTask.ID}); err != nil {
+		t.Fatal(err)
+	}
+	disabledIntentID, err := d.Exploration(disabledTask.ExplorationID).AddIntent(map[string]any{"summary": "policy off"}, 5, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatalf("create policy-disabled intent: %v", err)
+	}
+	disabledCreated, err := assets.EnsureTaskTargetHoneypotProbeCandidates(disabledTask.ID, disabledIntentID)
+	if err != nil || disabledCreated != 0 {
+		t.Fatalf("policy-disabled backfill created=%d, err=%v; want 0", disabledCreated, err)
+	}
+	disabledTargets, err := assets.ListTaskTargetHoneypotProbeTargets(disabledTask.ID, disabledIntentID, 64)
+	if err != nil || len(disabledTargets) != 0 {
+		t.Fatalf("policy-disabled probe targets=%d, err=%v; want 0", len(disabledTargets), err)
+	}
+}

@@ -81,6 +81,65 @@ func TestTargetHoneypotReportResultReflectsControlPlaneOutcome(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotTCPHTTPFallbackMustMatchAnchoredEndpoint(t *testing.T) {
+	target := db.TaskTargetHoneypotProbeTarget{Host: "192.0.2.10", Port: 8088}
+	valid := agent.TargetHoneypotTCPDetection{
+		HTTPProbeAttempted: true,
+		HTTPURL:            "http://192.0.2.10:8088/", HTTPMethod: "GET", HTTPStatus: 200,
+		HTTPHeaders: map[string][]string{"Content-Type": {"text/html"}}, HTTPBody: []byte("fixture"),
+	}
+	if err := validateTargetHoneypotTCPHTTPExchange(valid, target); err != nil {
+		t.Fatalf("valid same-endpoint exchange was rejected: %v", err)
+	}
+	fixedSignal := valid
+	fixedSignal.HTTPDetectionSignal = "interaction_trap"
+	fixedSignal.HTTPDetectionConfidence = "high"
+	if err := validateTargetHoneypotTCPHTTPExchange(fixedSignal, target); err != nil {
+		t.Fatalf("fixed Runner signal with same-endpoint exchange was rejected: %v", err)
+	}
+	tlsEvidence := valid
+	tlsEvidence.HTTPURL = "https://192.0.2.10:8088/"
+	tlsEvidence.HTTPAllowInvalidTLSCert = true
+	if err := validateTargetHoneypotTCPHTTPExchange(tlsEvidence, target); err != nil {
+		t.Fatalf("valid same-endpoint HTTPS exchange was rejected: %v", err)
+	}
+	if err := validateTargetHoneypotTCPHTTPExchange(agent.TargetHoneypotTCPDetection{}, target); err != nil {
+		t.Fatalf("TCP-only evidence should remain valid: %v", err)
+	}
+	for name, mutate := range map[string]func(*agent.TargetHoneypotTCPDetection){
+		"different host":  func(detection *agent.TargetHoneypotTCPDetection) { detection.HTTPURL = "http://192.0.2.11:8088/" },
+		"different port":  func(detection *agent.TargetHoneypotTCPDetection) { detection.HTTPURL = "http://192.0.2.10:8089/" },
+		"path expansion":  func(detection *agent.TargetHoneypotTCPDetection) { detection.HTTPURL = "http://192.0.2.10:8088/admin" },
+		"query expansion": func(detection *agent.TargetHoneypotTCPDetection) { detection.HTTPURL = "http://192.0.2.10:8088/?x=1" },
+		"non GET request": func(detection *agent.TargetHoneypotTCPDetection) { detection.HTTPMethod = "POST" },
+		"partial context": func(detection *agent.TargetHoneypotTCPDetection) { detection.HTTPURL = "" },
+		"unbound TLS certificate policy": func(detection *agent.TargetHoneypotTCPDetection) {
+			detection.HTTPProbeAttempted = false
+			detection.HTTPAllowInvalidTLSCert = true
+		},
+		"TLS policy on plaintext HTTP": func(detection *agent.TargetHoneypotTCPDetection) {
+			detection.HTTPAllowInvalidTLSCert = true
+		},
+		"fixed signal without exchange": func(detection *agent.TargetHoneypotTCPDetection) {
+			detection.HTTPURL = ""
+			detection.HTTPMethod = ""
+			detection.HTTPStatus = 0
+			detection.HTTPHeaders = nil
+			detection.HTTPBody = nil
+			detection.HTTPDetectionSignal = "interaction_trap"
+			detection.HTTPDetectionConfidence = "high"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			detection := valid
+			mutate(&detection)
+			if err := validateTargetHoneypotTCPHTTPExchange(detection, target); err == nil {
+				t.Fatal("mismatched or incomplete HTTP evidence was accepted")
+			}
+		})
+	}
+}
+
 func TestTargetHoneypotReporterAvoidsMediumConfidenceEndpoint(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

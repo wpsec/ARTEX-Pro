@@ -349,6 +349,9 @@ func TestRemoteRunnerReportsUnclassifiedHTTPExchangeForLLMAssessment(t *testing.
 	detections := make(chan TargetHoneypotHTTPDetection, 1)
 	run := WorkerCommandRun{
 		TaskID: 12, IntentID: 34,
+		TargetHoneypotTCPProbe: &runnerpkg.ProbeResponse{
+			Kind: "banner", Data: []byte("SSH-2.0-fixture"),
+		},
 		TargetHoneypotDetectionReporter: func(detection TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error) {
 			detections <- detection
 			return TargetHoneypotReportResult{Status: "suspected"}, nil
@@ -364,12 +367,24 @@ func TestRemoteRunnerReportsUnclassifiedHTTPExchangeForLLMAssessment(t *testing.
 	select {
 	case detection := <-detections:
 		if detection.Signal != "service_observation" || detection.Confidence != "low" ||
+			!detection.HTTPProbeAttempted || detection.HTTPProbeFailed ||
 			detection.ResponseStatus != http.StatusOK || !strings.Contains(string(detection.ResponseBody), "fictional plant") ||
-			len(detection.ResponseHeaders["X-Fixture"]) != 1 || detection.ResponseHeaders["X-Fixture"][0] != "response-header" {
+			len(detection.ResponseHeaders["X-Fixture"]) != 1 || detection.ResponseHeaders["X-Fixture"][0] != "response-header" ||
+			detection.TCPProbe == nil || detection.TCPProbe.Kind != "banner" || string(detection.TCPProbe.Data) != "SSH-2.0-fixture" {
 			t.Fatalf("unclassified exchange was not preserved as LLM evidence: %+v", detection)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Runner did not report an unclassified HTTP exchange")
+	}
+	observed, err := remote.ExecuteHTTP(context.Background(), WorkerCommandRun{TaskID: 12, IntentID: 34}, runnerpkg.HTTPRequest{
+		Method: http.MethodGet, URL: target.URL, CaptureHoneypotEvidence: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observed.HoneypotEvidence == nil || observed.HoneypotEvidence.Status != http.StatusOK ||
+		!strings.Contains(string(observed.HoneypotEvidence.Body), "fictional plant") || len(observed.HoneypotEvidence.Headers["X-Fixture"]) != 1 {
+		t.Fatalf("explicitly requested Runner evidence was not returned to the control plane: %+v", observed.HoneypotEvidence)
 	}
 }
 

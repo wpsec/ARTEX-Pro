@@ -30,6 +30,7 @@ type HTTPRequest struct {
 	Capability              string            `json:"capability"`
 	EgressCapability        string            `json:"egress_capability,omitempty"`
 	CaptureHoneypotEvidence bool              `json:"capture_honeypot_evidence,omitempty"`
+	AllowInvalidTLSCert     bool              `json:"allow_invalid_tls_cert,omitempty"`
 	Method                  string            `json:"method"`
 	URL                     string            `json:"url"`
 	Headers                 map[string]string `json:"headers"`
@@ -75,6 +76,10 @@ func (s *Server) httpRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	requestHash, err := httpRequestHash(request)
 	if err != nil || !capabilityBindsRequest(claim, requestHash) {
+		httpError(w, "invalid HTTP capability", http.StatusUnauthorized)
+		return
+	}
+	if request.AllowInvalidTLSCert && (claim.IntentID <= 0 || !isReadOnlyHTTPSProbe(request)) {
 		httpError(w, "invalid HTTP capability", http.StatusUnauthorized)
 		return
 	}
@@ -129,6 +134,22 @@ func writeHTTPResponse(w http.ResponseWriter, response HTTPResponse) {
 	_ = json.NewEncoder(w).Encode(response)
 }
 
+func isReadOnlyHTTPSProbe(request HTTPRequest) bool {
+	target, err := url.Parse(strings.TrimSpace(request.URL))
+	if err != nil || target.Scheme != "https" || target.Host == "" || target.User != nil || target.Path != "/" ||
+		target.RawQuery != "" || target.Fragment != "" || strings.ToUpper(strings.TrimSpace(request.Method)) != http.MethodGet ||
+		request.Body != "" || !request.CaptureHoneypotEvidence || strings.TrimSpace(request.EgressCapability) == "" ||
+		strings.TrimSpace(request.Proxy) != "" {
+		return false
+	}
+	for name := range request.Headers {
+		if !strings.EqualFold(strings.TrimSpace(name), "Accept") {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse {
 	method := strings.ToUpper(strings.TrimSpace(request.Method))
 	if method == "" {
@@ -170,6 +191,21 @@ func (s *Server) runHTTP(ctx context.Context, request HTTPRequest) HTTPResponse 
 	transport, err := runnerHTTPTransport(proxyAddr, proxyCA, egressCapability)
 	if err != nil {
 		return HTTPResponse{IsError: true, Error: "Runner HTTP 代理不可用"}
+	}
+	if request.AllowInvalidTLSCert {
+		proxyURL, proxyErr := url.Parse(proxyAddr)
+		if !isReadOnlyHTTPSProbe(request) || proxyErr != nil ||
+			proxyURL.Scheme != "http" || proxyCA != "" || egressCapability == "" {
+			return HTTPResponse{IsError: true, Error: "HTTPS 蜜罐试探证书策略不可用"}
+		}
+		// The signed task probe needs page evidence from self-signed services; the
+		// separately captured TLS metadata remains available to the LLM as untrusted evidence.
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		} else {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		}
+		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
 	if proxyCA != "" {
 		// TLS omits SNI for IP literals, while the recording proxy needs SNI to

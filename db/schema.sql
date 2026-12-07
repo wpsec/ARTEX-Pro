@@ -1632,6 +1632,7 @@ CREATE TABLE IF NOT EXISTS task_target_honeypot_llm_assessments (
     counter_signal_ids       JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(counter_signal_ids)='array'),
     recommended_verification TEXT NOT NULL DEFAULT '' CHECK (recommended_verification IN ('','none','independent_request','cross_service_comparison')),
     reason_code              TEXT NOT NULL DEFAULT '' CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','normal_behavior_explained','evidence_inconclusive')),
+    adversarial_analysis     TEXT NOT NULL DEFAULT '' CHECK (char_length(adversarial_analysis) <= 1000),
     summary_hash             TEXT NOT NULL CHECK (summary_hash ~ '^[0-9a-f]{64}$'),
     rule_version             TEXT NOT NULL,
     prompt_version           TEXT NOT NULL,
@@ -1670,6 +1671,13 @@ ALTER TABLE task_target_honeypot_llm_assessments
     ADD COLUMN IF NOT EXISTS assessment_input TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE task_target_honeypot_llm_assessments
     ALTER COLUMN assessment_input TYPE TEXT USING assessment_input::text;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD COLUMN IF NOT EXISTS adversarial_analysis TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypot_llm_assessments
+    DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_adversarial_analysis_check;
+ALTER TABLE task_target_honeypot_llm_assessments
+    ADD CONSTRAINT task_target_honeypot_llm_assessments_adversarial_analysis_check
+    CHECK (char_length(adversarial_analysis) <= 1000);
 ALTER TABLE task_target_honeypot_llm_assessments
     ADD CONSTRAINT task_target_honeypot_llm_assessments_assessment_input_check
     CHECK (jsonb_typeof(assessment_input::jsonb)='object');

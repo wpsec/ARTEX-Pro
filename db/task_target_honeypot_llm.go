@@ -30,6 +30,7 @@ type TaskTargetHoneypotLLMAssessment struct {
 	CounterSignalIDs        []string  `json:"counter_signal_ids"`
 	RecommendedVerification string    `json:"recommended_verification,omitempty"`
 	ReasonCode              string    `json:"reason_code,omitempty"`
+	AdversarialAnalysis     string    `json:"adversarial_analysis,omitempty"`
 	SummaryHash             string    `json:"summary_hash"`
 	RuleVersion             string    `json:"rule_version"`
 	PromptVersion           string    `json:"prompt_version"`
@@ -57,13 +58,14 @@ type TaskTargetHoneypotLLMAssessmentResult struct {
 	CounterSignalIDs        []string
 	RecommendedVerification string
 	ReasonCode              string
+	AdversarialAnalysis     string
 	ModelID                 string
 	LatencyMS               int
 }
 
 const taskTargetHoneypotLLMAssessmentCols = `id, risk_id, task_id,
 COALESCE(assessment,''), COALESCE(confidence,''), supporting_signal_ids, counter_signal_ids,
-COALESCE(recommended_verification,''), COALESCE(reason_code,''), summary_hash, rule_version,
+	COALESCE(recommended_verification,''), COALESCE(reason_code,''), COALESCE(adversarial_analysis,''), summary_hash, rule_version,
 prompt_version, COALESCE(model_id,''), state, COALESCE(latency_ms,0), COALESCE(failure_class,''),
 created_at, updated_at`
 
@@ -73,7 +75,7 @@ func scanTaskTargetHoneypotLLMAssessment(row interface{ Scan(...any) error }) (*
 	if err := row.Scan(
 		&assessment.ID, &assessment.RiskID, &assessment.TaskID,
 		&assessment.Assessment, &assessment.Confidence, &supporting, &counter,
-		&assessment.RecommendedVerification, &assessment.ReasonCode, &assessment.SummaryHash,
+		&assessment.RecommendedVerification, &assessment.ReasonCode, &assessment.AdversarialAnalysis, &assessment.SummaryHash,
 		&assessment.RuleVersion, &assessment.PromptVersion, &assessment.ModelID, &assessment.State,
 		&assessment.LatencyMS, &assessment.FailureClass, &assessment.CreatedAt, &assessment.UpdatedAt,
 	); err != nil {
@@ -207,7 +209,7 @@ func normalizeTaskTargetHoneypotLLMAssessmentResult(result TaskTargetHoneypotLLM
 	if result.Assessment != "needs_verification" && result.Assessment != "inconclusive" && result.RecommendedVerification != "none" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: non-verification assessment cannot request verification", ErrTaskTargetHoneypotInvalid)
 	}
-	if result.LatencyMS < 0 || result.LatencyMS > 120000 || len(result.ModelID) > 256 {
+	if result.LatencyMS < 0 || result.LatencyMS > 120000 || len(result.ModelID) > 256 || len([]rune(result.AdversarialAnalysis)) > 1000 {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: invalid LLM assessment metadata", ErrTaskTargetHoneypotInvalid)
 	}
 	if _, err := marshalTaskTargetHoneypotLLMSignalIDs(result.SupportingSignalIDs); err != nil {
@@ -253,13 +255,13 @@ func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTarget
 	defer tx.Rollback() //nolint:errcheck
 	assessment, err := scanTaskTargetHoneypotLLMAssessment(tx.QueryRow(`
 		UPDATE task_target_honeypot_llm_assessments
-		SET assessment=$2, confidence=$3, supporting_signal_ids=$4::jsonb, counter_signal_ids=$5::jsonb,
-			recommended_verification=$6, reason_code=$7, model_id=$8, latency_ms=$9,
+			SET assessment=$2, confidence=$3, supporting_signal_ids=$4::jsonb, counter_signal_ids=$5::jsonb,
+				recommended_verification=$6, reason_code=$7, adversarial_analysis=$8, model_id=$9, latency_ms=$10,
 			failure_class='', state='displayed'
 		WHERE id=$1 AND state='shadow'
 		RETURNING `+taskTargetHoneypotLLMAssessmentCols,
 		id, result.Assessment, result.Confidence, string(supporting), string(counter),
-		result.RecommendedVerification, result.ReasonCode, result.ModelID, result.LatencyMS))
+		result.RecommendedVerification, result.ReasonCode, result.AdversarialAnalysis, result.ModelID, result.LatencyMS))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrTaskTargetHoneypotNotFound
 	}

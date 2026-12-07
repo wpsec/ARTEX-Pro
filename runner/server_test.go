@@ -131,6 +131,11 @@ func TestRunnerHTTPExecutesSignedRequestAndRejectsPayloadChanges(t *testing.T) {
 		t.Fatalf("modified egress capability status=%d, want %d", got, http.StatusUnauthorized)
 	}
 	request.EgressCapability = "bound-egress-capability"
+	request.AllowInvalidTLSCert = true
+	if got := runnerHTTPStatus(httpServer.URL, request); got != http.StatusUnauthorized {
+		t.Fatalf("modified TLS policy status=%d, want %d", got, http.StatusUnauthorized)
+	}
+	request.AllowInvalidTLSCert = false
 	request.Body = "modified"
 	if got := runnerHTTPStatus(httpServer.URL, request); got != http.StatusUnauthorized {
 		t.Fatalf("modified HTTP request status=%d, want %d", got, http.StatusUnauthorized)
@@ -141,6 +146,44 @@ func TestRunnerHTTPExecutesSignedRequestAndRejectsPayloadChanges(t *testing.T) {
 	}
 	if gotMethod != http.MethodPost || gotHeader != "approved" || gotBody != "approved" {
 		t.Fatalf("target request method=%q header=%q body=%q", gotMethod, gotHeader, gotBody)
+	}
+}
+
+func TestRunnerRestrictsInvalidTLSOverrideToCapturedReadOnlyTaskProbe(t *testing.T) {
+	signer, _, httpServer := newRunnerTestServer(t)
+	valid := HTTPRequest{
+		Method: http.MethodGet, URL: "https://example.test/", EgressCapability: "signed-egress-capability",
+		CaptureHoneypotEvidence: true, AllowInvalidTLSCert: true,
+	}
+	for _, test := range []struct {
+		name     string
+		intentID int64
+		mutate   func(*HTTPRequest)
+	}{
+		{name: "missing intent", intentID: 0},
+		{name: "evidence capture disabled", intentID: 34, mutate: func(request *HTTPRequest) { request.CaptureHoneypotEvidence = false }},
+		{name: "non GET method", intentID: 34, mutate: func(request *HTTPRequest) { request.Method = http.MethodPost }},
+		{name: "path expansion", intentID: 34, mutate: func(request *HTTPRequest) { request.URL = "https://example.test/admin" }},
+		{name: "query expansion", intentID: 34, mutate: func(request *HTTPRequest) { request.URL = "https://example.test/?x=1" }},
+		{name: "request body", intentID: 34, mutate: func(request *HTTPRequest) { request.Body = "payload" }},
+		{name: "missing egress capability", intentID: 34, mutate: func(request *HTTPRequest) { request.EgressCapability = "" }},
+		{name: "extra request header", intentID: 34, mutate: func(request *HTTPRequest) { request.Headers = map[string]string{"Host": "other.example.test"} }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := valid
+			request.Headers = nil
+			if test.mutate != nil {
+				test.mutate(&request)
+			}
+			capability, err := signer.IssueHTTP(12, test.intentID, request, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Capability = capability
+			if got := runnerHTTPStatus(httpServer.URL, request); got != http.StatusUnauthorized {
+				t.Fatalf("invalid TLS override request status=%d, want %d", got, http.StatusUnauthorized)
+			}
+		})
 	}
 }
 

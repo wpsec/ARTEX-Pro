@@ -513,6 +513,7 @@ function targetHoneypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
   return [
     `置信度：${TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.llm_assessment?.confidence ?? "low"]}`,
     `原因：${reasons[assessment.reason_code ?? ""] ?? "无"}`,
+    ...(assessment.adversarial_analysis ? [`正反解释：${assessment.adversarial_analysis}`] : []),
     `建议：${verifications[assessment.recommended_verification ?? ""] ?? "无"}`,
     `支持信号：${assessment.supporting_signal_ids.join(", ") || "无"}`,
     `反对信号：${assessment.counter_signal_ids.join(", ") || "无"}`,
@@ -546,19 +547,22 @@ function TaskTargetHoneypotsCard({
   const [restoreRisk, setRestoreRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [legacyResolveRisk, setLegacyResolveRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
+  const [showResolved, setShowResolved] = React.useState(false);
 
   React.useEffect(() => setCurrentRisks(risks), [risks]);
 
-  const avoidedCount = currentRisks.filter((risk) => risk.status === "avoided").length;
-  const candidateCount = currentRisks.filter(
+  const resolvedRisks = currentRisks.filter((risk) => risk.status === "resolved");
+  const visibleRisks = showResolved ? resolvedRisks : currentRisks.filter((risk) => risk.status !== "resolved");
+  const avoidedCount = visibleRisks.filter((risk) => risk.status === "avoided").length;
+  const candidateCount = visibleRisks.filter(
     (risk) => risk.status === "suspected" && risk.signal === "service_observation",
   ).length;
-  const suspectedCount = currentRisks.filter(
+  const suspectedCount = visibleRisks.filter(
     (risk) => risk.status === "suspected" && risk.signal !== "service_observation",
   ).length;
-  const isolatedCount = currentRisks.filter((risk) => risk.status === "isolated").length;
+  const isolatedCount = visibleRisks.filter((risk) => risk.status === "isolated").length;
   const identifiedAssetCount = new Set(
-    currentRisks
+    visibleRisks
       .filter((risk) => risk.status !== "resolved" && (risk.signal !== "service_observation" || risk.status !== "suspected"))
       .map((risk) => risk.asset_id),
   ).size;
@@ -627,6 +631,7 @@ function TaskTargetHoneypotsCard({
           ? "已撤销隔离并恢复待复核；端点拦截规则保持关闭"
           : "已恢复为待复核；此前的端点拦截规则保持关闭",
       );
+      setShowResolved(false);
       setRestoreRisk(null);
     } catch (reason) {
       toast.error(`恢复失败：${reason instanceof Error ? reason.message : String(reason)}`);
@@ -664,8 +669,34 @@ function TaskTargetHoneypotsCard({
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        {currentRisks.length === 0 ? (
-          <p className="text-muted-foreground text-sm">{emptyHoneypotMessage}</p>
+        <div className="flex flex-wrap gap-2" aria-label="蜜罐线索状态">
+          <Button
+            type="button"
+            size="sm"
+            variant={showResolved ? "outline" : "default"}
+            aria-pressed={!showResolved}
+            onClick={() => setShowResolved(false)}
+          >
+            当前线索
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={showResolved ? "default" : "outline"}
+            aria-pressed={showResolved}
+            onClick={() => setShowResolved(true)}
+          >
+            已解除记录（本页 {resolvedRisks.length}）
+          </Button>
+        </div>
+        {visibleRisks.length === 0 ? (
+          <p className="text-muted-foreground text-sm">
+            {showResolved
+              ? "本页没有已解除记录。"
+              : currentRisks.length === 0
+                ? emptyHoneypotMessage
+                : "本页没有待评估、可疑或正在隔离的线索。已解除记录可在上方查看并恢复。"}
+          </p>
         ) : (
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -682,7 +713,7 @@ function TaskTargetHoneypotsCard({
               </span>
               <span className="rounded bg-muted px-2 py-1">已隔离端点 {isolatedCount}</span>
             </div>
-            {currentRisks.map((risk) => {
+            {visibleRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
               const legacy = risk.port == null || risk.scheme === "unknown";
               const missingEndpointFields = [

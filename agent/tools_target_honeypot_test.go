@@ -1,8 +1,15 @@
 package agent
 
 import (
+	"context"
+	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
@@ -124,5 +131,86 @@ func TestWorkerToolsOnlyExposeTargetHoneypotReporterWhenWired(t *testing.T) {
 	})
 	if !containsWorkerTool(toolNames(tools.WorkerTools()), "report_target_honeypot_signal") {
 		t.Fatal("worker with reporter must expose target honeypot signal tool")
+	}
+}
+
+func TestPreflightTargetHoneypotServicesProbesAllTargetsAndRetriesFailures(t *testing.T) {
+	targets := make([]db.TaskTargetHoneypotProbeTarget, 18)
+	for i := range targets {
+		targets[i] = db.TaskTargetHoneypotProbeTarget{
+			RiskID: int64(i + 1), AssetID: 99, Host: "192.0.2.1", Port: 1000 + i, Scheme: "tcp",
+		}
+	}
+	tools := NewToolSet(nil, "worker")
+	tools.SetTaskID(12)
+	tools.SetOwnerNode(34)
+	tools.as = &db.AssetStore{}
+	tools.targetHoneypotServiceTargets = func(taskID, intentID int64, limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
+		if taskID != 12 || intentID != 34 || limit != 64 {
+			return nil, errors.New("candidate lookup escaped the active task or intent")
+		}
+		return targets, nil
+	}
+
+	var active, peak atomic.Int32
+	var mu sync.Mutex
+	attempts := make(map[int64]int)
+	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		current := active.Add(1)
+		defer active.Add(-1)
+		for previous := peak.Load(); current > previous && !peak.CompareAndSwap(previous, current); previous = peak.Load() {
+		}
+		mu.Lock()
+		attempts[target.RiskID]++
+		attempt := attempts[target.RiskID]
+		mu.Unlock()
+		time.Sleep(2 * time.Millisecond)
+		if target.RiskID == 7 && attempt == 1 {
+			return nil, errors.New("temporary runner failure")
+		}
+		return map[string]any{"risk_id": target.RiskID, "port": target.Port}, nil
+	})
+
+	completed, failed, err := tools.preflightTargetHoneypotServices(context.Background())
+	if err != nil || completed != 17 || failed != 1 {
+		t.Fatalf("first preflight=(%d completed, %d failed), err=%v; want (17, 1)", completed, failed, err)
+	}
+	completed, failed, err = tools.preflightTargetHoneypotServices(context.Background())
+	if err != nil || completed != 1 || failed != 0 {
+		t.Fatalf("retry preflight=(%d completed, %d failed), err=%v; want (1, 0)", completed, failed, err)
+	}
+	completed, failed, err = tools.preflightTargetHoneypotServices(context.Background())
+	if err != nil || completed != 0 || failed != 0 {
+		t.Fatalf("idempotent preflight=(%d completed, %d failed), err=%v; want (0, 0)", completed, failed, err)
+	}
+	if got := peak.Load(); got > 4 || got == 0 {
+		t.Fatalf("peak probe concurrency=%d, want 1..4", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attempts) != len(targets) {
+		t.Fatalf("probed %d distinct endpoints, want %d", len(attempts), len(targets))
+	}
+	for _, target := range targets {
+		want := 1
+		if target.RiskID == 7 {
+			want = 2
+		}
+		if attempts[target.RiskID] != want {
+			t.Errorf("risk %d attempts=%d, want %d", target.RiskID, attempts[target.RiskID], want)
+		}
+	}
+}
+
+func TestRunTargetHoneypotServiceProbesReturnsProbeResults(t *testing.T) {
+	tools := NewToolSet(nil, "worker")
+	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		return map[string]any{"risk_id": target.RiskID, "probe_kind": "banner"}, nil
+	})
+	results, completed, failed := tools.runTargetHoneypotServiceProbes(context.Background(), []db.TaskTargetHoneypotProbeTarget{
+		{RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8007, Scheme: "tcp"},
+	})
+	if completed != 1 || failed != 0 || len(results) != 1 || results[0]["risk_id"] != int64(7) || results[0]["probe_kind"] != "banner" {
+		t.Fatalf("probe results=(%v, %d completed, %d failed)", results, completed, failed)
 	}
 }

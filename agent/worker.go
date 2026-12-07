@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -512,57 +514,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		tcpProbe, canProbeTCP := runner.(TaskTCPProbeExecutor)
 		if canProbeHTTP || canProbeTCP {
 			tsx.SetTargetHoneypotServiceProbe(func(probeCtx context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
-				if target.Scheme == "http" || target.Scheme == "https" {
-					if !canProbeHTTP || target.TargetURL == "" {
-						return nil, errors.New("authorized HTTP Runner is unavailable")
-					}
-					response, err := httpProbe.ExecuteHTTP(probeCtx, commandRun, runpkg.HTTPRequest{
-						Method: http.MethodGet, URL: target.TargetURL, TimeoutMS: 4000,
-					})
-					if err != nil {
-						return nil, err
-					}
-					body := strings.ToValidUTF8(response.Body, "�")
-					runes := []rune(body)
-					truncated := len(runes) > 4096
-					if truncated {
-						body = string(runes[:4096])
-					}
-					return map[string]any{
-						"risk_id": target.RiskID, "asset_id": target.AssetID, "port": target.Port,
-						"scheme": target.Scheme, "http_status": response.Status,
-						"redirect_url": response.RedirectURL, "response_body": body,
-						"response_body_truncated": truncated || response.HoneypotEvidence != nil && response.HoneypotEvidence.BodyTruncated,
-					}, nil
-				}
-				if !canProbeTCP {
-					return nil, errors.New("authorized TCP Runner is unavailable")
-				}
-				response, err := tcpProbe.ExecuteTCPProbe(probeCtx, commandRun, runpkg.ProbeRequest{
-					Host: target.Host, Port: target.Port, ApplicationProtocol: target.ApplicationProtocol,
-					Kind: "auto", TimeoutMS: 3000,
-				})
-				if err != nil {
-					return nil, err
-				}
-				if w.targetHoneypotTCPReporter != nil {
-					_, err := w.targetHoneypotTCPReporter(TargetHoneypotTCPDetection{
-						TaskID: taskID, IntentID: intent.ID, RiskID: target.RiskID,
-						Host: target.Host, Port: target.Port, ApplicationProtocol: target.ApplicationProtocol,
-						ProbeKind: response.Kind, Response: response.Data, Truncated: response.Truncated,
-						ProbeError: response.Error, TLS: response.TLS,
-					})
-					if err != nil {
-						return nil, err
-					}
-				}
-				return map[string]any{
-					"risk_id": target.RiskID, "asset_id": target.AssetID, "host": target.Host,
-					"port": target.Port, "scheme": target.Scheme, "application_protocol": target.ApplicationProtocol,
-					"probe_kind": response.Kind, "response": response.Data, "truncated": response.Truncated,
-					"tls": response.TLS, "error": response.Error,
-				}, nil
+				return w.probeTargetHoneypotService(probeCtx, taskID, intent.ID, commandRun, target, httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
 			})
+		}
+	}
+	if tsx.targetHoneypotServiceProbe != nil {
+		probed, failed, err := tsx.preflightTargetHoneypotServices(ctx)
+		if err != nil {
+			log.Printf("[target-honeypot] task %d intent %d preflight failed: %v", taskID, intent.ID, err)
+			return "", WriteCounts{}, fmt.Errorf("蜜罐服务预检失败: %w", err)
+		} else {
+			log.Printf("[target-honeypot] task %d intent %d preflight probed=%d failed=%d", taskID, intent.ID, probed, failed)
 		}
 	}
 	domainTools := tsx.WorkerTools()
@@ -741,6 +703,178 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
 	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
 	return reason, tsx.Writes(), err
+}
+
+func (w *Worker) probeTargetHoneypotService(ctx context.Context, taskID, intentID int64, commandRun WorkerCommandRun, target db.TaskTargetHoneypotProbeTarget, httpProbe TaskHTTPExecutor, canProbeHTTP bool, tcpProbe TaskTCPProbeExecutor, canProbeTCP bool) (map[string]any, error) {
+	if target.Scheme == "http" || target.Scheme == "https" {
+		if !canProbeHTTP || httpProbe == nil || target.TargetURL == "" {
+			return nil, errors.New("authorized HTTP Runner is unavailable")
+		}
+		if target.Scheme == "https" {
+			probeURL, err := targetHoneypotProbeURL(target.Host, target.Port, "https")
+			if err != nil {
+				return nil, err
+			}
+			target.TargetURL = probeURL
+			if canProbeTCP && tcpProbe != nil {
+				observation, probeErr := tcpProbe.ExecuteTCPProbe(ctx, commandRun, runpkg.ProbeRequest{
+					Host: target.Host, Port: target.Port, Kind: "tls", TimeoutMS: 3000,
+				})
+				if probeErr != nil {
+					observation = runpkg.ProbeResponse{Kind: "tls", IsError: true, Error: "TLS 服务观测请求失败"}
+				}
+				commandRun.TargetHoneypotTCPProbe = &observation
+			}
+		}
+		response, err := httpProbe.ExecuteHTTP(ctx, commandRun, runpkg.HTTPRequest{
+			Method: http.MethodGet, URL: target.TargetURL, TimeoutMS: 4000,
+			CaptureHoneypotEvidence: target.Scheme == "https",
+			AllowInvalidTLSCert:     target.Scheme == "https",
+		})
+		if err != nil {
+			return nil, err
+		}
+		body, truncated := targetHoneypotProbeBody(response.Body)
+		return map[string]any{
+			"risk_id": target.RiskID, "asset_id": target.AssetID, "port": target.Port,
+			"scheme": target.Scheme, "http_status": response.Status,
+			"redirect_url": response.RedirectURL, "response_body": body,
+			"response_body_truncated": truncated || response.HoneypotEvidence != nil && response.HoneypotEvidence.BodyTruncated,
+			"tls":                     commandRun.TargetHoneypotTCPProbe,
+		}, nil
+	}
+	if !canProbeTCP {
+		return nil, errors.New("authorized TCP Runner is unavailable")
+	}
+	response, err := tcpProbe.ExecuteTCPProbe(ctx, commandRun, runpkg.ProbeRequest{
+		Host: target.Host, Port: target.Port, ApplicationProtocol: target.ApplicationProtocol,
+		Kind: "auto", TimeoutMS: 3000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	detection := TargetHoneypotTCPDetection{
+		TaskID: taskID, IntentID: intentID, RiskID: target.RiskID,
+		Host: target.Host, Port: target.Port, ApplicationProtocol: target.ApplicationProtocol,
+		ProbeKind: response.Kind, Response: response.Data, Truncated: response.Truncated,
+		ProbeError: response.Error, TLS: response.TLS,
+	}
+	result := map[string]any{
+		"risk_id": target.RiskID, "asset_id": target.AssetID, "host": target.Host,
+		"port": target.Port, "scheme": target.Scheme, "application_protocol": target.ApplicationProtocol,
+		"probe_kind": response.Kind, "response": response.Data, "truncated": response.Truncated,
+		"tls": response.TLS, "error": response.Error,
+	}
+	if target.ApplicationProtocol == "" && canProbeHTTP {
+		if scheme, shouldProbe := targetHoneypotHTTPFallbackScheme(response); shouldProbe {
+			targetURL, urlErr := targetHoneypotProbeURL(target.Host, target.Port, scheme)
+			if urlErr == nil {
+				detection.HTTPProbeAttempted = true
+				httpRun := commandRun
+				// The TCP candidate owns the assessment. Attach this exchange to it
+				// instead of creating a second HTTP risk for the same endpoint.
+				httpRun.TargetHoneypotDetectionReporter = nil
+				httpResponse, httpErr := httpProbe.ExecuteHTTP(ctx, httpRun, runpkg.HTTPRequest{
+					Method: http.MethodGet, URL: targetURL,
+					Headers: map[string]string{
+						"Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+					},
+					TimeoutMS:               4000,
+					CaptureHoneypotEvidence: true,
+					AllowInvalidTLSCert:     scheme == "https",
+				})
+				if httpErr == nil && !httpResponse.IsError {
+					detection.HTTPAllowInvalidTLSCert = scheme == "https"
+					if signal := targetHoneypotPreferredHTTPSignal(httpResponse); signal != nil {
+						detection.HTTPDetectionSignal = signal.Signal
+						detection.HTTPDetectionConfidence = signal.Confidence
+					}
+					detection.HTTPURL = targetURL
+					detection.HTTPMethod = http.MethodGet
+					detection.HTTPRequestHeaders = map[string]string{
+						"Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+					}
+					detection.HTTPStatus = httpResponse.Status
+					detection.HTTPBody = []byte(httpResponse.Body)
+					if httpResponse.HoneypotEvidence != nil {
+						detection.HTTPHeaders = httpResponse.HoneypotEvidence.Headers
+						detection.HTTPBody = append([]byte(nil), httpResponse.HoneypotEvidence.Body...)
+						detection.HTTPBodyTruncated = httpResponse.HoneypotEvidence.BodyTruncated
+					}
+					body, truncated := targetHoneypotProbeBody(string(detection.HTTPBody))
+					result["http_probe_url"] = targetURL
+					result["http_status"] = detection.HTTPStatus
+					result["response_body"] = body
+					result["response_body_truncated"] = truncated || detection.HTTPBodyTruncated
+				} else if httpErr != nil || httpResponse.IsError {
+					detection.HTTPProbeFailed = true
+					result["http_probe_error"] = "HTTP 只读试探未取得响应"
+				}
+			}
+		}
+	}
+	if w.targetHoneypotTCPReporter != nil {
+		if _, err := w.targetHoneypotTCPReporter(detection); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func targetHoneypotPreferredHTTPSignal(response runpkg.HTTPResponse) *runpkg.HoneypotSignal {
+	if response.HoneypotSignal != nil {
+		selected := *response.HoneypotSignal
+		for _, signal := range response.HoneypotSignals {
+			if signal.Confidence == "high" {
+				preferred := signal
+				return &preferred
+			}
+		}
+		return &selected
+	}
+	for _, signal := range response.HoneypotSignals {
+		if signal.Confidence == "high" {
+			preferred := signal
+			return &preferred
+		}
+	}
+	if len(response.HoneypotSignals) > 0 {
+		selected := response.HoneypotSignals[0]
+		return &selected
+	}
+	return nil
+}
+
+func targetHoneypotHTTPFallbackScheme(response runpkg.ProbeResponse) (string, bool) {
+	if response.Kind != "tls" || response.IsError && response.Error != "TLS 握手未完成" {
+		return "", false
+	}
+	if response.TLS == nil {
+		return "http", response.Error == "TLS 握手未完成"
+	}
+	switch response.TLS.ALPN {
+	case "", "h2", "http/1.1":
+		return "https", true
+	default:
+		return "", false
+	}
+}
+
+func targetHoneypotProbeURL(host string, port int, scheme string) (string, error) {
+	host = strings.TrimSpace(host)
+	if host == "" || port < 1 || port > 65535 || (scheme != "http" && scheme != "https") {
+		return "", errors.New("honeypot service HTTP fallback target is invalid")
+	}
+	return (&url.URL{Scheme: scheme, Host: net.JoinHostPort(host, strconv.Itoa(port)), Path: "/"}).String(), nil
+}
+
+func targetHoneypotProbeBody(body string) (string, bool) {
+	body = strings.ToValidUTF8(body, "�")
+	runes := []rune(body)
+	if len(runes) > 4096 {
+		return string(runes[:4096]), true
+	}
+	return body, false
 }
 
 func allowsLocalWebFetch(networkRestricted, isolatedWorkspace bool) bool {

@@ -30,6 +30,7 @@ type WorkerCommandRun struct {
 	ProxyAddr                       string
 	ProxyCACert                     string
 	TargetHoneypotDetectionReporter TargetHoneypotHTTPDetectionReporter
+	TargetHoneypotTCPProbe          *runner.ProbeResponse
 }
 
 // WorkerCommandRunner supplies process and scratch-file capabilities for one
@@ -195,6 +196,7 @@ func (r *RemoteWorkerCommandRunner) CloseTaskWithCause(ctx context.Context, task
 }
 
 func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerCommandRun, request runner.HTTPRequest) (runner.HTTPResponse, error) {
+	captureRequested := request.CaptureHoneypotEvidence
 	if run.TargetHoneypotDetectionReporter != nil {
 		request.CaptureHoneypotEvidence = true
 	}
@@ -245,7 +247,10 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 			RequestMethod: request.Method, RequestHeaders: requestHeaders, RequestBody: request.Body,
 			ResponseStatus: evidence.Status, ResponseHeaders: evidence.Headers, ResponseBody: evidence.Body,
 			ResponseBodyTruncated: evidence.BodyTruncated,
-			Signal:                signal.Signal, Confidence: signal.Confidence,
+			HTTPProbeAttempted:    true, HTTPProbeFailed: response.IsError,
+			HTTPAllowInvalidTLSCert: request.AllowInvalidTLSCert && !response.IsError,
+			TCPProbe:                cloneTargetHoneypotProbeResponse(run.TargetHoneypotTCPProbe),
+			Signal:                  signal.Signal, Confidence: signal.Confidence,
 		})
 		if reportErr != nil {
 			log.Printf("[target-honeypot] 上报 Runner HTTP 检测结果失败: %v", reportErr)
@@ -255,8 +260,24 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 			response.HoneypotAvoided = true
 		}
 	}
-	response.HoneypotEvidence = nil
+	if run.TargetHoneypotDetectionReporter != nil || !captureRequested {
+		response.HoneypotEvidence = nil
+	}
 	return response, nil
+}
+
+func cloneTargetHoneypotProbeResponse(response *runner.ProbeResponse) *runner.ProbeResponse {
+	if response == nil {
+		return nil
+	}
+	cloned := *response
+	cloned.Data = append([]byte(nil), response.Data...)
+	if response.TLS != nil {
+		tlsInfo := *response.TLS
+		tlsInfo.DNSNames = append([]string(nil), response.TLS.DNSNames...)
+		cloned.TLS = &tlsInfo
+	}
+	return &cloned
 }
 
 func (r *RemoteWorkerCommandRunner) ExecuteTCPProbe(ctx context.Context, run WorkerCommandRun, request runner.ProbeRequest) (runner.ProbeResponse, error) {

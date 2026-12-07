@@ -74,21 +74,24 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 }
 
 type targetHoneypotAssessmentEvidence struct {
-	TargetURL             string
-	RequestMethod         string
-	RequestHeaders        map[string]string
-	RequestBody           string
-	ResponseStatus        int
-	ResponseHeaders       map[string][]string
-	ResponseBody          []byte
-	ResponseBodyTruncated bool
-	TCPProbeAvailable     bool
-	TCPProbeKind          string
-	TCPProbeResponse      []byte
-	TCPProbeTruncated     bool
-	TCPProbeError         string
-	TCPProbeTLS           *targetHoneypotTLSObservation
-	Asset                 *targetHoneypotAssetContext
+	TargetURL               string
+	RequestMethod           string
+	RequestHeaders          map[string]string
+	RequestBody             string
+	ResponseStatus          int
+	ResponseHeaders         map[string][]string
+	ResponseBody            []byte
+	ResponseBodyTruncated   bool
+	HTTPProbeAttempted      bool
+	HTTPProbeFailed         bool
+	HTTPAllowInvalidTLSCert bool
+	TCPProbeAvailable       bool
+	TCPProbeKind            string
+	TCPProbeResponse        []byte
+	TCPProbeTruncated       bool
+	TCPProbeError           string
+	TCPProbeTLS             *targetHoneypotTLSObservation
+	Asset                   *targetHoneypotAssetContext
 }
 
 type targetHoneypotTLSObservation struct {
@@ -206,6 +209,24 @@ func (s *Server) targetHoneypotHTTPDetectionReporter(task *Task) agent.TargetHon
 			RequestHeaders: detection.RequestHeaders, RequestBody: detection.RequestBody,
 			ResponseStatus: detection.ResponseStatus, ResponseHeaders: detection.ResponseHeaders,
 			ResponseBody: detection.ResponseBody, ResponseBodyTruncated: detection.ResponseBodyTruncated,
+			HTTPProbeAttempted: detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,
+			HTTPAllowInvalidTLSCert: detection.HTTPAllowInvalidTLSCert,
+		}
+		if detection.TCPProbe != nil {
+			evidence.TCPProbeAvailable = true
+			evidence.TCPProbeKind = detection.TCPProbe.Kind
+			evidence.TCPProbeResponse = append([]byte(nil), detection.TCPProbe.Data...)
+			evidence.TCPProbeTruncated = detection.TCPProbe.Truncated
+			evidence.TCPProbeError = detection.TCPProbe.Error
+			if detection.TCPProbe.TLS != nil {
+				evidence.TCPProbeTLS = &targetHoneypotTLSObservation{
+					Version: detection.TCPProbe.TLS.Version, CipherSuite: detection.TCPProbe.TLS.CipherSuite,
+					ALPN: detection.TCPProbe.TLS.ALPN, Subject: detection.TCPProbe.TLS.Subject,
+					Issuer: detection.TCPProbe.TLS.Issuer, DNSNames: append([]string(nil), detection.TCPProbe.TLS.DNSNames...),
+					NotBefore: detection.TCPProbe.TLS.NotBefore, NotAfter: detection.TCPProbe.TLS.NotAfter,
+					SHA256Fingerprint: detection.TCPProbe.TLS.SHA256Fingerprint,
+				}
+			}
 		}
 		port, err := targetHoneypotPort(detection.TargetURL)
 		if err != nil {
@@ -236,7 +257,7 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 		if detection.TaskID != taskID || detection.IntentID <= 0 || detection.RiskID <= 0 || detection.Port < 1 || detection.Port > 65535 {
 			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐检测上下文无效")
 		}
-		targets, err := s.m.Assets().ListTaskTargetHoneypotProbeTargets(taskID, detection.IntentID, 32)
+		targets, err := s.m.Assets().ListTaskTargetHoneypotProbeTargets(taskID, detection.IntentID, 64)
 		if err != nil {
 			return agent.TargetHoneypotReportResult{}, err
 		}
@@ -251,10 +272,24 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 		if target == nil {
 			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐信号未匹配到当前 Intent 已锚定候选服务")
 		}
+		if err := validateTargetHoneypotTCPHTTPExchange(detection, *target); err != nil {
+			return agent.TargetHoneypotReportResult{}, err
+		}
 		evidence := &targetHoneypotAssessmentEvidence{
 			TCPProbeAvailable: true, TCPProbeKind: detection.ProbeKind,
 			TCPProbeResponse:  append([]byte(nil), detection.Response...),
 			TCPProbeTruncated: detection.Truncated, TCPProbeError: detection.ProbeError,
+			HTTPProbeAttempted: detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,
+			HTTPAllowInvalidTLSCert: detection.HTTPAllowInvalidTLSCert,
+		}
+		if detection.HTTPURL != "" || detection.HTTPMethod != "" || len(detection.HTTPRequestHeaders) > 0 || detection.HTTPStatus != 0 || len(detection.HTTPHeaders) > 0 || len(detection.HTTPBody) > 0 {
+			evidence.TargetURL = detection.HTTPURL
+			evidence.RequestMethod = detection.HTTPMethod
+			evidence.RequestHeaders = detection.HTTPRequestHeaders
+			evidence.ResponseStatus = detection.HTTPStatus
+			evidence.ResponseHeaders = detection.HTTPHeaders
+			evidence.ResponseBody = append([]byte(nil), detection.HTTPBody...)
+			evidence.ResponseBodyTruncated = detection.HTTPBodyTruncated
 		}
 		if detection.TLS != nil {
 			evidence.TCPProbeTLS = &targetHoneypotTLSObservation{
@@ -264,6 +299,13 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 				NotBefore: detection.TLS.NotBefore, NotAfter: detection.TLS.NotAfter,
 				SHA256Fingerprint: detection.TLS.SHA256Fingerprint,
 			}
+		}
+		if detection.HTTPDetectionSignal != "" || detection.HTTPDetectionConfidence != "" {
+			return s.recordTargetHoneypotSignal(task, taskID, "detector", true, agent.TargetHoneypotSignal{
+				TaskID: taskID, IntentID: detection.IntentID, AssetID: target.AssetID,
+				Port: target.Port, Scheme: target.Scheme, ApplicationProtocol: target.ApplicationProtocol,
+				Signal: detection.HTTPDetectionSignal, Confidence: detection.HTTPDetectionConfidence,
+			}, evidence)
 		}
 		return s.recordTargetHoneypotSignal(task, taskID, "detector", true, agent.TargetHoneypotSignal{
 			TaskID: taskID, IntentID: detection.IntentID, AssetID: target.AssetID,
@@ -294,6 +336,44 @@ func targetHoneypotPort(rawURL string) (int, error) {
 		return 0, errors.New("Runner HTTP 蜜罐检测端口无效")
 	}
 	return value, nil
+}
+
+func targetHoneypotHostsMatch(left, right string) bool {
+	left = strings.TrimSuffix(strings.TrimSpace(left), ".")
+	right = strings.TrimSuffix(strings.TrimSpace(right), ".")
+	leftIP, rightIP := net.ParseIP(left), net.ParseIP(right)
+	if leftIP != nil || rightIP != nil {
+		return leftIP != nil && rightIP != nil && leftIP.Equal(rightIP)
+	}
+	return strings.EqualFold(left, right)
+}
+
+func validateTargetHoneypotTCPHTTPExchange(detection agent.TargetHoneypotTCPDetection, target db.TaskTargetHoneypotProbeTarget) error {
+	hasHTTPExchange := detection.HTTPURL != "" || detection.HTTPMethod != "" || len(detection.HTTPRequestHeaders) > 0 || detection.HTTPStatus != 0 || len(detection.HTTPHeaders) > 0 || len(detection.HTTPBody) > 0
+	if detection.HTTPProbeFailed && (!detection.HTTPProbeAttempted || hasHTTPExchange) ||
+		detection.HTTPAllowInvalidTLSCert && (!detection.HTTPProbeAttempted || !hasHTTPExchange) ||
+		hasHTTPExchange && !detection.HTTPProbeAttempted ||
+		(detection.HTTPDetectionSignal != "" || detection.HTTPDetectionConfidence != "") &&
+			(!hasHTTPExchange || detection.HTTPProbeFailed || detection.HTTPDetectionSignal == "" || detection.HTTPDetectionConfidence == "") {
+		return errors.New("Runner TCP 蜜罐 HTTP 试探状态无效")
+	}
+	if !hasHTTPExchange {
+		return nil
+	}
+	parsedURL, err := url.Parse(detection.HTTPURL)
+	if err != nil || parsedURL == nil || parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.Fragment != "" ||
+		(parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Path != "/" || detection.HTTPMethod != http.MethodGet ||
+		detection.HTTPStatus < 100 || detection.HTTPStatus > 599 {
+		return errors.New("Runner TCP 蜜罐 HTTP 试探上下文无效")
+	}
+	httpPort, err := targetHoneypotPort(detection.HTTPURL)
+	if err != nil || httpPort != target.Port || !targetHoneypotHostsMatch(parsedURL.Hostname(), target.Host) {
+		return errors.New("Runner TCP 蜜罐 HTTP 试探未匹配到同一授权端点")
+	}
+	if detection.HTTPAllowInvalidTLSCert && parsedURL.Scheme != "https" {
+		return errors.New("Runner TCP 蜜罐 HTTP 试探证书策略无效")
+	}
+	return nil
 }
 
 // avoidTaskTargetHoneypot applies a durable task-local stop-loss to one service endpoint.

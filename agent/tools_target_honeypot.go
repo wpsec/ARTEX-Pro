@@ -104,58 +104,94 @@ func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 			if t.as == nil || t.taskID <= 0 || t.ownerNode <= 0 || t.targetHoneypotServiceProbe == nil {
 				return actool.Errorf("服务探测需要任务资产、当前意图和专用 Runner"), nil
 			}
-			targets, err := t.as.ListTaskTargetHoneypotProbeTargets(t.taskID, t.ownerNode, 32)
+			targets, err := t.listTargetHoneypotServiceTargets(64)
 			if err != nil {
 				return actool.Errorf("读取当前意图的服务候选失败"), nil
 			}
-			type probeJob struct {
-				target db.TaskTargetHoneypotProbeTarget
-				result map[string]any
-				err    error
-			}
-			jobs := make([]probeJob, 0, len(targets))
-			for _, target := range targets {
-				t.targetHoneypotProbeMu.Lock()
-				if _, done := t.targetHoneypotProbed[target.RiskID]; done {
-					t.targetHoneypotProbeMu.Unlock()
-					continue
-				}
-				t.targetHoneypotProbed[target.RiskID] = struct{}{}
-				t.targetHoneypotProbeMu.Unlock()
-				jobs = append(jobs, probeJob{target: target})
-			}
-			sem := make(chan struct{}, 4)
-			var wg sync.WaitGroup
-			for i := range jobs {
-				wg.Add(1)
-				go func(index int) {
-					defer wg.Done()
-					select {
-					case sem <- struct{}{}:
-						defer func() { <-sem }()
-					case <-ctx.Done():
-						jobs[index].err = ctx.Err()
-						return
-					}
-					jobs[index].result, jobs[index].err = t.targetHoneypotServiceProbe(ctx, jobs[index].target)
-				}(i)
-			}
-			wg.Wait()
-			results := make([]map[string]any, 0, len(jobs))
-			for _, job := range jobs {
-				if job.err != nil {
-					t.targetHoneypotProbeMu.Lock()
-					delete(t.targetHoneypotProbed, job.target.RiskID)
-					t.targetHoneypotProbeMu.Unlock()
-					results = append(results, map[string]any{"risk_id": job.target.RiskID, "port": job.target.Port, "scheme": job.target.Scheme, "error": "服务探测失败"})
-					continue
-				}
-				results = append(results, job.result)
-			}
+			results, _, _ := t.runTargetHoneypotServiceProbes(ctx, targets)
 			if len(results) == 0 {
 				return jsonResult(map[string]any{"probed": 0, "message": "当前意图没有新的待核验服务候选"})
 			}
 			return jsonResult(map[string]any{"probed": len(results), "results": results})
 		},
 	)
+}
+
+func (t *ToolSet) listTargetHoneypotServiceTargets(limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
+	if t.targetHoneypotServiceTargets != nil {
+		return t.targetHoneypotServiceTargets(t.taskID, t.ownerNode, limit)
+	}
+	if t.as == nil {
+		return nil, fmt.Errorf("任务资产库不可用")
+	}
+	if _, err := t.as.EnsureTaskTargetHoneypotProbeCandidates(t.taskID, t.ownerNode); err != nil {
+		return nil, fmt.Errorf("补齐当前意图的服务候选失败: %w", err)
+	}
+	return t.as.ListTaskTargetHoneypotProbeTargets(t.taskID, t.ownerNode, limit)
+}
+
+func (t *ToolSet) preflightTargetHoneypotServices(ctx context.Context) (int, int, error) {
+	if t.as == nil || t.taskID <= 0 || t.ownerNode <= 0 || t.targetHoneypotServiceProbe == nil {
+		return 0, 0, fmt.Errorf("服务探测需要任务资产、当前意图和专用 Runner")
+	}
+	targets, err := t.listTargetHoneypotServiceTargets(64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("读取当前意图的服务候选失败: %w", err)
+	}
+	_, completed, failed := t.runTargetHoneypotServiceProbes(ctx, targets)
+	return completed, failed, nil
+}
+
+func (t *ToolSet) runTargetHoneypotServiceProbes(ctx context.Context, targets []db.TaskTargetHoneypotProbeTarget) ([]map[string]any, int, int) {
+	type probeJob struct {
+		target db.TaskTargetHoneypotProbeTarget
+		result map[string]any
+		err    error
+	}
+	jobs := make([]probeJob, 0, len(targets))
+	for _, target := range targets {
+		t.targetHoneypotProbeMu.Lock()
+		if t.targetHoneypotProbed == nil {
+			t.targetHoneypotProbed = make(map[int64]struct{})
+		}
+		if _, done := t.targetHoneypotProbed[target.RiskID]; done {
+			t.targetHoneypotProbeMu.Unlock()
+			continue
+		}
+		t.targetHoneypotProbed[target.RiskID] = struct{}{}
+		t.targetHoneypotProbeMu.Unlock()
+		jobs = append(jobs, probeJob{target: target})
+	}
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i := range jobs {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				jobs[index].err = ctx.Err()
+				return
+			}
+			jobs[index].result, jobs[index].err = t.targetHoneypotServiceProbe(ctx, jobs[index].target)
+		}(i)
+	}
+	wg.Wait()
+	completed, failed := 0, 0
+	results := make([]map[string]any, 0, len(jobs))
+	for _, job := range jobs {
+		if job.err != nil {
+			failed++
+			t.targetHoneypotProbeMu.Lock()
+			delete(t.targetHoneypotProbed, job.target.RiskID)
+			t.targetHoneypotProbeMu.Unlock()
+			results = append(results, map[string]any{"risk_id": job.target.RiskID, "port": job.target.Port, "scheme": job.target.Scheme, "error": "服务探测失败"})
+			continue
+		}
+		completed++
+		results = append(results, job.result)
+	}
+	return results, completed, failed
 }

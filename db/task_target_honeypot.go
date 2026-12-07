@@ -1028,6 +1028,20 @@ func (d *DB) RecordTaskTargetHoneypotCandidate(input TaskTargetHoneypotInput) (*
 		WHERE task.id=$1 AND risk.asset_id=$2 AND risk.target_port=$3 AND risk.target_scheme=$4`,
 		input.TaskID, input.AssetID, input.Port, input.Scheme))
 	if lookupErr == nil {
+		if existing.Status == TaskTargetHoneypotStatusSuspected {
+			updated, updateErr := scanTaskTargetHoneypot(d.QueryRow(`
+				UPDATE task_target_honeypots
+				SET intent_id=COALESCE(intent_id,$3),
+				    application_protocol=COALESCE(NULLIF($4,''),application_protocol)
+				WHERE id=$1 AND task_id=$2 AND status='suspected'
+				RETURNING `+taskTargetHoneypotCols,
+				existing.ID, input.TaskID, input.IntentID, applicationProtocol))
+			if updateErr == nil {
+				existing = updated
+			} else if !errors.Is(updateErr, sql.ErrNoRows) {
+				return nil, false, updateErr
+			}
+		}
 		return existing, false, nil
 	}
 	if errors.Is(lookupErr, sql.ErrNoRows) {

@@ -34,18 +34,22 @@ type TargetHoneypotSignal struct {
 // TargetHoneypotHTTPDetection carries a fixed Runner classification and its
 // original task-authorized HTTP exchange for the control-plane LLM assessment.
 type TargetHoneypotHTTPDetection struct {
-	TaskID                int64
-	IntentID              int64
-	TargetURL             string
-	RequestMethod         string
-	RequestHeaders        map[string]string
-	RequestBody           string
-	ResponseStatus        int
-	ResponseHeaders       map[string][]string
-	ResponseBody          []byte
-	ResponseBodyTruncated bool
-	Signal                string
-	Confidence            string
+	TaskID                  int64
+	IntentID                int64
+	TargetURL               string
+	RequestMethod           string
+	RequestHeaders          map[string]string
+	RequestBody             string
+	ResponseStatus          int
+	ResponseHeaders         map[string][]string
+	ResponseBody            []byte
+	ResponseBodyTruncated   bool
+	HTTPProbeAttempted      bool
+	HTTPProbeFailed         bool
+	HTTPAllowInvalidTLSCert bool
+	TCPProbe                *runner.ProbeResponse
+	Signal                  string
+	Confidence              string
 }
 
 // AutomaticTargetHoneypotAvoidanceApplies permits immediate containment only
@@ -74,17 +78,29 @@ type TargetHoneypotReporter func(TargetHoneypotSignal) (TargetHoneypotReportResu
 type TargetHoneypotHTTPDetectionReporter func(TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error)
 
 type TargetHoneypotTCPDetection struct {
-	TaskID              int64
-	IntentID            int64
-	RiskID              int64
-	Host                string
-	Port                int
-	ApplicationProtocol string
-	ProbeKind           string
-	Response            []byte
-	Truncated           bool
-	ProbeError          string
-	TLS                 *runner.ProbeTLSInfo
+	TaskID                  int64
+	IntentID                int64
+	RiskID                  int64
+	Host                    string
+	Port                    int
+	ApplicationProtocol     string
+	ProbeKind               string
+	Response                []byte
+	Truncated               bool
+	ProbeError              string
+	TLS                     *runner.ProbeTLSInfo
+	HTTPProbeAttempted      bool
+	HTTPProbeFailed         bool
+	HTTPAllowInvalidTLSCert bool
+	HTTPDetectionSignal     string
+	HTTPDetectionConfidence string
+	HTTPURL                 string
+	HTTPMethod              string
+	HTTPRequestHeaders      map[string]string
+	HTTPStatus              int
+	HTTPHeaders             map[string][]string
+	HTTPBody                []byte
+	HTTPBodyTruncated       bool
 }
 
 type TargetHoneypotTCPDetectionReporter func(TargetHoneypotTCPDetection) (TargetHoneypotReportResult, error)
