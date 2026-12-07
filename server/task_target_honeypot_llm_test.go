@@ -828,12 +828,18 @@ func TestTargetHoneypotLLMIncludesEighteenPathFacts(t *testing.T) {
 	if !strings.Contains(llmInput, `"related_services"`) || !strings.Contains(llmInput, `"service_name":"OpenSSH"`) {
 		t.Fatal("actual LLM request omitted the same-host service inventory")
 	}
+	llmSystem := strings.Join(provider.requests[0].System, "\n")
 	if !strings.Contains(llmInput, `"planner_analysis_summary":"最强蜜罐解释`) ||
-		!strings.Contains(strings.Join(provider.requests[0].System, "\n"), "不是原始观测") {
+		!strings.Contains(llmSystem, "不是原始观测") {
 		t.Fatal("actual LLM request omitted the bounded Planner hypothesis or its trust boundary")
 	}
 	if !strings.Contains(targetHoneypotLLMRelatedFactsSystem, "逐项比较") || !strings.Contains(targetHoneypotLLMSystem, "related_services") {
 		t.Fatal("LLM instructions must require a route-by-route comparison")
+	}
+	for _, rule := range []string{"confidence=observed", "至少两个不同路径", "具体请求方法、路径和响应结果", "单纯“可能如此”不能抵消"} {
+		if !strings.Contains(llmSystem, rule) {
+			t.Errorf("actual LLM request omitted evidence-weighting rule %q", rule)
+		}
 	}
 }
 
@@ -1106,20 +1112,22 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
-	if len(provider.requests[0].System) != 8 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
+	if len(provider.requests[0].System) != 9 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
 		provider.requests[0].System[2] != targetHoneypotLLMRelatedFactsSystem ||
-		provider.requests[0].System[3] != targetHoneypotLLMRelatedActivitySystem ||
-		provider.requests[0].System[4] != targetHoneypotLLMActivityEndpointSystem ||
-		provider.requests[0].System[5] != targetHoneypotLLMActivityMatchBasisSystem ||
-		provider.requests[0].System[6] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[0].System[7] != targetHoneypotLLMPlannerSummarySystem ||
-		len(provider.requests[1].System) != 9 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
-		provider.requests[1].System[3] != targetHoneypotLLMRelatedActivitySystem ||
-		provider.requests[1].System[4] != targetHoneypotLLMActivityEndpointSystem ||
-		provider.requests[1].System[5] != targetHoneypotLLMActivityMatchBasisSystem ||
-		provider.requests[1].System[6] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[1].System[7] != targetHoneypotLLMPlannerSummarySystem ||
-		provider.requests[1].System[8] != targetHoneypotLLMFormatRetrySystem ||
+		provider.requests[0].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
+		provider.requests[0].System[4] != targetHoneypotLLMRelatedActivitySystem ||
+		provider.requests[0].System[5] != targetHoneypotLLMActivityEndpointSystem ||
+		provider.requests[0].System[6] != targetHoneypotLLMActivityMatchBasisSystem ||
+		provider.requests[0].System[7] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[0].System[8] != targetHoneypotLLMPlannerSummarySystem ||
+		len(provider.requests[1].System) != 10 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
+		provider.requests[1].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
+		provider.requests[1].System[4] != targetHoneypotLLMRelatedActivitySystem ||
+		provider.requests[1].System[5] != targetHoneypotLLMActivityEndpointSystem ||
+		provider.requests[1].System[6] != targetHoneypotLLMActivityMatchBasisSystem ||
+		provider.requests[1].System[7] != targetHoneypotLLMAssetAnchorSystem ||
+		provider.requests[1].System[8] != targetHoneypotLLMPlannerSummarySystem ||
+		provider.requests[1].System[9] != targetHoneypotLLMFormatRetrySystem ||
 		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() {
 		t.Fatalf("format retry system/evidence mismatch: first_system=%d second_system=%d", len(provider.requests[0].System), len(provider.requests[1].System))
 	}
