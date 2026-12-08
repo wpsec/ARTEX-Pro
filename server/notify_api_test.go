@@ -92,9 +92,18 @@ func newNotifyFixture(t *testing.T) *notifyFixture {
 	return f
 }
 
-// record 走真实的证据写入路径落一条漏洞，返回 finding id。
-// 这条路会在**同一事务**里登记推送事件——正是本功能的挂点。
+const notifyTestCVSSVector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:P/VC:H/VI:L/VA:H/SC:N/SI:N/SA:N"
+
+// record 走真实的证据写入路径落一条漏洞，并补齐测试所需的最终交付报告。
 func (f *notifyFixture) record(t *testing.T, vulnclass, severity string) int64 {
+	t.Helper()
+	findingID := f.recordWithoutReport(t, vulnclass, severity)
+	f.completeFindingReport(t, findingID)
+	return findingID
+}
+
+// recordWithoutReport 留下 reporter 尚未完成的漏洞，用于验证通知不会提前送达。
+func (f *notifyFixture) recordWithoutReport(t *testing.T, vulnclass, severity string) int64 {
 	t.Helper()
 	out, err := f.s.evidenceStore().Record(context.Background(), db.RecordFindingInput{
 		TaskID:        f.taskID,
@@ -110,6 +119,19 @@ func (f *notifyFixture) record(t *testing.T, vulnclass, severity string) int64 {
 		t.Fatalf("记录漏洞失败: %v", err)
 	}
 	return out.FindingID
+}
+
+func (f *notifyFixture) completeFindingReport(t *testing.T, findingID int64) {
+	t.Helper()
+	report, err := f.pg.GetFindingDeliveryReport(f.taskID, findingID)
+	if err != nil || report == nil {
+		t.Fatalf("读取漏洞交付报告失败: report=%v err=%v", report, err)
+	}
+	content := "CVSS 4.0：" + notifyTestCVSSVector + " 评分 7.2（高危）\n描述：已完成测试和评估。"
+	if err := f.pg.SaveFindingDeliveryReport(context.Background(), f.taskID, findingID,
+		report.CurrentEvidenceVersion, content, notifyTestCVSSVector); err != nil {
+		t.Fatalf("保存完成的漏洞交付报告失败: %v", err)
+	}
 }
 
 // channel 读回渠道配置（供逐渠道调用 stepX 使用）。
@@ -254,6 +276,48 @@ func TestNotifyEndToEndRealtimeDelivery(t *testing.T) {
 	}
 	if pending != 0 {
 		t.Fatalf("投递后仍有 %d 条未标记 sent", pending)
+	}
+}
+
+func TestNotifyWaitsForCurrentFindingReport(t *testing.T) {
+	f := newNotifyFixture(t)
+	hook := newFakeWebhook(t)
+	chID := f.createChannel(t, map[string]any{
+		"name":   "等待报告完成",
+		"kind":   notify.KindDingTalk,
+		"config": map[string]any{"webhook": hook.URL},
+	})
+	findingID := f.recordWithoutReport(t, "待完成测试的漏洞", "high")
+
+	f.deliver(t, chID, "")
+	if hook.count() != 0 {
+		t.Fatalf("交付报告未完成时不应发送，实际发送 %d 条", hook.count())
+	}
+	var attempts int
+	if err := f.pg.QueryRow(`SELECT attempts FROM notification_deliveries WHERE channel_id=$1 LIMIT 1`, chID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 {
+		t.Fatalf("未完成报告的投递不应消耗重试次数，得到 %d", attempts)
+	}
+
+	f.completeFindingReport(t, findingID)
+	if _, err := f.pg.Exec(`UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, findingID); err != nil {
+		t.Fatal(err)
+	}
+	f.deliver(t, chID, "")
+	if hook.count() != 0 {
+		t.Fatalf("报告对应的证据版本已过期时不应发送，实际发送 %d 条", hook.count())
+	}
+
+	f.completeFindingReport(t, findingID)
+	f.deliver(t, chID, "")
+	if hook.count() != 1 {
+		t.Fatalf("最新报告完成后应发送 1 条，实际 %d 条", hook.count())
+	}
+	body := markdownText(t, hook.last(t))
+	if strings.Contains(body, "待评估") || !strings.Contains(body, "CVSS 4.0：7.2") {
+		t.Fatalf("通知应展示最终评分且不能含待评估占位：\n%s", body)
 	}
 }
 

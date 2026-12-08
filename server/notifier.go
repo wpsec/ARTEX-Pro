@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,7 +58,8 @@ const (
 	notifyMaxSendsPerChannelPerTick = 5
 	// notifySendTimeout 是单次投递的超时。它同时决定上一条常量的取值，
 	// 两者相乘不能超过 notifyLease，见 TestNotifyTickBudgetFitsWithinLease。
-	notifySendTimeout = 30 * time.Second
+	notifySendTimeout          = 30 * time.Second
+	findingReportPendingReason = "等待漏洞测试和 CVSS 4.0 评估完成后推送"
 )
 
 // notifyBackoff 是失败重试的退避序列，下标为已尝试次数。
@@ -244,6 +246,12 @@ func (n *Notifier) sendRealtimeDeliveries(ctx context.Context, ch *db.Notificati
 			_ = n.pg.FailDeliveries(ctx, []int64{dl.ID}, err.Error())
 			continue
 		}
+		if len(msg.Items) == 1 && msg.Items[0].IsFindingNotification() && msg.Items[0].CVSSScore == "" {
+			if err := n.pg.DeferDeliveries(ctx, []int64{dl.ID}, findingReportPendingReason); err != nil {
+				log.Printf("[notify] 延迟未完成评估的漏洞投递失败 delivery=%d: %v", dl.ID, err)
+			}
+			continue
+		}
 		n.send(ctx, channel, cfg, msg, []*db.NotificationDelivery{dl})
 	}
 }
@@ -277,6 +285,22 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error())
 		return
 	}
+	readyItems := make([]notify.Item, 0, len(msg.Items))
+	readyDeliveries := make([]*db.NotificationDelivery, 0, len(included))
+	var waiting []*db.NotificationDelivery
+	for i, item := range msg.Items {
+		if item.IsFindingNotification() && item.CVSSScore == "" {
+			waiting = append(waiting, included[i])
+			continue
+		}
+		readyItems = append(readyItems, item)
+		readyDeliveries = append(readyDeliveries, included[i])
+	}
+	if len(waiting) > 0 {
+		if err := n.pg.DeferDeliveries(ctx, deliveryIDs(waiting), findingReportPendingReason); err != nil {
+			log.Printf("[notify] 延迟未完成评估的汇总投递失败 ids=%v: %v", deliveryIDs(waiting), err)
+		}
+	}
 	// 快照坏掉、没能进消息的那些投递要显式判失败。不这么做的话它们会留在
 	// included 之外、既不进消息也不进失败列表——发送成功时它们的状态会被
 	// 之后的批量标记漏掉，永远停在 sending 直到租约过期被反复领取。
@@ -287,9 +311,13 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 		}
 		log.Printf("[notify] 跳过 %d 条快照无法解析的投递 channel=%d", len(skipped), ch.ID)
 	}
+	if len(readyItems) == 0 {
+		return
+	}
+	msg.Items = readyItems
 	// 只把进了消息的那些交给 send：included[i] 与 msg.Items[i] 严格对应，
 	// send 依赖这个对应关系把「渠道回报装下了前 K 条」落到正确的投递行上。
-	n.send(ctx, channel, cfg, msg, included)
+	n.send(ctx, channel, cfg, msg, readyDeliveries)
 }
 
 // send 投递并按结果流转状态。
@@ -501,7 +529,8 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 	}
 	if report, reportErr := n.pg.GetFindingDeliveryReport(snap.TaskID, snap.FindingID); reportErr != nil {
 		log.Printf("[notify] 读取 CVSS 4.0 评分失败 finding=%d: %v", snap.FindingID, reportErr)
-	} else if report != nil {
+	} else if report != nil && report.Exists && report.EvidenceVersion == report.CurrentEvidenceVersion &&
+		strings.TrimSpace(report.Content) != "" {
 		item.CVSSScore = notify.CVSS4ScoreFromReport(report.Content, report.CVSSVector)
 	}
 	if baseURL != "" {

@@ -1108,7 +1108,7 @@ func (s *Server) avoidTaskTargetHoneypot(task *Task, taskID int64, pg *db.DB, in
 			Name:              "已识别目标蜜罐并规避",
 			VulnClass:         "目标蜜罐规避",
 			Severity:          "critical",
-			Summary:           "该服务端点已自动规避，后续漏洞通知与报告已抑制；处置记录见任务安全事件。",
+			Summary:           taskTargetHoneypotNotificationSummary([]taskTargetHoneypotNotificationContext{{Protocol: result.Risk.ApplicationProtocol, Scheme: result.Risk.Scheme, Confidence: result.Risk.Confidence, Status: result.Risk.Status}}),
 			AssetIDs:          []int64{input.AssetID},
 			HoneypotEndpoints: taskTargetHoneypotNotificationEndpoints(pg, []taskTargetHoneypotNotificationTarget{{AssetID: input.AssetID, Port: input.Port, Scheme: input.Scheme}}),
 		}); err != nil {
@@ -1157,7 +1157,7 @@ func (s *Server) applyTargetHoneypotLLMOutcome(taskID int64, assessment string, 
 		Name:              "LLM 已确认蜜罐并隔离服务端点",
 		VulnClass:         "目标蜜罐隔离",
 		Severity:          "critical",
-		Summary:           "LLM 高置信裁定已隔离本任务的精确服务端点；同主机其他服务不受影响。",
+		Summary:           taskTargetHoneypotNotificationSummary([]taskTargetHoneypotNotificationContext{{Protocol: risk.ApplicationProtocol, Scheme: risk.Scheme, Confidence: "high", Status: risk.Status}}),
 		AssetIDs:          []int64{risk.AssetID},
 		HoneypotEndpoints: taskTargetHoneypotNotificationEndpoints(pg, []taskTargetHoneypotNotificationTarget{{AssetID: risk.AssetID, Port: *risk.Port, Scheme: risk.Scheme}}),
 	}); err != nil {
@@ -1209,10 +1209,17 @@ func (s *Server) avoidTaskTargetHoneypotAssetBehaviorCluster(task *Task, taskID 
 	}
 	if applied {
 		endpoints := make([]taskTargetHoneypotNotificationTarget, 0, len(results))
+		contexts := make([]taskTargetHoneypotNotificationContext, 0, len(results))
 		for _, result := range results {
 			if result == nil || result.Risk == nil || !result.AvoidanceApplied || result.Risk.Port == nil {
 				continue
 			}
+			contexts = append(contexts, taskTargetHoneypotNotificationContext{
+				Protocol:   result.Risk.ApplicationProtocol,
+				Scheme:     result.Risk.Scheme,
+				Confidence: result.Risk.Confidence,
+				Status:     result.Risk.Status,
+			})
 			endpoints = append(endpoints, taskTargetHoneypotNotificationTarget{
 				AssetID: result.Risk.AssetID,
 				Port:    *result.Risk.Port,
@@ -1226,7 +1233,7 @@ func (s *Server) avoidTaskTargetHoneypotAssetBehaviorCluster(task *Task, taskID 
 			Name:              "已识别多服务蜜罐并自动规避",
 			VulnClass:         "目标蜜罐规避",
 			Severity:          "critical",
-			Summary:           "同一任务范围内的主机在多个服务端点出现相互印证的行为异常，系统已自动规避有风险证据的端点，并抑制该主机的漏洞报告。",
+			Summary:           taskTargetHoneypotNotificationSummary(contexts),
 			AssetIDs:          assetIDs,
 			HoneypotEndpoints: taskTargetHoneypotNotificationEndpoints(pg, endpoints),
 		}); err != nil {
@@ -1288,6 +1295,70 @@ type taskTargetHoneypotNotificationTarget struct {
 	AssetID int64
 	Port    int
 	Scheme  string
+}
+
+type taskTargetHoneypotNotificationContext struct {
+	Protocol   string
+	Scheme     string
+	Confidence string
+	Status     string
+}
+
+func taskTargetHoneypotNotificationSummary(contexts []taskTargetHoneypotNotificationContext) string {
+	services := make([]string, 0, len(contexts))
+	seenServices := make(map[string]struct{}, len(contexts))
+	highInteraction, lowInteraction := false, false
+	isolated, avoided := false, false
+	for _, item := range contexts {
+		service := taskTargetHoneypotServiceLabel(item.Protocol, item.Scheme)
+		if _, exists := seenServices[service]; !exists {
+			seenServices[service] = struct{}{}
+			services = append(services, service)
+		}
+		if item.Confidence == "high" {
+			highInteraction = true
+		} else {
+			lowInteraction = true
+		}
+		if item.Status == db.TaskTargetHoneypotStatusIsolated {
+			isolated = true
+		} else {
+			avoided = true
+		}
+	}
+	if len(services) == 0 {
+		services = append(services, "未知服务")
+	}
+	interaction := "低交互"
+	if highInteraction && lowInteraction {
+		interaction = "高、低交互"
+	} else if highInteraction {
+		interaction = "高交互"
+	}
+	action := "规避"
+	if isolated && avoided {
+		action = "隔离并规避"
+	} else if isolated {
+		action = "隔离"
+	}
+	return fmt.Sprintf("根据蜜罐线索，证实该资产为 %s 蜜罐服务，%s，已%s。",
+		strings.Join(services, "、"), interaction, action)
+}
+
+func taskTargetHoneypotServiceLabel(protocol, scheme string) string {
+	labels := map[string]string{
+		"amqp": "AMQP", "dns": "DNS", "ftp": "FTP", "http": "HTTP", "https": "HTTPS",
+		"kafka": "Kafka", "ldap": "LDAP", "memcached": "Memcached", "mongodb": "MongoDB",
+		"mssql": "MSSQL", "mqtt": "MQTT", "mysql": "MySQL", "postgresql": "PostgreSQL",
+		"redis": "Redis", "smtp": "SMTP", "ssh": "SSH", "tcp": "TCP", "telnet": "Telnet",
+	}
+	if label := labels[strings.ToLower(strings.TrimSpace(protocol))]; label != "" {
+		return label
+	}
+	if label := labels[strings.ToLower(strings.TrimSpace(scheme))]; label != "" {
+		return label
+	}
+	return "未知服务"
 }
 
 // taskTargetHoneypotNotificationEndpoints 只由已落入任务范围的资产与规避规则

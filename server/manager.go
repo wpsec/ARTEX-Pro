@@ -953,9 +953,16 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if opts.CyberspaceProviderIDs == nil {
 		opts.CyberspaceProviderIDs = []string{}
 	}
-	// Capture the default once so a runtime settings change never mutates an
-	// in-progress task's execution boundary or invalidates collected evidence.
-	opts.AntiHoneypotEnabled = m.AntiHoneypotEnabled()
+	// Capture the task selection so later global setting changes never mutate an
+	// in-progress task's execution boundary or invalidate collected evidence.
+	if opts.AntiHoneypotEnabledOverride != nil {
+		if *opts.AntiHoneypotEnabledOverride && !m.AntiHoneypotEnabled() {
+			return nil, errAntiHoneypotDisabled
+		}
+		opts.AntiHoneypotEnabled = *opts.AntiHoneypotEnabledOverride
+	} else {
+		opts.AntiHoneypotEnabled = m.AntiHoneypotEnabled()
+	}
 	if len(opts.CompanyIDs) > 0 {
 		m.companyMu.Lock()
 		defer m.companyMu.Unlock()

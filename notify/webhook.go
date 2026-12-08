@@ -46,6 +46,7 @@ const webhookDefaultTemplate = `{
       "event_kind": {{json $it.EventKind}},
       "title": {{json $it.Title}},
       "severity": {{json $it.Severity}},
+      "targets": {{json $it.Targets}},
       "cvss_4": {{json $it.CVSSScore}},
       "honeypot_endpoints": {{json $it.HoneypotEndpoints}},
       "description": {{json $it.Summary}}
@@ -75,6 +76,7 @@ type webhookItem struct {
 	SeverityLabel     string
 	Summary           string
 	CVSSScore         string
+	Targets           []string
 	HoneypotEndpoints []string
 	Assets            []string
 	DetailURL         string
@@ -217,6 +219,7 @@ func newWebhookTemplateData(m Message) webhookTemplateData {
 			SeverityLabel:     SeverityLabel(it.Severity),
 			Summary:           it.Summary,
 			CVSSScore:         it.CVSSScore,
+			Targets:           append([]string(nil), it.Assets...),
 			HoneypotEndpoints: append([]string{}, it.HoneypotEndpoints...),
 			Assets:            append([]string{}, it.Assets...),
 			DetailURL:         it.DetailURL,

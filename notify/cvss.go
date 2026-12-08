@@ -10,7 +10,7 @@ import (
 var cvss4ScoreLine = regexp.MustCompile(`(?m)^\s*CVSS\s*4\.0\s*[：:]\s*(CVSS:4\.0/\S+)\s+评分\s*([0-9]+(?:\.[0-9]+)?)`)
 
 // CVSS4ScoreFromReport 只接受已保存报告头中与规范化向量一致的数值分数。报告尚未
-// 生成、向量不匹配或写的是“待复核”时返回空，通知端明确展示待评估而不猜测分数。
+// 生成、向量不匹配或写的是“待复核”时返回空，调用方应等待评估完成而不猜测分数。
 func CVSS4ScoreFromReport(content, vector string) string {
 	vector = strings.TrimSpace(vector)
 	if vector == "" {

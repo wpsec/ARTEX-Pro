@@ -157,9 +157,11 @@ type TaskCreateOptions struct {
 	// CoverageEnabled 是「资产覆盖度功能」开关;nil=默认开(true)，让不关心该开关的创建
 	// 路径(编排 spawn、老 API)沿用原行为。仅 web 创建任务时可显式传 false 关闭。
 	CoverageEnabled *bool
-	// AntiHoneypotEnabled comes from the operator setting at task creation and is
-	// deliberately not supplied by an API caller.
-	AntiHoneypotEnabled bool
+	// AntiHoneypotEnabled captures the system default when no task override was
+	// selected. The override pointer distinguishes an explicit opt-out from an
+	// older caller that still relies on the system default.
+	AntiHoneypotEnabled         bool
+	AntiHoneypotEnabledOverride *bool
 	// A nil provider list retains the behavior of tasks created before per-task selection.
 	CyberspaceProviderIDs []string
 	// CyberspaceAuthorizationConfirmed asks the storage layer to persist the
@@ -174,6 +176,9 @@ type TaskCreateOptions struct {
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
 // and the ordered task LLM chain in one transaction.
 func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOptions) (*Task, error) {
+	if opts.AntiHoneypotEnabledOverride != nil {
+		opts.AntiHoneypotEnabled = *opts.AntiHoneypotEnabledOverride
+	}
 	window, err := ValidateTaskRunWindow(opts.RunWindow)
 	if err != nil {
 		return nil, err

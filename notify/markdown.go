@@ -170,11 +170,12 @@ func writeItem(b *strings.Builder, it Item, prefix string, single bool) {
 			}
 		}
 	} else if it.IsFindingNotification() {
-		score := it.CVSSScore
-		if score == "" {
-			score = "待评估"
+		if len(it.Assets) > 0 {
+			fmt.Fprintf(b, "目标：%s\n", markdownText(strings.Join(it.Assets, "，"), 0))
 		}
-		fmt.Fprintf(b, "CVSS 4.0：%s\n", markdownText(score, 0))
+		if it.CVSSScore != "" {
+			fmt.Fprintf(b, "CVSS 4.0：%s\n", markdownText(it.CVSSScore, 0))
+		}
 	}
 	description := markdownText(it.Summary, maxSummaryRunes)
 	if description == "" {

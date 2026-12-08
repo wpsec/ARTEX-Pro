@@ -88,12 +88,13 @@ func htmlItem(it Item, full bool) string {
 				fmt.Fprintf(&b, `<div style="margin-top:8px;">蜜罐资产：%s</div>`, htmlEscape(endpoint))
 			}
 		}
-	} else {
-		score := it.CVSSScore
-		if score == "" {
-			score = "待评估"
+	} else if it.IsFindingNotification() {
+		if len(it.Assets) > 0 {
+			fmt.Fprintf(&b, `<div style="margin-top:8px;">目标：%s</div>`, htmlEscape(OneLine(strings.Join(it.Assets, "，"), 0)))
 		}
-		fmt.Fprintf(&b, `<div style="margin-top:8px;">CVSS 4.0：%s</div>`, htmlEscape(OneLine(score, 0)))
+		if it.CVSSScore != "" {
+			fmt.Fprintf(&b, `<div style="margin-top:8px;">CVSS 4.0：%s</div>`, htmlEscape(OneLine(it.CVSSScore, 0)))
+		}
 	}
 	description := OneLine(it.Summary, maxSummaryRunes)
 	if description == "" {

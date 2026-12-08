@@ -110,6 +110,73 @@ func TestAvoidTaskTargetHoneypotCreatesAndFansOutTaskNotification(t *testing.T) 
 	}
 }
 
+func TestTaskTargetHoneypotNotificationSummaryReflectsEvidence(t *testing.T) {
+	high := taskTargetHoneypotNotificationSummary([]taskTargetHoneypotNotificationContext{{
+		Protocol: "redis", Scheme: "tcp", Confidence: "high", Status: db.TaskTargetHoneypotStatusIsolated,
+	}})
+	if want := "根据蜜罐线索，证实该资产为 Redis 蜜罐服务，高交互，已隔离。"; high != want {
+		t.Fatalf("高交互告警=%q，期望 %q", high, want)
+	}
+
+	low := taskTargetHoneypotNotificationSummary([]taskTargetHoneypotNotificationContext{{
+		Protocol: "", Scheme: "https", Confidence: "low", Status: db.TaskTargetHoneypotStatusAvoided,
+	}})
+	if want := "根据蜜罐线索，证实该资产为 HTTPS 蜜罐服务，低交互，已规避。"; low != want {
+		t.Fatalf("低交互告警=%q，期望 %q", low, want)
+	}
+
+	unknownProtocol := taskTargetHoneypotNotificationSummary([]taskTargetHoneypotNotificationContext{{
+		Scheme: "tcp", Confidence: "medium", Status: db.TaskTargetHoneypotStatusAvoided,
+	}})
+	if want := "根据蜜罐线索，证实该资产为 TCP 蜜罐服务，低交互，已规避。"; unknownProtocol != want {
+		t.Fatalf("通用 TCP 告警=%q，期望 %q", unknownProtocol, want)
+	}
+}
+
+func TestCreateTaskCanOptOutOfSystemHoneypotPolicy(t *testing.T) {
+	s, _, request := trafficEvidenceServer(t)
+	previous := s.m.AntiHoneypotEnabled()
+	t.Cleanup(func() {
+		if err := s.m.pg.SetBool(settingAntiHoneypotEnabled, previous); err != nil {
+			t.Errorf("恢复系统蜜罐策略失败: %v", err)
+		}
+	})
+	if err := s.m.pg.SetBool(settingAntiHoneypotEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	response := request(http.MethodPost, "/api/tasks", `{"description":"fixture target","goal":"verify policy snapshot","honeypot_avoidance_enabled":false}`)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("显式关闭任务级蜜罐对抗策略应创建成功，status=%d body=%s", response.Code, response.Body)
+	}
+	var created struct {
+		ID                string `json:"id"`
+		HoneypotAvoidance bool   `json:"honeypot_avoidance_enabled"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil {
+		t.Fatalf("解析任务创建结果失败: %v", err)
+	}
+	id, err := strconv.ParseInt(created.ID, 10, 64)
+	if err != nil || id <= 0 {
+		t.Fatalf("创建任务未返回有效 id: %q err=%v", created.ID, err)
+	}
+	t.Cleanup(func() {
+		if err := s.m.pg.DeleteTask(id); err != nil {
+			t.Errorf("清理测试任务失败: %v", err)
+		}
+	})
+	if created.HoneypotAvoidance {
+		t.Fatal("任务显式关闭后仍继承了系统蜜罐策略")
+	}
+
+	if err := s.m.pg.SetBool(settingAntiHoneypotEnabled, false); err != nil {
+		t.Fatal(err)
+	}
+	rejected := request(http.MethodPost, "/api/tasks", `{"description":"fixture target","goal":"verify policy boundary","honeypot_avoidance_enabled":true}`)
+	if rejected.Code != http.StatusBadRequest {
+		t.Fatalf("系统未启用时任务不能单独开启蜜罐策略，status=%d body=%s", rejected.Code, rejected.Body)
+	}
+}
+
 func TestTaskSecurityAndHoneypotCollectionsArePaged(t *testing.T) {
 	pg := openSandboxIntegrationDB(t)
 	taskRow, err := pg.CreateTaskWithOptions("任务集合分页测试", "验证安全事件与蜜罐记录分页", db.TaskCreateOptions{AntiHoneypotEnabled: true})

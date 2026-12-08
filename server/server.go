@@ -41,6 +41,7 @@ var BuildVersion = "dev"
 const antiHoneypotRunnerCheckTimeout = 3 * time.Second
 
 var errAntiHoneypotRunnerUnavailable = errors.New("蜜罐识别与规避 Runner 未就绪")
+var errAntiHoneypotDisabled = errors.New("系统未启用蜜罐识别与规避，任务不能单独开启")
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -205,7 +206,14 @@ func (s *Server) checkAntiHoneypotRunner(ctx context.Context) error {
 func (s *Server) createTaskWithOptions(ctx context.Context, description, goal string, opts db.TaskCreateOptions) (*Task, error) {
 	s.antiHoneypotMu.Lock()
 	defer s.antiHoneypotMu.Unlock()
-	if s.m.AntiHoneypotEnabled() {
+	enabled := s.m.AntiHoneypotEnabled()
+	if opts.AntiHoneypotEnabledOverride != nil {
+		enabled = *opts.AntiHoneypotEnabledOverride
+		if enabled && !s.m.AntiHoneypotEnabled() {
+			return nil, errAntiHoneypotDisabled
+		}
+	}
+	if enabled {
 		if err := s.checkAntiHoneypotRunner(ctx); err != nil {
 			return nil, fmt.Errorf("%w: %v", errAntiHoneypotRunnerUnavailable, err)
 		}
@@ -1701,18 +1709,19 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string   `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
-	CategoryID           *int64   `json:"category_id,omitempty"`
-	Description          string   `json:"description"`
-	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`    // 指定运行本任务的 LLM 配置;省略/null=用激活配置
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"`   // 有序任务级配置链;第一项初始生效
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"`   // 仅直接、只读继承的来源任务
-	CompanyIDs           []int64  `json:"company_ids,omitempty"`       // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
-	TimeoutSeconds       int      `json:"timeout_seconds"`             // 任务级超时(秒);0/省略=不限时
-	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
-	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
-	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	Name                     string   `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
+	CategoryID               *int64   `json:"category_id,omitempty"`
+	Description              string   `json:"description"`
+	Goal                     string   `json:"goal"`
+	LLMProfileID             *int64   `json:"llm_profile_id,omitempty"`             // 指定运行本任务的 LLM 配置;省略/null=用激活配置
+	LLMProfileIDs            []int64  `json:"llm_profile_ids,omitempty"`            // 有序任务级配置链;第一项初始生效
+	SourceTaskIDs            []string `json:"source_task_ids,omitempty"`            // 仅直接、只读继承的来源任务
+	CompanyIDs               []int64  `json:"company_ids,omitempty"`                // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
+	TimeoutSeconds           int      `json:"timeout_seconds"`                      // 任务级超时(秒);0/省略=不限时
+	PlanHeartbeatSeconds     int      `json:"plan_heartbeat_seconds"`               // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
+	SeedFirstIntent          *bool    `json:"seed_first_intent,omitempty"`          // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
+	CoverageEnabled          *bool    `json:"coverage_enabled,omitempty"`           // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	HoneypotAvoidanceEnabled *bool    `json:"honeypot_avoidance_enabled,omitempty"` // 新建任务的沙箱隔离与蜜罐捕获对抗策略；省略时沿用系统默认。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules          []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 	RunWindow               *db.TaskRunWindow      `json:"run_window,omitempty"`
@@ -1833,6 +1842,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled:                  req.CoverageEnabled,
+		AntiHoneypotEnabledOverride:      req.HoneypotAvoidanceEnabled,
 		InterceptRules:                   interceptRules,
 		RunWindow:                        window,
 		CyberspaceProviderIDs:            req.CyberspaceProviderIDs,
@@ -1840,6 +1850,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		CyberspaceAuthorizationScopes:    automaticCyberspaceScopes,
 	})
 	if err != nil {
+		if errors.Is(err, errAntiHoneypotDisabled) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if errors.Is(err, errAntiHoneypotRunnerUnavailable) {
 			writeErr(w, http.StatusServiceUnavailable, "蜜罐识别与规避 Runner 未就绪，拒绝创建任务："+err.Error())
 			return

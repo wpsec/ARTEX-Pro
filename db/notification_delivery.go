@@ -9,6 +9,19 @@ import (
 	"time"
 )
 
+const findingNotificationReportReadySQL = `EXISTS (
+	SELECT 1
+	FROM finding_delivery_reports notify_report
+	JOIN findings notify_finding
+	  ON notify_finding.id = notify_report.finding_id
+	 AND notify_finding.task_id = notify_report.task_id
+	WHERE notify_report.finding_id = e.finding_id
+	  AND notify_finding.evidence_version = notify_report.evidence_version
+	  AND notify_report.cvss_vector LIKE 'CVSS:4.0/%'
+	  AND position(notify_report.cvss_vector in notify_report.content) > 0
+	  AND notify_report.content ~ 'CVSS[[:space:]]+4[.]0[[:space:]]*[:：][[:space:]]*CVSS:4[.]0/[^[:space:]]+[[:space:]]+评分[[:space:]]+[0-9]+([.][0-9]+)?'
+)`
+
 // 本文件是投递任务的领取与状态流转。
 //
 // 领取用「租约」而非长事务：把行置为 sending 并把 next_attempt_at 推到未来作为
@@ -133,6 +146,7 @@ LEFT JOIN findings f ON f.id = e.finding_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
   AND c.enabled AND c.mode = $4
 		  AND (f.id IS NULL OR ` + findingTargetHoneypotNotSuppressedSQL + `)
+		  AND (e.finding_id IS NULL OR ` + findingNotificationReportReadySQL + `)
 ORDER BY dd.next_attempt_at, dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $5`,
@@ -227,6 +241,7 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
   WHERE d.channel_id = $1 AND d.state IN ($2,$3) AND c.enabled
 		  AND e.kind NOT IN ('task_llm_error','task_honeypot_detected')
 			  AND (f.id IS NULL OR `+findingTargetHoneypotNotSuppressedSQL+`)
+			  AND (e.finding_id IS NULL OR `+findingNotificationReportReadySQL+`)
   GROUP BY d.channel_id
   HAVING min(d.created_at) <= now() - make_interval(secs => $4)
 )`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds())).Scan(&due)
@@ -266,6 +281,7 @@ LEFT JOIN findings f ON f.id = e.finding_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now() AND c.enabled
 	  AND e.kind NOT IN ('task_llm_error','task_honeypot_detected')
 		  AND (f.id IS NULL OR ` + findingTargetHoneypotNotSuppressedSQL + `)
+		  AND (e.finding_id IS NULL OR ` + findingNotificationReportReadySQL + `)
 ORDER BY dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $4`,

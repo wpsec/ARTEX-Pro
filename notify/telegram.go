@@ -147,11 +147,12 @@ func telegramItemDetails(it Item) string {
 			}
 		}
 	} else if it.IsFindingNotification() {
-		score := it.CVSSScore
-		if score == "" {
-			score = "待评估"
+		if len(it.Assets) > 0 {
+			b.WriteString("目标：" + OneLine(strings.Join(it.Assets, "，"), 0) + "\n")
 		}
-		b.WriteString("CVSS 4.0：" + OneLine(score, 0) + "\n")
+		if it.CVSSScore != "" {
+			b.WriteString("CVSS 4.0：" + OneLine(it.CVSSScore, 0) + "\n")
+		}
 	}
 	description := OneLine(it.Summary, maxSummaryRunes)
 	if description == "" {

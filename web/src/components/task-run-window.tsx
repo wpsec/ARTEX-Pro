@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import type { Task, TaskRunWindow } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 export function defaultRunWindow(): TaskRunWindow {
   return { start_at: "", pause_at: "", time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
@@ -25,22 +26,30 @@ export function defaultRunWindow(): TaskRunWindow {
 export function TaskRunWindowFields({
   value,
   onChange,
+  disabled = false,
 }: {
   value: TaskRunWindow;
   onChange: (value: TaskRunWindow) => void;
+  disabled?: boolean;
 }) {
   const legacyDaily = value.end !== undefined && !value.start_at && !value.pause_at;
   return (
-    <div className="grid gap-3">
+    <div className={cn("grid gap-3", disabled && "opacity-50")}>
       {legacyDaily ? (
         <>
           <Label className="grid gap-1.5">
             旧版每日暂停时间
-            <Input type="time" value={value.end ?? ""} onChange={(event) => onChange({ ...value, end: event.target.value })} />
+            <Input
+              type="time"
+              value={value.end ?? ""}
+              disabled={disabled}
+              onChange={(event) => onChange({ ...value, end: event.target.value })}
+            />
           </Label>
           <button
             type="button"
             className="text-left text-primary text-sm underline-offset-4 hover:underline"
+            disabled={disabled}
             onClick={() => onChange({ start_at: "", pause_at: "", time_zone: value.time_zone })}
           >
             改为指定日期的一次性定时任务
@@ -53,6 +62,7 @@ export function TaskRunWindowFields({
             <Input
               type="datetime-local"
               value={value.start_at ?? ""}
+              disabled={disabled}
               onChange={(event) => onChange({ ...value, end: undefined, start_at: event.target.value })}
             />
           </Label>
@@ -61,6 +71,7 @@ export function TaskRunWindowFields({
             <Input
               type="datetime-local"
               value={value.pause_at ?? ""}
+              disabled={disabled}
               onChange={(event) => onChange({ ...value, end: undefined, pause_at: event.target.value })}
             />
           </Label>
@@ -70,6 +81,7 @@ export function TaskRunWindowFields({
         时区
         <Input
           value={value.time_zone}
+          disabled={disabled}
           placeholder="Asia/Shanghai"
           onChange={(event) => onChange({ ...value, time_zone: event.target.value })}
         />

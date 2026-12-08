@@ -3182,6 +3182,10 @@ function CreateTaskSheet({
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
   const [runWindowEnabled, setRunWindowEnabled] = React.useState(false);
   const [runWindow, setRunWindow] = React.useState(defaultRunWindow);
+  const [honeypotAvoidanceAvailable, setHoneypotAvoidanceAvailable] = React.useState(false);
+  const [honeypotAvoidanceSettingsLoaded, setHoneypotAvoidanceSettingsLoaded] = React.useState(false);
+  const [honeypotAvoidanceSettingsFailed, setHoneypotAvoidanceSettingsFailed] = React.useState(false);
+  const [honeypotAvoidanceEnabled, setHoneypotAvoidanceEnabled] = React.useState(false);
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
@@ -3221,6 +3225,32 @@ function CreateTaskSheet({
     };
   }, [open]);
 
+  React.useEffect(() => {
+    if (!open) return;
+    let active = true;
+    api
+      .settings()
+      .then((settings) => {
+        if (!active) return;
+        const enabled = settings.honeypot_avoidance_enabled ?? settings.anti_honeypot_enabled ?? false;
+        setHoneypotAvoidanceAvailable(enabled);
+        setHoneypotAvoidanceEnabled(enabled);
+        setHoneypotAvoidanceSettingsFailed(false);
+        setHoneypotAvoidanceSettingsLoaded(true);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setHoneypotAvoidanceAvailable(false);
+        setHoneypotAvoidanceEnabled(false);
+        setHoneypotAvoidanceSettingsFailed(true);
+        setHoneypotAvoidanceSettingsLoaded(true);
+        toast.error("读取沙箱隔离与蜜罐捕获对抗配置失败：" + (error as Error).message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
+
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
   async function pickFiles(files: FileList | null) {
@@ -3241,6 +3271,19 @@ function CreateTaskSheet({
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = ""; // allow re-picking the same file
     }
+  }
+
+  function localDateTimeNow(): string {
+    const now = new Date();
+    const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000);
+    return local.toISOString().slice(0, 16);
+  }
+
+  function honeypotAvoidanceHint(): string {
+    if (!honeypotAvoidanceSettingsLoaded) return "正在读取系统配置…";
+    if (honeypotAvoidanceSettingsFailed) return "读取系统配置失败；创建时将由服务端沿用系统默认策略。";
+    if (!honeypotAvoidanceAvailable) return "系统配置未开启此功能，当前任务不可勾选。";
+    return "默认开启；可在本任务中关闭。";
   }
 
   async function createTask() {
@@ -3284,6 +3327,7 @@ function CreateTaskSheet({
         runWindow: runWindowEnabled ? runWindow : undefined,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        honeypotAvoidanceEnabled: honeypotAvoidanceSettingsFailed ? undefined : honeypotAvoidanceEnabled,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3302,6 +3346,7 @@ function CreateTaskSheet({
       setTimeoutMin("");
       setRunWindowEnabled(false);
       setRunWindow(defaultRunWindow());
+      setHoneypotAvoidanceEnabled(honeypotAvoidanceAvailable);
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
@@ -3326,6 +3371,10 @@ function CreateTaskSheet({
           setRedTeamSpecialEnabled(false);
           setCyberspaceProviderIDs([]);
           setCyberspaceProviderError(false);
+          setHoneypotAvoidanceAvailable(false);
+          setHoneypotAvoidanceSettingsLoaded(false);
+          setHoneypotAvoidanceSettingsFailed(false);
+          setHoneypotAvoidanceEnabled(false);
         }
         setOpen(nextOpen);
       }}
@@ -3559,22 +3608,49 @@ function CreateTaskSheet({
             </FieldSet>
 
             <Field>
-              <Label htmlFor="enable-run-window" className="flex items-center gap-2">
+              <label htmlFor="task-honeypot-avoidance" className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  id="task-honeypot-avoidance"
+                  checked={honeypotAvoidanceEnabled}
+                  disabled={!honeypotAvoidanceAvailable || !honeypotAvoidanceSettingsLoaded || creating}
+                  onCheckedChange={(checked) => setHoneypotAvoidanceEnabled(checked === true)}
+                />
+                沙箱隔离与蜜罐捕获对抗
+              </label>
+              <FieldDescription>
+                测试环境将在沙箱中运行，并审计执行环境安全事件、识别目标蜜罐资产。
+                {honeypotAvoidanceHint()}
+              </FieldDescription>
+            </Field>
+
+            <Field>
+              <label htmlFor="enable-run-window" className="flex items-center gap-2 text-sm">
                 <Checkbox
                   id="enable-run-window"
                   checked={runWindowEnabled}
-                  onCheckedChange={(value) => setRunWindowEnabled(value === true)}
+                  disabled={creating}
+                  onCheckedChange={(value) => {
+                    const enabled = value === true;
+                    setRunWindowEnabled(enabled);
+                    if (enabled) {
+                      setRunWindow((current) => ({
+                        ...current,
+                        end: undefined,
+                        start_at: localDateTimeNow(),
+                      }));
+                    }
+                  }}
                 />
                 设置定时任务
-              </Label>
-              {runWindowEnabled && (
-                <>
-                  <TaskRunWindowFields value={runWindow} onChange={setRunWindow} />
-                  <FieldDescription>
-                    指定年月日自动启动和自动暂停，各执行一次。暂停后任务进入暂停状态，已有漏洞报告会继续补全。
-                  </FieldDescription>
-                </>
-              )}
+              </label>
+              <TaskRunWindowFields
+                value={runWindow}
+                onChange={setRunWindow}
+                disabled={!runWindowEnabled || creating}
+              />
+              <FieldDescription>
+                指定年月日自动启动和自动暂停，各执行一次。开启时自动启动时间填为当前时间；暂停后任务进入暂停状态，已有漏洞报告会继续补全。
+              </FieldDescription>
             </Field>
 
             {/* 高级参数默认折叠:超时/心跳/首个意图,展开才占空间,常用路径保持清爽。 */}
@@ -3653,7 +3729,7 @@ function CreateTaskSheet({
           <SheetClose asChild>
             <Button variant="outline">取消</Button>
           </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading}>
+          <Button onClick={createTask} disabled={creating || uploading || !honeypotAvoidanceSettingsLoaded}>
             {creating && <Spinner data-icon="inline-start" />}
             {creating ? "创建中" : "创建"}
           </Button>

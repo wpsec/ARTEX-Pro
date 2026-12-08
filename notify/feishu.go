@@ -165,11 +165,12 @@ func feishuItemLines(it Item) string {
 			}
 		}
 	} else if it.IsFindingNotification() {
-		score := it.CVSSScore
-		if score == "" {
-			score = "待评估"
+		if len(it.Assets) > 0 {
+			out += "\n\n目标：" + markdownText(strings.Join(it.Assets, "，"), 0)
 		}
-		out += fmt.Sprintf("\n\nCVSS 4.0：%s", markdownText(score, 0))
+		if it.CVSSScore != "" {
+			out += fmt.Sprintf("\n\nCVSS 4.0：%s", markdownText(it.CVSSScore, 0))
+		}
 	}
 	description := markdownText(it.Summary, maxSummaryRunes)
 	if description == "" {
