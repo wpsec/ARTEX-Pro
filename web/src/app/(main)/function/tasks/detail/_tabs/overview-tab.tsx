@@ -411,7 +411,7 @@ function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; 
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
   if (risk.status === "suspected" && risk.signal === "service_observation") {
     const assessment = risk.llm_assessment;
-    let label = "服务待 LLM 评估";
+    let label = "服务待 LLM 研判";
     if (assessment?.state === "failed") {
       label = "服务待复核";
     } else if (assessment?.assessment === "inconclusive" || assessment?.assessment === "needs_verification") {
@@ -466,7 +466,7 @@ function targetHoneypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | nu
   const assessment = risk.llm_assessment;
   if (!assessment) return null;
   if (assessment.state === "failed") {
-    return assessment.failure_class === "verdict_action_failed" ? "LLM 自动处置失败" : "LLM 建议不可用";
+    return assessment.failure_class === "verdict_action_failed" ? "LLM 自动处置失败" : "LLM 研判不可用";
   }
   if (assessment.state === "rejected") return "LLM 裁定已人工撤销";
   switch (assessment.assessment) {
@@ -484,7 +484,7 @@ function targetHoneypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | nu
     case "normal":
       return "LLM：倾向正常";
     default:
-      return "LLM：评估中";
+      return "LLM：研判中";
   }
 }
 
@@ -499,7 +499,7 @@ function targetHoneypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
       invalid_output: "模型回答未通过格式校验",
       verdict_action_failed: "模型已返回，但隔离或状态更新未成功",
     };
-    return `LLM 评估未完成：${failures[assessment.failure_class ?? ""] ?? "未知原因"}`;
+    return `LLM 研判未完成：${failures[assessment.failure_class ?? ""] ?? "未知原因"}`;
   }
   const reasons: Record<string, string> = {
     fixed_signals_support_suspicion: "固定线索支持可疑判断",
@@ -795,7 +795,7 @@ function TaskTargetHoneypotsCard({
                       </p>
                       {targetHoneypotLLMAssessmentLabel(risk) ? (
                         <p>
-                          <span className="text-foreground">LLM 建议：</span>
+                          <span className="text-foreground">LLM 研判：</span>
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <span className="cursor-help underline decoration-dotted underline-offset-2">
@@ -1069,7 +1069,7 @@ function ExpandableTaskText({ text }: { text: string }) {
       <p
         ref={contentRef}
         id={contentId}
-        className={`text-sm leading-6 whitespace-pre-wrap break-words ${expanded ? "" : "max-h-24 overflow-hidden"}`}
+        className={`w-full min-w-0 text-sm leading-6 whitespace-pre-wrap break-words ${expanded ? "" : "max-h-24 overflow-hidden"}`}
       >
         {text}
       </p>
@@ -1495,11 +1495,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">描述</div>
             <ExpandableTaskText text={task?.description?.trim() || "—"} />
           </div>
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">目标</div>
             <ExpandableTaskText text={task?.goal?.trim() || "—"} />
           </div>

@@ -147,7 +147,7 @@ function honeypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
   const assessment = risk.llm_assessment;
   if (!assessment) return null;
   if (assessment.state === "failed") {
-    return assessment.failure_class === "verdict_action_failed" ? "LLM 自动处置失败" : "LLM 建议不可用";
+    return assessment.failure_class === "verdict_action_failed" ? "LLM 自动处置失败" : "LLM 研判不可用";
   }
   switch (assessment.assessment) {
     case "confirmed_honeypot":
@@ -164,7 +164,7 @@ function honeypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
     case "normal":
       return "LLM：倾向正常";
     default:
-      return "LLM：评估中";
+      return "LLM：研判中";
   }
 }
 
@@ -179,7 +179,7 @@ function honeypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
       invalid_output: "模型回答未通过格式校验",
       verdict_action_failed: "模型已返回，但隔离或状态更新未成功",
     };
-    return `LLM 评估未完成：${failures[assessment.failure_class ?? ""] ?? "未知原因"}`;
+    return `LLM 研判未完成：${failures[assessment.failure_class ?? ""] ?? "未知原因"}`;
   }
   const reason: Record<string, string> = {
     fixed_signals_support_suspicion: "固定线索支持可疑判断",
@@ -641,10 +641,10 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     setRetryingRiskID(risk.id);
     try {
       await api.retryTaskTargetHoneypotLLMAssessment(taskId, risk.id);
-      toast.success("已按当前规则重新提交 LLM 评估");
+      toast.success("已按当前规则重新提交 LLM 研判");
       refresh();
     } catch (reason) {
-      toast.error(`重新评估失败：${String((reason as Error)?.message ?? reason)}`);
+      toast.error(`重新研判失败：${String((reason as Error)?.message ?? reason)}`);
     } finally {
       setRetryingRiskID(null);
     }
@@ -782,10 +782,10 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             className="gap-1 px-2 text-muted-foreground"
             disabled={retryingRiskID === risk.id}
             onClick={() => void retryTargetHoneypotLLMAssessment(risk)}
-            title="按当前 LLM 评估规则重新提交"
+            title="按当前 LLM 研判规则重新提交"
           >
             {retryingRiskID === risk.id ? <Spinner data-icon="inline-start" /> : null}
-            重新评估
+            重新研判
           </Button>
         )}
         <Button

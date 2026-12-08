@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion          = "target-honeypot-rules-v1"
-	targetHoneypotLLMPromptVersion        = "target-honeypot-assessment-v22"
+	targetHoneypotLLMPromptVersion        = "target-honeypot-assessment-v23"
 	targetHoneypotLLMTimeout              = 20 * time.Second
 	targetHoneypotLLMMaxInputBytes        = 256 << 10
 	targetHoneypotLLMRequestBodyLimit     = 64 << 10
@@ -188,8 +188,8 @@ recommended_verification 只能为 none、independent_request、cross_service_co
 
 confirmed_honeypot 且 confidence=high 会使控制面自动标记并隔离本任务的精确服务端点；normal 且 confidence=high 会关闭当前候选并标记为已解除；其它结论只展示建议。你只负责证据裁定，不能指定其他端点、扩大任务范围、修改既有拦截，也不能输出 verified、avoided、isolated 或自由文本。`
 
-const targetHoneypotLLMFormatRetrySystem = `上一次输出未通过固定 JSON 格式校验。请基于本条消息中的证据重新判断，并调用 submit_honeypot_assessment 提交完整裁定；不要输出 Markdown、SVG、解释或其它文本。若证据不足，使用 inconclusive。`
-const targetHoneypotLLMTextFormatRetrySystem = `当前模型接口不支持裁定工具调用。请基于同一证据重新判断，只输出一个符合 system 约束的 JSON 对象；不要输出 Markdown、SVG、解释或其它文本。若证据不足，使用 inconclusive。`
+const targetHoneypotLLMTextFormatRetrySystem = `请基于同一证据重新判断，只输出一个符合 system 约束的 JSON 对象；不要输出 Markdown、SVG、解释或其它文本。若证据不足，使用 inconclusive。`
+const targetHoneypotLLMToolSystem = `请通过 submit_honeypot_assessment 工具提交完整裁定，不要在正文中输出 Markdown、SVG、思考过程或解释。`
 
 const targetHoneypotLLMOutputToolName = "submit_honeypot_assessment"
 
@@ -1427,43 +1427,57 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 	started := time.Now()
 	temp := 0.0
 	request := llm.CompletionRequest{
-		System: []string{targetHoneypotLLMSystem, targetHoneypotLLMAdversarialSystem, targetHoneypotLLMRelatedFactsSystem, targetHoneypotLLMBehaviorEvidenceSystem, targetHoneypotLLMRelatedActivitySystem, targetHoneypotLLMActivityEndpointSystem, targetHoneypotLLMActivityMatchBasisSystem, targetHoneypotLLMAssetAnchorSystem, targetHoneypotLLMIPAssetSystem, targetHoneypotLLMPlannerSummarySystem}, Messages: []llm.Message{llm.UserText(string(payload))},
+		System:   []string{targetHoneypotLLMSystem, targetHoneypotLLMAdversarialSystem, targetHoneypotLLMRelatedFactsSystem, targetHoneypotLLMBehaviorEvidenceSystem, targetHoneypotLLMRelatedActivitySystem, targetHoneypotLLMActivityEndpointSystem, targetHoneypotLLMActivityMatchBasisSystem, targetHoneypotLLMAssetAnchorSystem, targetHoneypotLLMIPAssetSystem, targetHoneypotLLMPlannerSummarySystem, targetHoneypotLLMToolSystem},
+		Messages: []llm.Message{llm.UserText(string(payload))}, Tools: []llm.ToolSchema{targetHoneypotLLMOutputTool()},
 		MaxTokens: maxTokens, Temperature: &temp, Thinking: "disabled",
 	}
-	message, _, _, err := provider.Complete(ctx, request)
+	parseMessage := func(message llm.Message) (targetHoneypotLLMOutput, error) {
+		response, err := targetHoneypotLLMResponseText(message)
+		if err != nil {
+			return targetHoneypotLLMOutput{}, err
+		}
+		return parseTargetHoneypotLLMOutput(response, summary)
+	}
+	message, _, _, err := provider.Complete(agent.WithRequiredToolChoice(ctx, targetHoneypotLLMOutputToolName), request)
 	if err != nil {
-		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), err
-	}
-	response, err := targetHoneypotLLMResponseText(message)
-	var output targetHoneypotLLMOutput
-	if err == nil {
-		output, err = parseTargetHoneypotLLMOutput(response, summary)
-	}
-	if err == nil {
-		return output, int(time.Since(started).Milliseconds()), nil
-	}
-
-	request.System = append(request.System, targetHoneypotLLMFormatRetrySystem)
-	request.Tools = []llm.ToolSchema{targetHoneypotLLMOutputTool()}
-	message, _, _, retryErr := provider.Complete(ctx, request)
-	if retryErr != nil {
-		if ctx.Err() != nil || !targetHoneypotLLMToolUnsupported(retryErr) {
-			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), retryErr
+		if ctx.Err() != nil || !targetHoneypotLLMToolUnsupported(err) {
+			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), err
 		}
 		request.Tools = nil
 		request.System[len(request.System)-1] = targetHoneypotLLMTextFormatRetrySystem
-		message, _, _, retryErr = provider.Complete(ctx, request)
-		if retryErr != nil {
-			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), retryErr
+		message, _, _, err = provider.Complete(ctx, request)
+		if err != nil {
+			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), err
 		}
+		output, parseErr := parseMessage(message)
+		if parseErr == nil {
+			return output, int(time.Since(started).Milliseconds()), nil
+		}
+		request.System = append(request.System, targetHoneypotLLMTextFormatRetrySystem)
+		message, _, _, err = provider.Complete(ctx, request)
+		if err != nil {
+			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), err
+		}
+		output, parseErr = parseMessage(message)
+		if parseErr != nil {
+			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), fmt.Errorf("%w: %v", errTargetHoneypotLLMInvalidOutput, parseErr)
+		}
+		return output, int(time.Since(started).Milliseconds()), nil
 	}
-	response, err = targetHoneypotLLMResponseText(message)
-	if err != nil {
-		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), fmt.Errorf("%w: %v", errTargetHoneypotLLMInvalidOutput, err)
+	output, parseErr := parseMessage(message)
+	if parseErr == nil {
+		return output, int(time.Since(started).Milliseconds()), nil
 	}
-	output, err = parseTargetHoneypotLLMOutput(response, summary)
-	if err != nil {
-		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), fmt.Errorf("%w: %v", errTargetHoneypotLLMInvalidOutput, err)
+
+	request.Tools = nil
+	request.System[len(request.System)-1] = targetHoneypotLLMTextFormatRetrySystem
+	message, _, _, retryErr := provider.Complete(ctx, request)
+	if retryErr != nil {
+		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), retryErr
+	}
+	output, parseErr = parseMessage(message)
+	if parseErr != nil {
+		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), fmt.Errorf("%w: %v", errTargetHoneypotLLMInvalidOutput, parseErr)
 	}
 	return output, int(time.Since(started).Milliseconds()), nil
 }
@@ -1483,12 +1497,10 @@ func targetHoneypotLLMResponseText(message llm.Message) (string, error) {
 	var (
 		toolInput []byte
 		toolCalls int
-		hasText   bool
 	)
 	for _, block := range message.Content {
 		switch block.Type {
 		case llm.BlockText:
-			hasText = hasText || strings.TrimSpace(block.Text) != ""
 		case llm.BlockThinking:
 		case llm.BlockToolUse:
 			if block.Name != targetHoneypotLLMOutputToolName || strings.TrimSpace(string(block.Input)) == "" {
@@ -1505,7 +1517,7 @@ func targetHoneypotLLMResponseText(message llm.Message) (string, error) {
 	if toolCalls == 0 {
 		return message.Text(), nil
 	}
-	if toolCalls != 1 || hasText {
+	if toolCalls != 1 {
 		return "", errors.New("蜜罐 LLM 输出必须只包含一个裁定工具调用")
 	}
 	return string(toolInput), nil

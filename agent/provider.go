@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -286,10 +287,20 @@ func (c Config) NewProvider() (llm.Provider, error) {
 
 type deliveryReportReasoningDisabledKey struct{}
 
+type requiredToolChoiceKey struct{}
+
 // WithDeliveryReportReasoningDisabled scopes a no-reasoning request to the
 // structured delivery-report draft; ordinary Agent requests keep their profile settings.
 func WithDeliveryReportReasoningDisabled(ctx context.Context) context.Context {
 	return context.WithValue(ctx, deliveryReportReasoningDisabledKey{}, true)
+}
+
+// WithRequiredToolChoice scopes a provider request to one named tool call.
+func WithRequiredToolChoice(ctx context.Context, name string) context.Context {
+	if strings.TrimSpace(name) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requiredToolChoiceKey{}, name)
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
@@ -350,6 +361,10 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if err != nil {
 		return nil, err
 	}
+	req, err = applyRequiredToolChoice(req)
+	if err != nil {
+		return nil, err
+	}
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
@@ -390,6 +405,100 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		resp.Status = "402 Payment Required"
 	}
 	return resp, nil
+}
+
+func applyRequiredToolChoice(req *http.Request) (*http.Request, error) {
+	name, required := req.Context().Value(requiredToolChoiceKey{}).(string)
+	if !required {
+		return req, nil
+	}
+	if strings.TrimSpace(name) == "" || req.Method != http.MethodPost || req.URL == nil || req.GetBody == nil {
+		return nil, errors.New("llm: required tool choice cannot be applied")
+	}
+
+	path := strings.TrimRight(req.URL.Path, "/")
+	var toolChoice any
+	var toolName func(map[string]json.RawMessage) (string, bool)
+	switch {
+	case strings.HasSuffix(path, "/chat/completions"):
+		toolChoice = map[string]any{"type": "function", "function": map[string]string{"name": name}}
+		toolName = func(tool map[string]json.RawMessage) (string, bool) {
+			var function map[string]json.RawMessage
+			if json.Unmarshal(tool["function"], &function) != nil {
+				return "", false
+			}
+			var parsedName string
+			err := json.Unmarshal(function["name"], &parsedName)
+			return parsedName, err == nil
+		}
+	case strings.HasSuffix(path, "/responses"):
+		toolChoice = map[string]string{"type": "function", "name": name}
+		toolName = func(tool map[string]json.RawMessage) (string, bool) {
+			var parsedName string
+			err := json.Unmarshal(tool["name"], &parsedName)
+			return parsedName, err == nil
+		}
+	case strings.HasSuffix(path, "/messages"):
+		toolChoice = map[string]string{"type": "tool", "name": name}
+		toolName = func(tool map[string]json.RawMessage) (string, bool) {
+			var parsedName string
+			err := json.Unmarshal(tool["name"], &parsedName)
+			return parsedName, err == nil
+		}
+	default:
+		return nil, errors.New("llm: required tool choice is unsupported for this endpoint")
+	}
+
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, fmt.Errorf("llm: required tool choice request body unavailable: %w", err)
+	}
+	raw, readErr := io.ReadAll(body)
+	closeErr := body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("llm: read required tool choice request body: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("llm: close required tool choice request body: %w", closeErr)
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("llm: decode required tool choice request body: %w", err)
+	}
+	var tools []map[string]json.RawMessage
+	if err := json.Unmarshal(payload["tools"], &tools); err != nil {
+		return nil, errors.New("llm: required tool choice tool list is invalid")
+	}
+	found := false
+	for _, tool := range tools {
+		if actual, ok := toolName(tool); ok && actual == name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, errors.New("llm: required tool choice tool is missing")
+	}
+	choiceJSON, err := json.Marshal(toolChoice)
+	if err != nil {
+		return nil, fmt.Errorf("llm: encode required tool choice: %w", err)
+	}
+	payload["tool_choice"] = choiceJSON
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("llm: encode required tool choice request body: %w", err)
+	}
+
+	updated := req.Clone(req.Context())
+	updated.Header = req.Header.Clone()
+	updated.Header.Del("Content-Length")
+	updated.Body = io.NopCloser(bytes.NewReader(encoded))
+	updated.ContentLength = int64(len(encoded))
+	updated.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(encoded)), nil
+	}
+	return updated, nil
 }
 
 func applyDeliveryReportReasoningOverride(req *http.Request) (*http.Request, error) {

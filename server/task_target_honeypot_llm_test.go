@@ -22,6 +22,7 @@ import (
 type honeypotResponseSequenceProvider struct {
 	responses  []string
 	toolInputs map[int][]byte
+	toolText   map[int]string
 	failures   map[int]error
 	requests   []llm.CompletionRequest
 }
@@ -31,15 +32,20 @@ func (p *honeypotResponseSequenceProvider) Stream(context.Context, llm.Completio
 }
 
 func (p *honeypotResponseSequenceProvider) Complete(_ context.Context, request llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	request.System = append([]string(nil), request.System...)
+	request.Tools = append([]llm.ToolSchema(nil), request.Tools...)
 	p.requests = append(p.requests, request)
 	responseIndex := len(p.requests) - 1
 	if err := p.failures[responseIndex]; err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}
 	if input, ok := p.toolInputs[responseIndex]; ok {
-		return llm.Message{Content: []llm.ContentBlock{{
-			Type: llm.BlockToolUse, Name: targetHoneypotLLMOutputToolName, Input: input,
-		}}}, "tool_use", llm.Usage{}, nil
+		content := make([]llm.ContentBlock, 0, 2)
+		if text := p.toolText[responseIndex]; strings.TrimSpace(text) != "" {
+			content = append(content, llm.ContentBlock{Type: llm.BlockText, Text: text})
+		}
+		content = append(content, llm.ContentBlock{Type: llm.BlockToolUse, Name: targetHoneypotLLMOutputToolName, Input: input})
+		return llm.Message{Content: content}, "tool_use", llm.Usage{}, nil
 	}
 	response := p.responses[responseIndex]
 	accumulator := llm.NewAccumulator()
@@ -1505,14 +1511,13 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	}
 	valid := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接交互包含明确诱捕行为。认证、代理或版本差异无法解释它。蜜罐解释胜出，因此确认。"}`
 	provider := &honeypotResponseSequenceProvider{
-		responses:  []string{"<svg></svg>"},
-		toolInputs: map[int][]byte{1: []byte(valid)},
+		responses: []string{"<svg></svg>", valid},
 	}
 	output, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512)
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
-	if len(provider.requests[0].System) != 10 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
+	if len(provider.requests[0].System) != 11 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
 		provider.requests[0].System[2] != targetHoneypotLLMRelatedFactsSystem ||
 		provider.requests[0].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
 		provider.requests[0].System[4] != targetHoneypotLLMRelatedActivitySystem ||
@@ -1521,6 +1526,7 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 		provider.requests[0].System[7] != targetHoneypotLLMAssetAnchorSystem ||
 		provider.requests[0].System[8] != targetHoneypotLLMIPAssetSystem ||
 		provider.requests[0].System[9] != targetHoneypotLLMPlannerSummarySystem ||
+		provider.requests[0].System[10] != targetHoneypotLLMToolSystem ||
 		len(provider.requests[1].System) != 11 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
 		provider.requests[1].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
 		provider.requests[1].System[4] != targetHoneypotLLMRelatedActivitySystem ||
@@ -1529,10 +1535,8 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 		provider.requests[1].System[7] != targetHoneypotLLMAssetAnchorSystem ||
 		provider.requests[1].System[8] != targetHoneypotLLMIPAssetSystem ||
 		provider.requests[1].System[9] != targetHoneypotLLMPlannerSummarySystem ||
-		provider.requests[1].System[10] != targetHoneypotLLMFormatRetrySystem ||
-		len(provider.requests[0].Tools) != 0 || len(provider.requests[1].Tools) != 1 ||
-		provider.requests[1].Tools[0].Name != targetHoneypotLLMOutputToolName ||
-		provider.requests[1].Tools[0].InputSchema["additionalProperties"] != false ||
+		provider.requests[1].System[10] != targetHoneypotLLMTextFormatRetrySystem ||
+		len(provider.requests[0].Tools) != 1 || len(provider.requests[1].Tools) != 0 ||
 		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() {
 		t.Fatalf("format retry system/evidence mismatch: first_system=%d second_system=%d", len(provider.requests[0].System), len(provider.requests[1].System))
 	}
@@ -1549,14 +1553,24 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	}
 
 	provider = &honeypotResponseSequenceProvider{
-		responses: []string{"<svg></svg>", "<svg></svg>", valid},
-		failures:  map[int]error{1: fmt.Errorf("status 400: tools are unsupported")},
+		responses: []string{"", "<svg></svg>", valid},
+		failures:  map[int]error{0: fmt.Errorf("status 400: tools are unsupported")},
 	}
 	output, _, err = requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512)
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 3 ||
-		len(provider.requests[1].Tools) != 1 || len(provider.requests[2].Tools) != 0 ||
+		len(provider.requests[0].Tools) != 1 || len(provider.requests[1].Tools) != 0 || len(provider.requests[2].Tools) != 0 ||
+		provider.requests[1].System[len(provider.requests[1].System)-1] != targetHoneypotLLMTextFormatRetrySystem ||
 		provider.requests[2].System[len(provider.requests[2].System)-1] != targetHoneypotLLMTextFormatRetrySystem {
 		t.Fatalf("tool-incompatible model did not fall back to JSON output: output=%+v calls=%d err=%v", output, len(provider.requests), err)
+	}
+
+	provider = &honeypotResponseSequenceProvider{
+		toolInputs: map[int][]byte{0: []byte(valid)},
+		toolText:   map[int]string{0: "分析已完成，提交受限裁定。"},
+	}
+	output, _, err = requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512)
+	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 1 {
+		t.Fatalf("text accompanying a valid structured tool result was rejected: output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
 }
 
