@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
@@ -522,6 +524,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			tsx.SetTargetHoneypotServiceProbe(func(probeCtx context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
 				return w.probeTargetHoneypotService(probeCtx, taskID, intent.ID, commandRun, target, httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
 			})
+			if canProbeHTTP {
+				tsx.setTargetHoneypotServicePathProbe(func(probeCtx context.Context, target db.TaskTargetHoneypotProbeTarget, path string) (map[string]any, error) {
+					return w.probeTargetHoneypotServiceAtPath(probeCtx, taskID, intent.ID, commandRun, target, path, httpProbe, tcpProbe, canProbeTCP)
+				})
+			}
 		}
 	}
 	if tsx.targetHoneypotServiceProbe != nil {
@@ -712,12 +719,20 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 }
 
 func (w *Worker) probeTargetHoneypotService(ctx context.Context, taskID, intentID int64, commandRun WorkerCommandRun, target db.TaskTargetHoneypotProbeTarget, httpProbe TaskHTTPExecutor, canProbeHTTP bool, tcpProbe TaskTCPProbeExecutor, canProbeTCP bool) (map[string]any, error) {
+	return w.probeTargetHoneypotServiceWithPath(ctx, taskID, intentID, commandRun, target, "", httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
+}
+
+func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID, intentID int64, commandRun WorkerCommandRun, target db.TaskTargetHoneypotProbeTarget, requestedPath string, httpProbe TaskHTTPExecutor, canProbeHTTP bool, tcpProbe TaskTCPProbeExecutor, canProbeTCP bool) (map[string]any, error) {
 	if target.Scheme == "http" || target.Scheme == "https" {
 		if !canProbeHTTP || httpProbe == nil || target.TargetURL == "" {
 			return nil, errors.New("authorized HTTP Runner is unavailable")
 		}
 		if target.Scheme == "https" {
-			probeURL, err := targetHoneypotProbeURL(target.Host, target.Port, "https")
+			probePath := requestedPath
+			if probePath == "" {
+				probePath = "/"
+			}
+			probeURL, err := targetHoneypotProbeURLWithPath(target.Host, target.Port, "https", probePath)
 			if err != nil {
 				return nil, err
 			}
@@ -827,6 +842,21 @@ func (w *Worker) probeTargetHoneypotService(ctx context.Context, taskID, intentI
 	return result, nil
 }
 
+func (w *Worker) probeTargetHoneypotServiceAtPath(ctx context.Context, taskID, intentID int64, commandRun WorkerCommandRun, target db.TaskTargetHoneypotProbeTarget, path string, httpProbe TaskHTTPExecutor, tcpProbe TaskTCPProbeExecutor, canProbeTCP bool) (map[string]any, error) {
+	if target.Scheme != "http" && target.Scheme != "https" {
+		return nil, errors.New("honeypot service path probe requires HTTP or HTTPS")
+	}
+	probePath, err := targetHoneypotProbePath(path)
+	if err != nil {
+		return nil, err
+	}
+	target.TargetURL, err = targetHoneypotProbeURLWithPath(target.Host, target.Port, target.Scheme, probePath)
+	if err != nil {
+		return nil, err
+	}
+	return w.probeTargetHoneypotServiceWithPath(ctx, taskID, intentID, commandRun, target, probePath, httpProbe, true, tcpProbe, canProbeTCP)
+}
+
 func targetHoneypotPreferredHTTPSignal(response runpkg.HTTPResponse) *runpkg.HoneypotSignal {
 	if response.HoneypotSignal != nil {
 		selected := *response.HoneypotSignal
@@ -867,11 +897,48 @@ func targetHoneypotHTTPFallbackScheme(response runpkg.ProbeResponse) (string, bo
 }
 
 func targetHoneypotProbeURL(host string, port int, scheme string) (string, error) {
+	return targetHoneypotProbeURLWithPath(host, port, scheme, "/")
+}
+
+func targetHoneypotProbeURLWithPath(host string, port int, scheme, probePath string) (string, error) {
 	host = strings.TrimSpace(host)
 	if host == "" || port < 1 || port > 65535 || (scheme != "http" && scheme != "https") {
 		return "", errors.New("honeypot service HTTP fallback target is invalid")
 	}
-	return (&url.URL{Scheme: scheme, Host: net.JoinHostPort(host, strconv.Itoa(port)), Path: "/"}).String(), nil
+	probePath, err := targetHoneypotProbePath(probePath)
+	if err != nil {
+		return "", err
+	}
+	return (&url.URL{Scheme: scheme, Host: net.JoinHostPort(host, strconv.Itoa(port)), Path: probePath}).String(), nil
+}
+
+func targetHoneypotProbePath(rawPath string) (string, error) {
+	rawPath = strings.TrimSpace(rawPath)
+	if len(rawPath) == 0 || len(rawPath) > 512 || !strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, "//") {
+		return "", errors.New("honeypot service probe path is invalid")
+	}
+	if strings.ContainsAny(rawPath, "?#\\") || strings.Contains(rawPath, "//") {
+		return "", errors.New("honeypot service probe path contains a forbidden delimiter")
+	}
+	lowerPath := strings.ToLower(rawPath)
+	if strings.Contains(lowerPath, "%2f") || strings.Contains(lowerPath, "%5c") || strings.Contains(lowerPath, "%25") {
+		return "", errors.New("honeypot service probe path contains an encoded separator")
+	}
+	probePath, err := url.PathUnescape(rawPath)
+	if err != nil || !utf8.ValidString(probePath) || len(probePath) > 512 {
+		return "", errors.New("honeypot service probe path encoding is invalid")
+	}
+	for _, r := range probePath {
+		if unicode.IsControl(r) {
+			return "", errors.New("honeypot service probe path contains a control character")
+		}
+	}
+	for _, segment := range strings.Split(probePath[1:], "/") {
+		if segment == "." || segment == ".." {
+			return "", errors.New("honeypot service probe path contains traversal")
+		}
+	}
+	return probePath, nil
 }
 
 func targetHoneypotProbeBody(body string) (string, bool) {

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,6 +131,10 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 		"不足以确认蜜罐",
 		"单一线索一律先记录为 suspected",
 		"交叉验证",
+		"回放自动预检已采集的默认 URL 响应",
+		"不会重复发送请求",
+		"由观察推导的只读路径",
+		"同一服务最多补充 8 个不同路径",
 		"automatic_avoidance_applied",
 		"同一资产其他未规避服务继续测试",
 	} {
@@ -275,5 +280,171 @@ func TestRunTargetHoneypotServiceProbesReturnsProbeResults(t *testing.T) {
 	})
 	if completed != 1 || failed != 0 || len(results) != 1 || results[0]["risk_id"] != int64(7) || results[0]["probe_kind"] != "banner" {
 		t.Fatalf("probe results=(%v, %d completed, %d failed)", results, completed, failed)
+	}
+}
+
+func TestHoneypotServiceToolReplaysPreflightResponseWithoutAnotherRequest(t *testing.T) {
+	tools := NewToolSet(nil, "worker")
+	tools.SetTaskID(12)
+	tools.SetOwnerNode(34)
+	tools.as = &db.AssetStore{}
+	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8080, Scheme: "http"}
+	tools.targetHoneypotServiceTargets = func(taskID, intentID int64, limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
+		if taskID != 12 || intentID != 34 || limit != 64 {
+			t.Fatalf("candidate lookup escaped the task intent: task=%d intent=%d limit=%d", taskID, intentID, limit)
+		}
+		return []db.TaskTargetHoneypotProbeTarget{target}, nil
+	}
+
+	probeCalls := 0
+	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, got db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		probeCalls++
+		if got != target {
+			t.Fatalf("preflight probe target=%+v, want %+v", got, target)
+		}
+		return map[string]any{
+			"risk_id":       got.RiskID,
+			"http_status":   200,
+			"response_body": `<html><a href="/login">Sign in</a></html>`,
+		}, nil
+	})
+	if completed, failed, err := tools.preflightTargetHoneypotServices(context.Background()); err != nil || completed != 1 || failed != 0 {
+		t.Fatalf("preflight=(%d completed, %d failed), err=%v; want (1, 0)", completed, failed, err)
+	}
+
+	tool := tools.probeTargetHoneypotServices()
+	for _, input := range []string{`{}`, `{"risk_id":7}`} {
+		result, err := tool.Call(context.Background(), []byte(input), nil)
+		if err != nil {
+			t.Fatalf("tool call with %s failed: %v", input, err)
+		}
+		flattened := result.Flatten()
+		for _, expected := range []string{"/login", "response_body", "replayed"} {
+			if !strings.Contains(flattened, expected) {
+				t.Errorf("tool result for %s does not contain %q: %s", input, expected, flattened)
+			}
+		}
+	}
+	if probeCalls != 1 {
+		t.Fatalf("preflight runner called %d times after result replay, want 1", probeCalls)
+	}
+}
+
+func TestTargetHoneypotServiceProbeSchemaSupportsBoundedPathSelection(t *testing.T) {
+	schema := NewToolSet(nil, "worker").probeTargetHoneypotServices().InputSchema()
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("service probe schema properties=%T", schema["properties"])
+	}
+	if properties["risk_id"] == nil {
+		t.Fatal("service probe schema is missing risk_id")
+	}
+	paths, ok := properties["paths"].(map[string]any)
+	if !ok || paths["type"] != "array" || paths["minItems"] != 1 || paths["maxItems"] != 4 {
+		t.Fatalf("service path schema=%v, want array bounded to 1..4 paths", properties["paths"])
+	}
+}
+
+func TestTargetHoneypotServicePathProbesAreBoundedAndRetryable(t *testing.T) {
+	tools := NewToolSet(nil, "worker")
+	attempts := make(map[string]int)
+	tools.setTargetHoneypotServicePathProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget, path string) (map[string]any, error) {
+		if target.RiskID != 7 || target.Host != "192.0.2.4" || target.Port != 8443 {
+			t.Fatalf("path probe escaped the selected service: target=%+v", target)
+		}
+		attempts[path]++
+		if path == "/retry" && attempts[path] == 1 {
+			return nil, errors.New("temporary runner failure")
+		}
+		return map[string]any{"risk_id": target.RiskID, "http_status": 200}, nil
+	})
+	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8443, Scheme: "https"}
+
+	results, completed, failed := tools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/login", "/retry", "/login", "/../blocked"})
+	if completed != 1 || failed != 2 || len(results) != 3 {
+		t.Fatalf("first path batch=(%v, %d completed, %d failed), want (3 results, 1, 2)", results, completed, failed)
+	}
+	if attempts["/login"] != 1 || attempts["/retry"] != 1 || attempts["/../blocked"] != 0 {
+		t.Fatalf("path attempts=%v", attempts)
+	}
+
+	_, completed, failed = tools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/retry"})
+	if completed != 1 || failed != 0 || attempts["/retry"] != 2 {
+		t.Fatalf("failed path retry=(%d completed, %d failed), attempts=%v", completed, failed, attempts)
+	}
+	_, completed, failed = tools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/login", "/retry"})
+	if completed != 0 || failed != 0 || attempts["/login"] != 1 || attempts["/retry"] != 2 {
+		t.Fatalf("successful paths were not idempotent: completed=%d failed=%d attempts=%v", completed, failed, attempts)
+	}
+
+	for i := 0; i < 6; i++ {
+		path := fmt.Sprintf("/route-%d", i)
+		_, completed, failed = tools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{path})
+		if completed != 1 || failed != 0 {
+			t.Fatalf("path %s exceeded the eight-path budget early: completed=%d failed=%d", path, completed, failed)
+		}
+	}
+	_, completed, failed = tools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/overflow"})
+	if completed != 0 || failed != 1 || attempts["/overflow"] != 0 {
+		t.Fatalf("path budget was not enforced: completed=%d failed=%d attempts=%v", completed, failed, attempts)
+	}
+
+	failureTools := NewToolSet(nil, "worker")
+	failureCalls := 0
+	failureTools.setTargetHoneypotServicePathProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget, string) (map[string]any, error) {
+		failureCalls++
+		return nil, errors.New("runner unavailable")
+	})
+	for i := 0; i < 8; i++ {
+		_, completed, failed = failureTools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{fmt.Sprintf("/failed-%d", i)})
+		if completed != 0 || failed != 1 {
+			t.Fatalf("failed unique path %d returned (%d completed, %d failed)", i, completed, failed)
+		}
+	}
+	_, completed, failed = failureTools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/ninth"})
+	if completed != 0 || failed != 1 || failureCalls != 8 {
+		t.Fatalf("failed probes bypassed the distinct-path budget: completed=%d failed=%d calls=%d", completed, failed, failureCalls)
+	}
+	_, completed, failed = failureTools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/failed-0"})
+	if completed != 0 || failed != 1 || failureCalls != 9 {
+		t.Fatalf("retrying a failed path was blocked or skipped: completed=%d failed=%d calls=%d", completed, failed, failureCalls)
+	}
+}
+
+func TestHoneypotPathToolOnlyProbesCurrentIntentRisk(t *testing.T) {
+	tools := NewToolSet(nil, "worker")
+	tools.SetTaskID(12)
+	tools.SetOwnerNode(34)
+	tools.as = &db.AssetStore{}
+	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8443, Scheme: "https"}
+	tools.targetHoneypotServiceTargets = func(taskID, intentID int64, limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
+		if taskID != 12 || intentID != 34 || limit != 64 {
+			t.Fatalf("candidate lookup escaped the task intent: task=%d intent=%d limit=%d", taskID, intentID, limit)
+		}
+		return []db.TaskTargetHoneypotProbeTarget{target}, nil
+	}
+	tools.SetTargetHoneypotServiceProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		return map[string]any{}, nil
+	})
+	var probed []string
+	tools.setTargetHoneypotServicePathProbe(func(_ context.Context, got db.TaskTargetHoneypotProbeTarget, path string) (map[string]any, error) {
+		if got != target {
+			t.Fatalf("probe target=%+v, want %+v", got, target)
+		}
+		probed = append(probed, path)
+		return map[string]any{"risk_id": got.RiskID}, nil
+	})
+	tool := tools.probeTargetHoneypotServices()
+	if _, err := tool.Call(context.Background(), []byte(`{"risk_id":99,"paths":["/login"]}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(probed) != 0 {
+		t.Fatalf("unanchored risk was probed: %v", probed)
+	}
+	if _, err := tool.Call(context.Background(), []byte(`{"risk_id":7,"paths":["/login"]}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(probed) != 1 || probed[0] != "/login" {
+		t.Fatalf("anchored candidate probes=%v, want [/login]", probed)
 	}
 }

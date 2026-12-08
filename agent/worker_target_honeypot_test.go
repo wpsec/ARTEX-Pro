@@ -186,3 +186,63 @@ func TestWorkerCombinesHTTPSExchangeWithTLSObservation(t *testing.T) {
 		t.Fatalf("HTTPS probe result=%+v", result)
 	}
 }
+
+func TestWorkerProbesLLMSelectedHTTPSPath(t *testing.T) {
+	httpProbe := &targetHoneypotHTTPProbeFake{response: runnerpkg.HTTPResponse{
+		Status: 200, Body: `{"service":"fixture"}`,
+		HoneypotEvidence: &runnerpkg.HoneypotEvidence{
+			Status: 200, Headers: map[string][]string{"Content-Type": {"application/json"}},
+			Body: []byte(`{"service":"fixture"}`),
+		},
+	}}
+	tcpProbe := targetHoneypotTCPProbeFake{response: runnerpkg.ProbeResponse{Kind: "tls", TLS: &runnerpkg.ProbeTLSInfo{Version: "TLS 1.3", ALPN: "http/1.1"}}}
+	commandRun := WorkerCommandRun{
+		TaskID: 71, IntentID: 9,
+		TargetHoneypotDetectionReporter: func(TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error) {
+			return TargetHoneypotReportResult{Status: "suspected"}, nil
+		},
+	}
+	worker := &Worker{}
+	result, err := worker.probeTargetHoneypotServiceAtPath(context.Background(), 71, 9, commandRun,
+		db.TaskTargetHoneypotProbeTarget{
+			RiskID: 42, AssetID: 13, Host: "192.0.2.10", Port: 8443, Scheme: "https",
+		}, "/admin/login", httpProbe, tcpProbe, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(httpProbe.requests) != 1 || httpProbe.requests[0].Method != "GET" ||
+		httpProbe.requests[0].URL != "https://192.0.2.10:8443/admin/login" ||
+		!httpProbe.requests[0].AllowInvalidTLSCert || !httpProbe.requests[0].CaptureHoneypotEvidence {
+		t.Fatalf("LLM-selected HTTPS request=%+v", httpProbe.requests)
+	}
+	if len(httpProbe.runs) != 1 || httpProbe.runs[0].TargetHoneypotDetectionReporter == nil ||
+		httpProbe.runs[0].TargetHoneypotTCPProbe == nil || httpProbe.runs[0].TargetHoneypotTCPProbe.TLS == nil {
+		t.Fatalf("selected path did not retain the endpoint evidence reporters: %+v", httpProbe.runs)
+	}
+	if result["http_status"] != 200 || result["response_body"] != `{"service":"fixture"}` {
+		t.Fatalf("LLM-selected HTTPS result=%+v", result)
+	}
+}
+
+func TestTargetHoneypotProbePathRejectsUnsafePaths(t *testing.T) {
+	for _, rawPath := range []string{
+		"", "https://example.test/login", "//example.test/login", "/../admin", "/a/./b",
+		"/login?next=/admin", "/login#fragment", "/%2e%2e/admin", "/%252e%252e/admin",
+		"/a%2fb", "/a%5cb", "/a//b", "/a\\b", "/bad\npath",
+	} {
+		if path, err := targetHoneypotProbePath(rawPath); err == nil {
+			t.Errorf("targetHoneypotProbePath(%q) = %q, want error", rawPath, path)
+		}
+	}
+	for rawPath, want := range map[string]string{
+		"/": "/", "/login": "/login", "/api/v1/users/": "/api/v1/users/", "/hello%20world": "/hello world",
+	} {
+		if got, err := targetHoneypotProbePath(rawPath); err != nil || got != want {
+			t.Errorf("targetHoneypotProbePath(%q) = %q, %v; want %q", rawPath, got, err, want)
+		}
+	}
+	got, err := targetHoneypotProbeURLWithPath("2001:db8::10", 8443, "https", "/api/status")
+	if err != nil || got != "https://[2001:db8::10]:8443/api/status" {
+		t.Fatalf("IPv6 probe URL=%q, err=%v", got, err)
+	}
+}
