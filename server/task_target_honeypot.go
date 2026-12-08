@@ -394,7 +394,7 @@ func targetHoneypotRelatedFactsForIntents(store *db.ExplorationStore, primary *d
 	if store == nil || primary == nil || primary.ID <= 0 || risk == nil || risk.Port == nil || *risk.Port < 1 || *risk.Port > 65535 {
 		return nil, nil
 	}
-	primaryHost := targetHoneypotAssetHost(primary)
+	assetIPs := targetHoneypotAssetIPs(primary, related)
 	assetIDs := []int64{primary.ID}
 	if primary.Type == "ip" {
 		assetIDs = assetIDs[:0]
@@ -413,11 +413,28 @@ func targetHoneypotRelatedFactsForIntents(store *db.ExplorationStore, primary *d
 		},
 	}
 	for _, asset := range related {
-		if asset.ID <= 0 || asset.ID == primary.ID || (asset.Type != "service" && asset.Type != "endpoint") {
+		if asset.ID <= 0 || asset.ID == primary.ID {
+			continue
+		}
+		if asset.Type == "ip" {
+			assetIP := targetHoneypotNormalizedIP(asset.IP)
+			if assetIP == "" || !targetHoneypotStringContains(assetIPs, assetIP) {
+				continue
+			}
+			if _, exists := sources[asset.ID]; exists {
+				continue
+			}
+			assetIDs = append(assetIDs, asset.ID)
+			sources[asset.ID] = targetHoneypotFactSource{
+				AssetID: asset.ID, Port: 0, Scheme: "", ContextRelation: "same_host_asset",
+			}
+			continue
+		}
+		if asset.Type != "service" && asset.Type != "endpoint" {
 			continue
 		}
 		host := targetHoneypotRelatedAssetHost(asset)
-		if primaryHost == "" || host == "" || !targetHoneypotHostsMatch(primaryHost, host) {
+		if !targetHoneypotRelatedAssetMatchesPrimary(primary, asset) || host == "" {
 			continue
 		}
 		port, scheme := targetHoneypotRelatedAssetEndpoint(asset)
@@ -484,12 +501,18 @@ func targetHoneypotRelatedFactsForIntents(store *db.ExplorationStore, primary *d
 		if !exists {
 			continue
 		}
-		facts = append(facts, targetHoneypotLLMRelatedFact{
+		fact := targetHoneypotLLMRelatedFact{
 			AssetID: source.AssetID, AssetURL: source.AssetURL, Port: source.Port, Scheme: source.Scheme,
 			ServiceType: source.ServiceType, ServiceName: source.ServiceName, ContextRelation: source.ContextRelation,
 			FactID: item.FactID, IntentID: item.IntentID, IntentState: item.IntentState,
 			Summary: payload.Summary, Detail: payload.Detail, Evidence: payload.Evidence, Confidence: confidence,
-		})
+		}
+		if fact.ContextRelation == "same_host_asset" && targetHoneypotFactExplicitlyMatchesEndpoint(fact, targetHoneypotEndpointHosts(primary, related), risk) {
+			fact.ContextRelation = "same_endpoint_port"
+			fact.Port = *risk.Port
+			fact.Scheme = risk.Scheme
+		}
+		facts = append(facts, fact)
 	}
 	return facts, nil
 }
@@ -498,7 +521,7 @@ func targetHoneypotRelatedActivity(store *db.ExplorationStore, primary *db.Asset
 	if store == nil || primary == nil || primary.ID <= 0 || risk == nil || risk.Port == nil || *risk.Port < 1 || *risk.Port > 65535 {
 		return nil, nil
 	}
-	primaryHost := targetHoneypotAssetHost(primary)
+	assetIPs := targetHoneypotAssetIPs(primary, related)
 	assetIDs := make([]int64, 0, len(related)+1)
 	sources := make(map[int64]targetHoneypotFactSource, len(related)+1)
 	if primary.Type != "ip" {
@@ -516,13 +539,34 @@ func targetHoneypotRelatedActivity(store *db.ExplorationStore, primary *db.Asset
 		ServiceName: primary.ServiceName, ContextRelation: primaryRelation,
 	}
 
-	patterns := targetHoneypotEndpointActivityPatterns(primaryHost, *risk.Port, risk.Scheme)
+	endpointHosts := targetHoneypotEndpointHosts(primary, related)
+	patterns := make([]string, 0, len(endpointHosts)*3)
+	for _, host := range endpointHosts {
+		patterns = append(patterns, targetHoneypotEndpointActivityPatterns(host, *risk.Port, risk.Scheme)...)
+	}
 	for _, asset := range related {
-		if asset.ID <= 0 || asset.ID == primary.ID || (asset.Type != "service" && asset.Type != "endpoint") {
+		if asset.ID <= 0 || asset.ID == primary.ID {
+			continue
+		}
+		if asset.Type == "ip" {
+			assetIP := targetHoneypotNormalizedIP(asset.IP)
+			if assetIP == "" || !targetHoneypotStringContains(assetIPs, assetIP) {
+				continue
+			}
+			if _, exists := sources[asset.ID]; exists {
+				continue
+			}
+			assetIDs = append(assetIDs, asset.ID)
+			sources[asset.ID] = targetHoneypotFactSource{
+				AssetID: asset.ID, ContextRelation: "same_host_asset",
+			}
+			continue
+		}
+		if asset.Type != "service" && asset.Type != "endpoint" {
 			continue
 		}
 		host := targetHoneypotRelatedAssetHost(asset)
-		if primaryHost == "" || host == "" || !targetHoneypotHostsMatch(primaryHost, host) {
+		if !targetHoneypotRelatedAssetMatchesPrimary(primary, asset) || host == "" {
 			continue
 		}
 		port, scheme := targetHoneypotRelatedAssetEndpoint(asset)
@@ -536,7 +580,9 @@ func targetHoneypotRelatedActivity(store *db.ExplorationStore, primary *db.Asset
 		if port == *risk.Port && scheme == risk.Scheme {
 			relation = "same_endpoint_port"
 			assetIDs = append(assetIDs, asset.ID)
-			patterns = append(patterns, targetHoneypotEndpointActivityPatterns(host, port, scheme)...)
+			for _, endpointHost := range endpointHosts {
+				patterns = append(patterns, targetHoneypotEndpointActivityPatterns(endpointHost, port, scheme)...)
+			}
 		}
 		sources[asset.ID] = targetHoneypotFactSource{
 			AssetID: asset.ID, AssetURL: targetHoneypotRelatedAssetURL(asset.URL),
@@ -555,27 +601,34 @@ func targetHoneypotRelatedActivity(store *db.ExplorationStore, primary *db.Asset
 		intentID  int64
 		toolUseID string
 	}
-	matchedCalls := make(map[activityCallKey]string)
+	type activityEndpointMatch struct {
+		basis string
+		host  string
+	}
+	matchedCalls := make(map[activityCallKey]activityEndpointMatch)
 	for _, item := range items {
 		if item.Kind != "tool_use" {
 			continue
 		}
-		basis, matches := targetHoneypotActivityEndpointMatch(item.Summary+"\n"+item.Detail, primaryHost, *risk.Port, risk.Scheme)
-		if matches {
-			matchedCalls[activityCallKey{intentID: item.IntentID, toolUseID: item.ToolUseID}] = basis
+		for _, host := range endpointHosts {
+			basis, matches := targetHoneypotActivityEndpointMatch(item.Summary+"\n"+item.Detail, host, *risk.Port, risk.Scheme)
+			if matches {
+				matchedCalls[activityCallKey{intentID: item.IntentID, toolUseID: item.ToolUseID}] = activityEndpointMatch{basis: basis, host: host}
+				break
+			}
 		}
 	}
 	activities := make([]targetHoneypotLLMRelatedActivity, 0, min(len(items), targetHoneypotLLMRelatedActivityLimit))
 	for _, item := range items {
-		matchBasis, matches := matchedCalls[activityCallKey{intentID: item.IntentID, toolUseID: item.ToolUseID}]
+		match, matches := matchedCalls[activityCallKey{intentID: item.IntentID, toolUseID: item.ToolUseID}]
 		source, exists := sources[item.AssetID]
 		if !matches || !exists || len(activities) == targetHoneypotLLMRelatedActivityLimit {
 			continue
 		}
 		activities = append(activities, targetHoneypotLLMRelatedActivity{
 			AssetID: source.AssetID, AssetURL: source.AssetURL,
-			MatchedEndpoint:    targetHoneypotEndpointActivityURL(primaryHost, *risk.Port, risk.Scheme),
-			EndpointMatchBasis: matchBasis,
+			MatchedEndpoint:    targetHoneypotEndpointActivityURL(match.host, *risk.Port, risk.Scheme),
+			EndpointMatchBasis: match.basis,
 			Port:               source.Port, Scheme: source.Scheme,
 			ContextRelation: source.ContextRelation, ActivityID: item.ActivityID,
 			IntentID: item.IntentID, IntentState: item.IntentState, ToolUseID: item.ToolUseID,
@@ -705,6 +758,108 @@ func targetHoneypotRelatedAssetEndpoint(asset db.TargetHoneypotRelatedAsset) (in
 		}
 	}
 	return port, scheme
+}
+
+func targetHoneypotNormalizedIP(value string) string {
+	parsed := net.ParseIP(strings.TrimSpace(value))
+	if parsed == nil {
+		return ""
+	}
+	return parsed.String()
+}
+
+func targetHoneypotAssetIPs(primary *db.Asset, related []db.TargetHoneypotRelatedAsset) []string {
+	if primary == nil {
+		return nil
+	}
+	primaryHost := targetHoneypotAssetHost(primary)
+	primaryIP := targetHoneypotNormalizedIP(primary.IP)
+	if primary.Type == "ip" && primaryIP == "" {
+		primaryIP = targetHoneypotNormalizedIP(primaryHost)
+	}
+	ips := make([]string, 0, min(len(related)+1, 8))
+	seen := make(map[string]struct{}, 8)
+	add := func(value string) {
+		ip := targetHoneypotNormalizedIP(value)
+		if ip == "" {
+			return
+		}
+		if _, exists := seen[ip]; exists {
+			return
+		}
+		seen[ip] = struct{}{}
+		if len(ips) < 8 {
+			ips = append(ips, ip)
+		}
+	}
+	add(primary.IP)
+	if primary.Type == "ip" {
+		add(primaryHost)
+	}
+	for _, asset := range related {
+		if asset.Type == "ip" {
+			add(asset.IP)
+			continue
+		}
+		if asset.Type != "service" && asset.Type != "endpoint" {
+			continue
+		}
+		if targetHoneypotHostsMatch(primaryHost, targetHoneypotRelatedAssetHost(asset)) ||
+			(primaryIP != "" && primaryIP == targetHoneypotNormalizedIP(asset.IP)) {
+			add(asset.IP)
+		}
+	}
+	return ips
+}
+
+func targetHoneypotEndpointHosts(primary *db.Asset, related []db.TargetHoneypotRelatedAsset) []string {
+	if primary == nil {
+		return nil
+	}
+	hosts := []string{targetHoneypotAssetHost(primary)}
+	hosts = append(hosts, targetHoneypotAssetIPs(primary, related)...)
+	result := make([]string, 0, len(hosts))
+	seen := make(map[string]struct{}, len(hosts))
+	for _, host := range hosts {
+		host = strings.TrimSpace(strings.TrimSuffix(host, "."))
+		if host == "" {
+			continue
+		}
+		key := strings.ToLower(host)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, host)
+	}
+	return result
+}
+
+func targetHoneypotRelatedAssetMatchesPrimary(primary *db.Asset, asset db.TargetHoneypotRelatedAsset) bool {
+	return primary != nil && targetHoneypotHostsMatch(targetHoneypotAssetHost(primary), targetHoneypotRelatedAssetHost(asset))
+}
+
+func targetHoneypotStringContains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func targetHoneypotFactExplicitlyMatchesEndpoint(fact targetHoneypotLLMRelatedFact, hosts []string, risk *db.TaskTargetHoneypot) bool {
+	if risk == nil || risk.Port == nil || *risk.Port < 1 || *risk.Port > 65535 {
+		return false
+	}
+	content := fact.Summary + "\n" + fact.Detail + "\n" + fact.Evidence
+	for _, host := range hosts {
+		basis, matched := targetHoneypotActivityEndpointMatch(content, host, *risk.Port, risk.Scheme)
+		if matched && basis == "scheme_host_port" {
+			return true
+		}
+	}
+	return false
 }
 
 // corroboratedTargetHoneypotInput records the control-plane conclusion, rather

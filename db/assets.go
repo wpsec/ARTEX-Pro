@@ -1214,7 +1214,8 @@ FROM assets WHERE $1 = ANY(task_ids)`
 
 // TargetHoneypotRelatedAssets returns same-host services and same-endpoint-port
 // paths visible to this task. Service rows provide cross-port comparison context;
-// endpoint rows are restricted to the assessed scheme and port.
+// endpoint rows are restricted to the assessed scheme and port. Bound IP rows
+// preserve host-level evidence so it can be matched to an exact service later.
 func (s *AssetStore) TargetHoneypotRelatedAssets(taskID int64, host string, port int, scheme string) ([]TargetHoneypotRelatedAsset, error) {
 	if s == nil || s.db == nil || taskID <= 0 || port < 1 || port > 65535 {
 		return nil, fmt.Errorf("task and honeypot endpoint are required")
@@ -1241,16 +1242,22 @@ func (s *AssetStore) TargetHoneypotRelatedAssets(taskID int64, host string, port
 	       ) AS context_rank
 		FROM assets asset
 		WHERE $1=ANY(asset.task_ids)
-		  AND (lower(COALESCE(asset.domain,''))=lower($2) OR lower(COALESCE(asset.ip,''))=lower($2))
+		  AND (
+			(lower(COALESCE(asset.domain,''))=lower($2) OR lower(COALESCE(asset.ip,''))=lower($2))
+			OR (asset.type='ip' AND EXISTS (
+				SELECT 1 FROM unnest(asset.bound_domains) AS bound_domain
+				WHERE lower(bound_domain)=lower($2)
+			))
+		  )
 		  AND (asset.type='service' OR (
 			asset.type='endpoint' AND asset.port=$3
 			AND lower(split_part(asset.url,':',1))=$4
-		  ))
+		  ) OR asset.type='ip')
 	)
 	SELECT id,type,domain,ip,url,port,service_type,service_name,status_code,content_length,
 	       page_title,favicon_mmh3,technologies
 	FROM eligible
-	WHERE (type='service' AND context_rank<=64) OR (type='endpoint' AND context_rank<=128)
+	WHERE (type='service' AND context_rank<=64) OR (type='endpoint' AND context_rank<=128) OR (type='ip' AND context_rank<=8)
 	ORDER BY CASE WHEN type='service' AND port=$3 THEN 0 WHEN type='endpoint' THEN 1 ELSE 2 END,
 	         port,id`, taskID, host, port, scheme)
 	if err != nil {

@@ -595,7 +595,8 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 	serviceIDs := make([]int64, 0, 18)
 	anchorIDs := make([]int64, 0, 21)
 	wantEvidence := make([]string, 0, 21)
-	ipID, err := m.Assets().UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
+	aliasHost := fmt.Sprintf("camera-%d.invalid", taskID)
+	ipID, err := m.Assets().UpsertIP(db.UpsertIPReq{IP: host, BoundDomains: []string{aliasHost}, TaskID: taskID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,6 +612,13 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 		serviceIDs = append(serviceIDs, serviceID)
 		anchorIDs = append(anchorIDs, serviceID)
 	}
+	aliasServiceID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "http://" + aliasHost + ":8080/", IP: host, TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorIDs = append(anchorIDs, aliasServiceID)
 	endpointID, err := m.Assets().UpsertEndpoint(db.UpsertEndpointReq{
 		URL: "http://192.0.2.209:8080/device/fixture", Method: http.MethodGet, IP: host, TaskID: taskID,
 	})
@@ -634,6 +642,8 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_result", Tool: "Bash", ToolUseID: "fixture-call-8080", Summary: "统一 Go 风格 404", Detail: "HTTP/1.1 404 Not Found\nContent-Type: text/plain\n404 page not found"},
 		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_use", Tool: "Bash", ToolUseID: "fixture-call-8081", Summary: "其他端口请求", Detail: "curl -i http://192.0.2.209:8081/device/config"},
 		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_result", Tool: "Bash", ToolUseID: "fixture-call-8081", Summary: "其他端口响应", Detail: "HTTP/1.1 200 OK"},
+		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_use", Tool: "Bash", ToolUseID: "fixture-call-ip-alias", Summary: "请求 IP 资产绑定域名的管理路径", Detail: fmt.Sprintf("curl -i http://%s:8080/admin", aliasHost)},
+		{NodeID: &activityNodeID, Worker: "worker", Kind: "tool_result", Tool: "Bash", ToolUseID: "fixture-call-ip-alias", Summary: "绑定域名管理路径响应", Detail: "HTTP/1.1 404 Not Found\n404 page not found"},
 	} {
 		if _, err := task.Store.AppendActivity(activity); err != nil {
 			t.Fatal(err)
@@ -695,6 +705,19 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 		t.Fatal(err)
 	}
 	wantEvidence = append(wantEvidence, "主机级汇总引用 18 个服务端点的完成事实")
+	ipEndpointFactID, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary":    "绑定域名的管理路径返回统一 404",
+		"detail":     fmt.Sprintf("对当前授权服务执行路径核验，GET http://%s:8080/admin 返回 404。", aliasHost),
+		"evidence":   fmt.Sprintf("GET http://%s:8080/admin -> 404", aliasHost),
+		"confidence": "observed",
+	}, 5, "confirmed", "worker", []int64{ipID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(intentID, db.RelYields, ipEndpointFactID); err != nil {
+		t.Fatal(err)
+	}
+	wantEvidence = append(wantEvidence, fmt.Sprintf("GET http://%s:8080/admin -> 404", aliasHost))
 	if err := task.Store.SetIntentState(intentID, "done"); err != nil {
 		t.Fatal(err)
 	}
@@ -714,19 +737,22 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(facts) != len(serviceIDs)+3 {
-		t.Fatalf("loaded related fact count=%d, want 21 (18 HTTP services, SSH control, endpoint path and IP-anchored Planner fact)", len(facts))
+	if len(facts) != len(serviceIDs)+4 {
+		t.Fatalf("loaded related fact count=%d, want 22 (18 HTTP services, SSH control, endpoint path and two IP-anchored facts)", len(facts))
 	}
 	factByAsset := make(map[int64]targetHoneypotLLMRelatedFact, len(facts))
+	factByID := make(map[int64]targetHoneypotLLMRelatedFact, len(facts))
 	for _, fact := range facts {
 		factByAsset[fact.AssetID] = fact
+		factByID[fact.FactID] = fact
 	}
 	for _, serviceID := range serviceIDs {
 		if _, ok := factByAsset[serviceID]; !ok {
 			t.Errorf("same-host service fact missing for asset %d", serviceID)
 		}
 	}
-	if factByAsset[ipID].ContextRelation != "same_host_asset" || factByAsset[ipID].Port != 0 || factByAsset[ipID].Scheme != "" ||
+	if factByID[ipFactID].ContextRelation != "same_host_asset" || factByID[ipFactID].Port != 0 || factByID[ipFactID].Scheme != "" ||
+		factByID[ipEndpointFactID].ContextRelation != "same_host_asset" || factByID[ipEndpointFactID].Port != 0 || factByID[ipEndpointFactID].Scheme != "" ||
 		factByAsset[serviceIDs[0]].ContextRelation != "same_endpoint_port" || factByAsset[sshID].ContextRelation != "same_host_service" ||
 		factByAsset[endpointID].ContextRelation != "same_endpoint_port" {
 		t.Fatalf("service, SSH control or endpoint facts lost asset provenance: %+v", facts)
@@ -757,6 +783,74 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 	}
 	if serviceByAsset[sshID].ServiceName != "ssh" {
 		t.Fatalf("SSH normal control metadata missing: %+v", serviceByAsset[sshID])
+	}
+	aliasRelated, err := m.Assets().TargetHoneypotRelatedAssets(taskID, aliasHost, 8080, "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !targetHoneypotFactTouchesCandidate(aliasServiceID, aliasRelated, map[int64]struct{}{ipID: {}}) {
+		t.Fatalf("same-task bound IP asset was not related to the domain service: %+v", aliasRelated)
+	}
+	aliasRisk := &db.TaskTargetHoneypot{
+		ID: 2, TaskID: taskID, AssetID: aliasServiceID, Port: &port, Scheme: "http",
+		IntentID: &riskIntentID, Signal: "service_observation", Confidence: "low",
+	}
+	aliasAsset := &db.Asset{ID: aliasServiceID, Type: "service", Domain: aliasHost, IP: host, URL: "http://" + aliasHost + ":8080/"}
+	aliasFacts, err := targetHoneypotRelatedFacts(task.Store, aliasAsset, aliasRelated, aliasRisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matchedIPFact *targetHoneypotLLMRelatedFact
+	for i := range aliasFacts {
+		if aliasFacts[i].FactID == ipEndpointFactID {
+			matchedIPFact = &aliasFacts[i]
+			break
+		}
+	}
+	if matchedIPFact == nil || matchedIPFact.ContextRelation != "same_endpoint_port" || matchedIPFact.Port != port || matchedIPFact.Scheme != "http" {
+		t.Fatalf("exact IP-anchored path fact was not attributed to the bound domain endpoint: %+v", aliasFacts)
+	}
+	aliasActivities, err := targetHoneypotRelatedActivity(task.Store, aliasAsset, aliasRelated, aliasRisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchedAliasActivity := false
+	for _, activity := range aliasActivities {
+		if activity.ToolUseID == "fixture-call-ip-alias" && activity.ContextRelation == "same_host_asset" &&
+			activity.MatchedEndpoint == fmt.Sprintf("http://%s:8080", aliasHost) {
+			matchedAliasActivity = true
+			break
+		}
+	}
+	if !matchedAliasActivity {
+		t.Fatalf("IP-anchored historical activity did not reach the domain endpoint: %+v", aliasActivities)
+	}
+	aliasSummary, err := targetHoneypotLLMSummaryForRisk(aliasRisk, &targetHoneypotAssessmentEvidence{
+		Asset: &targetHoneypotAssetContext{
+			AssetType: "service", AssetURL: aliasAsset.URL,
+			AssetIPs: targetHoneypotAssetIPs(aliasAsset, aliasRelated),
+		},
+		RelatedFacts: aliasFacts, RelatedActivity: aliasActivities,
+		TargetURL: fmt.Sprintf("http://%s:8080/", aliasHost), RequestMethod: http.MethodGet,
+		ResponseStatus: http.StatusNotFound, ResponseBody: []byte("fixture route not found"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, aliasPayload, err := targetHoneypotLLMSummaryHash(aliasSummary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasInconclusive := `{"assessment":"inconclusive","confidence":"medium","supporting_signal_ids":[],"counter_signal_ids":[],"recommended_verification":"cross_service_comparison","reason_code":"prioritize_independent_verification","adversarial_analysis":"历史活动显示该路径返回 404。本次直接响应同样返回 404，但认证或部分部署仍可能解释该行为。还需要更多同端口路径证据。"}`
+	aliasProvider := &honeypotResponseSequenceProvider{responses: []string{aliasInconclusive}}
+	if _, _, err := requestTargetHoneypotLLMOutput(context.Background(), aliasProvider, aliasPayload, aliasSummary, 512); err != nil {
+		t.Fatalf("submit bound IP evidence to LLM: %v", err)
+	}
+	aliasInput := aliasProvider.requests[0].Messages[0].Text()
+	if !strings.Contains(aliasInput, fmt.Sprintf("GET http://%s:8080/admin -> 404", aliasHost)) ||
+		!strings.Contains(aliasInput, "fixture-call-ip-alias") ||
+		!strings.Contains(aliasInput, `"asset_ips":["192.0.2.209"]`) {
+		t.Fatal("LLM request omitted task-bound IP facts, activities, or host alias metadata")
 	}
 	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
 		RelatedServices: services, RelatedFacts: facts, RelatedActivity: activities,
@@ -995,7 +1089,7 @@ func TestTargetHoneypotLLMCountsPathsInsideAggregatedObservedFact(t *testing.T) 
 	}
 }
 
-func TestTargetHoneypotLLMKeepsIPAnchoredFactsAtHostScope(t *testing.T) {
+func TestTargetHoneypotLLMIPAnchoredFactsNeedExactEndpointAndAcceptKnownIPAlias(t *testing.T) {
 	port, intentID := 8080, int64(42)
 	risk := &db.TaskTargetHoneypot{
 		ID: 1, TaskID: 2, AssetID: 3, Port: &port, Scheme: "http",
@@ -1015,8 +1109,48 @@ func TestTargetHoneypotLLMKeepsIPAnchoredFactsAtHostScope(t *testing.T) {
 	if summary.RelatedFacts[0].ContextRelation != "same_host_asset" || summary.RelatedFacts[0].Port != 0 || summary.RelatedFacts[0].Scheme != "" {
 		t.Fatalf("IP-anchored fact was attributed to a service endpoint: %+v", summary.RelatedFacts[0])
 	}
+	aliasHost := fmt.Sprintf("camera-%d.invalid", risk.ID)
+	if targetHoneypotFactExplicitlyMatchesEndpoint(fact, []string{aliasHost, "192.0.2.40"}, risk) {
+		t.Fatal("host-level fact without an exact endpoint must not be upgraded")
+	}
+	exactEndpointFact := fact
+	exactEndpointFact.Summary = "GET http://192.0.2.40:8080/admin returned 404"
+	if !targetHoneypotFactExplicitlyMatchesEndpoint(exactEndpointFact, []string{aliasHost, "192.0.2.40"}, risk) {
+		t.Fatal("explicit same-scheme, same-host, same-port observation should match")
+	}
+	wrongPortFact := exactEndpointFact
+	wrongPortFact.Summary = "GET http://192.0.2.40:9000/admin returned 404"
+	if targetHoneypotFactExplicitlyMatchesEndpoint(wrongPortFact, []string{aliasHost, "192.0.2.40"}, risk) {
+		t.Fatal("different-port observation must remain host-level context")
+	}
+	wrongSchemeFact := exactEndpointFact
+	wrongSchemeFact.Summary = "GET https://192.0.2.40:8080/admin returned 404"
+	if targetHoneypotFactExplicitlyMatchesEndpoint(wrongSchemeFact, []string{aliasHost, "192.0.2.40"}, risk) {
+		t.Fatal("different-scheme observation must remain host-level context")
+	}
 	if _, _, err := targetHoneypotLLMSummaryHash(summary); err != nil {
 		t.Fatalf("host-level provenance should be valid: %v", err)
+	}
+	activity := targetHoneypotLLMRelatedActivity{
+		AssetID: 3, MatchedEndpoint: "http://192.0.2.40:8080", EndpointMatchBasis: "scheme_host_port",
+		ContextRelation: "same_host_asset", ActivityID: 10, IntentID: 11, IntentState: "done",
+		ToolUseID: "use-1", Kind: "tool_use", Summary: "GET http://192.0.2.40:8080/admin",
+	}
+	aliasedSummary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		Asset: &targetHoneypotAssetContext{
+			AssetURL: fmt.Sprintf("http://%s:8080", aliasHost), AssetIPs: []string{"192.0.2.40"},
+		},
+		RelatedActivity: []targetHoneypotLLMRelatedActivity{activity},
+	})
+	if err != nil {
+		t.Fatalf("known task IP alias should validate as a matched endpoint: %v", err)
+	}
+	if _, _, err := targetHoneypotLLMSummaryHash(aliasedSummary); err != nil {
+		t.Fatalf("known task IP alias should be serializable to the LLM: %v", err)
+	}
+	aliasedSummary.AssetIPs = nil
+	if _, _, err := targetHoneypotLLMSummaryHash(aliasedSummary); err == nil {
+		t.Fatal("an unregistered IP host must not be accepted as a hostname alias")
 	}
 	confirmed := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"主机级事实记录了端口行为差异。代理或部分部署也可能解释该现象。没有当前端口直接响应，暂不确认。"}`
 	if _, err := parseTargetHoneypotLLMOutput(confirmed, summary); err == nil {
@@ -1267,22 +1401,24 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
 		t.Fatalf("retried output=%+v calls=%d err=%v", output, len(provider.requests), err)
 	}
-	if len(provider.requests[0].System) != 9 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
+	if len(provider.requests[0].System) != 10 || provider.requests[0].System[1] != targetHoneypotLLMAdversarialSystem ||
 		provider.requests[0].System[2] != targetHoneypotLLMRelatedFactsSystem ||
 		provider.requests[0].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
 		provider.requests[0].System[4] != targetHoneypotLLMRelatedActivitySystem ||
 		provider.requests[0].System[5] != targetHoneypotLLMActivityEndpointSystem ||
 		provider.requests[0].System[6] != targetHoneypotLLMActivityMatchBasisSystem ||
 		provider.requests[0].System[7] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[0].System[8] != targetHoneypotLLMPlannerSummarySystem ||
-		len(provider.requests[1].System) != 10 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
+		provider.requests[0].System[8] != targetHoneypotLLMIPAssetSystem ||
+		provider.requests[0].System[9] != targetHoneypotLLMPlannerSummarySystem ||
+		len(provider.requests[1].System) != 11 || provider.requests[1].System[2] != targetHoneypotLLMRelatedFactsSystem ||
 		provider.requests[1].System[3] != targetHoneypotLLMBehaviorEvidenceSystem ||
 		provider.requests[1].System[4] != targetHoneypotLLMRelatedActivitySystem ||
 		provider.requests[1].System[5] != targetHoneypotLLMActivityEndpointSystem ||
 		provider.requests[1].System[6] != targetHoneypotLLMActivityMatchBasisSystem ||
 		provider.requests[1].System[7] != targetHoneypotLLMAssetAnchorSystem ||
-		provider.requests[1].System[8] != targetHoneypotLLMPlannerSummarySystem ||
-		provider.requests[1].System[9] != targetHoneypotLLMFormatRetrySystem ||
+		provider.requests[1].System[8] != targetHoneypotLLMIPAssetSystem ||
+		provider.requests[1].System[9] != targetHoneypotLLMPlannerSummarySystem ||
+		provider.requests[1].System[10] != targetHoneypotLLMFormatRetrySystem ||
 		len(provider.requests[0].Tools) != 0 || len(provider.requests[1].Tools) != 1 ||
 		provider.requests[1].Tools[0].Name != targetHoneypotLLMOutputToolName ||
 		provider.requests[1].Tools[0].InputSchema["additionalProperties"] != false ||
