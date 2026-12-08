@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"reflect"
 	"testing"
 	"time"
 
@@ -67,19 +66,12 @@ func TestBuiltinSkillVisibilityDefaults(t *testing.T) {
 		"scopesentry",
 		"web-app-penetration-testing",
 	}
-	if len(builtinSkillVisibility) != len(wantSkills) {
-		t.Errorf("default Skill count=%d, want %d", len(builtinSkillVisibility), len(wantSkills))
+	if len(builtinSkillNames) != len(wantSkills) {
+		t.Errorf("default Skill count=%d, want %d", len(builtinSkillNames), len(wantSkills))
 	}
 	for _, name := range wantSkills {
-		got := builtinSkillVisibility[name]
-		want := []string{"auto", "pentest", "worker"}
-		if name == "redteam-cyberspace-attack-surface" {
-			want = []string{"worker"}
-		} else if name == "interpret-cyberspace-observations" {
-			want = []string{"auto"}
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s visibility=%v, want agents %v", name, got, want)
+		if _, ok := builtinSkillNames[name]; !ok {
+			t.Errorf("built-in Skill %s missing from default visibility list", name)
 		}
 	}
 }

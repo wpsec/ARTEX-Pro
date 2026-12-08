@@ -230,7 +230,7 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	stage, err := stageConversationFiles(s.m.dir, c.ID)
+	stage, err := stageConversationFiles(s.m.dir, c.ID, s.m.workspaceRoot())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -420,7 +420,7 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 		return errors.Join(errs...)
 	}
 	for _, id := range ids {
-		stage, err := stageConversationFiles(s.m.dir, id)
+		stage, err := stageConversationFiles(s.m.dir, id, s.m.workspaceRoot())
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, rollbackStages(err).Error())
 			return
@@ -614,7 +614,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// Read/Bash tools. baseDir = the agent's per-session CWD (<workDir>/sessions/
 	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
 	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
-	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
+	baseDir := filepath.Join(s.m.workspaceRoot(), "sessions", busyKey)
 	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, msg)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
@@ -833,7 +833,7 @@ func (s *Server) StartTriggeredDispatchRun(dispatch *db.TriggerDispatch) bool {
 // persisted. It returns false only when this process cannot retain the fire; the
 // scheduler then releases its durable lease rather than treating memory as success.
 func (s *Server) startTriggeredRun(item triggeredRun) bool {
-	if s.m == nil || s.m.pg == nil || s.chatAgentRef() == nil || s.ctx.Err() != nil {
+	if s.m == nil || s.m.pg == nil || s.chatAgentForAgent(item.agentKey, nil) == nil || s.ctx.Err() != nil {
 		return false
 	}
 	agentKey := item.agentKey

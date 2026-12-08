@@ -15,9 +15,8 @@ import (
 )
 
 // Workspace file manager — browse / view / edit / download / upload / delete the
-// shared work dir (s.m.dir), where all agents write their artifacts. Every path is
-// confined to the work dir root. Rooted filesystem operations prevent symlinks from
-// escaping that root. All routes sit behind requireAuth (see Handler()).
+// user workspace. Internal task data remains outside this root. Rooted filesystem
+// operations prevent symlinks from escaping it. All routes sit behind requireAuth.
 
 const (
 	maxWorkspaceRead   = 2 << 20   // 2 MiB: files bigger than this aren't inlined for view/edit (download instead)
@@ -27,7 +26,7 @@ const (
 // wsResolve maps a user-supplied path to a cleaned path relative to the work dir.
 // Rooted filesystem operations enforce the boundary when following symlinks.
 func (s *Server) wsResolve(rel string) (string, bool) {
-	base := filepath.Clean(s.m.dir)
+	base := filepath.Clean(s.m.workspaceRoot())
 	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
 	clean := filepath.Clean("/" + rel) // e.g. "/a/../../etc" → "/etc" (still rooted at "/")
 	abs := filepath.Clean(filepath.Join(base, clean))
@@ -50,12 +49,30 @@ func (s *Server) wsRel(rel string) string {
 }
 
 func openWorkspaceRoot(w http.ResponseWriter, dir string) (*os.Root, bool) {
+	if err := ensureWorkspaceRoot(dir); err != nil {
+		writeErr(w, 500, "无法访问工作区")
+		return nil, false
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		writeErr(w, 500, "无法访问工作区")
 		return nil, false
 	}
 	return root, true
+}
+
+func ensureWorkspaceRoot(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return os.ErrInvalid
+	}
+	return nil
 }
 
 func closeWorkspaceRoot(root *os.Root) {
@@ -85,7 +102,7 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	root, ok := openWorkspaceRoot(w, s.m.dir)
+	root, ok := openWorkspaceRoot(w, s.m.workspaceRoot())
 	if !ok {
 		return
 	}
@@ -143,7 +160,7 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	root, ok := openWorkspaceRoot(w, s.m.dir)
+	root, ok := openWorkspaceRoot(w, s.m.workspaceRoot())
 	if !ok {
 		return
 	}
@@ -188,7 +205,7 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	root, ok := openWorkspaceRoot(w, s.m.dir)
+	root, ok := openWorkspaceRoot(w, s.m.workspaceRoot())
 	if !ok {
 		return
 	}
@@ -222,7 +239,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	root, ok := openWorkspaceRoot(w, s.m.dir)
+	root, ok := openWorkspaceRoot(w, s.m.workspaceRoot())
 	if !ok {
 		return
 	}
@@ -246,7 +263,7 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "不能删除工作区根目录")
 		return
 	}
-	root, ok := openWorkspaceRoot(w, s.m.dir)
+	root, ok := openWorkspaceRoot(w, s.m.workspaceRoot())
 	if !ok {
 		return
 	}
@@ -269,7 +286,7 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	root, ok := openWorkspaceRoot(w, s.m.dir)
+	root, ok := openWorkspaceRoot(w, s.m.workspaceRoot())
 	if !ok {
 		return
 	}
@@ -299,7 +316,7 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	root, ok := openWorkspaceRoot(w, s.m.dir)
+	root, ok := openWorkspaceRoot(w, s.m.workspaceRoot())
 	if !ok {
 		return
 	}

@@ -106,7 +106,11 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	}
 
 	// delete → cascade removes the exploration subgraph and selected related data
-	taskDir := filepath.Join(m.dir, "tasks", id)
+	createdTask, ok := m.Task(id)
+	if !ok {
+		t.Fatalf("created task %s is missing from manager", id)
+	}
+	taskDir := taskWorkspaceDir(m.dir, id, createdTask.WorkspaceKey)
 	if err := os.MkdirAll(taskDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

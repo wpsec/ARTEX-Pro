@@ -79,6 +79,18 @@ func (d *DB) EnqueueScheduledTaskIncompleteFindingReportRecoveries(ctx context.C
 	return d.enqueueIncompleteFindingReportRecoveries(ctx, taskID, true, false)
 }
 
+func (d *DB) HasFindingReportRecoveries(ctx context.Context, taskID int64) (bool, error) {
+	if taskID < 0 {
+		return false, fmt.Errorf("task id must not be negative")
+	}
+	var found bool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM finding_report_recoveries
+		WHERE state IN ('pending','running') AND ($1::bigint=0 OR task_id=$1)
+	)`, taskID).Scan(&found)
+	return found, err
+}
+
 func (d *DB) enqueueIncompleteFindingReportRecoveries(ctx context.Context, taskID int64, scheduledOnly, restart bool) (int64, error) {
 	result, err := d.ExecContext(ctx, `
 INSERT INTO finding_report_recoveries(finding_id,task_id,node_id,evidence_version)

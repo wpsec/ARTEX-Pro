@@ -144,7 +144,7 @@ func (s *Server) archiveTask(ctx context.Context, job *pgdb.TaskArchive) (runErr
 		return pgdb.ErrTaskArchiveNotFound
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
-	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID)
+	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID, task.WorkspaceKey)
 	if err != nil {
 		return err
 	}
@@ -318,7 +318,11 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 		}
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_files", 55)
-	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID)
+	workspaceKey, err := taskArchiveWorkspaceKey(snapshot)
+	if err != nil {
+		return err
+	}
+	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID, workspaceKey)
 	if err != nil {
 		return err
 	}

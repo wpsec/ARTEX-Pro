@@ -322,7 +322,7 @@ export default function SkillsPage() {
   const [newCompat, setNewCompat] = React.useState("");
   const [newInst, setNewInst] = React.useState("");
   const [newMcps, setNewMcps] = React.useState<string[]>([]);
-  const [newVisibility, setNewVisibility] = React.useState<string[]>([]);
+  const [newVisibility, setNewVisibility] = React.useState<string[] | null>(null);
   const [mcpOptions, setMcpOptions] = React.useState<MCPServer[]>([]);
   const [creatingSkill, setCreatingSkill] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
@@ -578,12 +578,16 @@ export default function SkillsPage() {
         mcps: newMcps.length ? newMcps : undefined,
         instructions: newInst.trim() || undefined,
       });
-      // apply initial visibility (fire-and-forget per agent; best-effort)
-      await Promise.all(newVisibility.map((id) => api.toggleSkillVisibility(id, name, true)));
+      const visibleAgents = newVisibility ?? agents.map((agent) => agent.id);
+      await Promise.all(
+        agents
+          .filter((agent) => !visibleAgents.includes(agent.id))
+          .map((agent) => api.toggleSkillVisibility(agent.id, name, false)),
+      );
       toast.success("已创建 Skill");
       setNewOpen(false);
       setNewName(""); setNewDesc(""); setNewLicense(""); setNewCompat(""); setNewInst("");
-      setNewMcps([]); setNewVisibility([]);
+      setNewMcps([]); setNewVisibility(null);
       load();
     } catch (e) {
       toast.error("创建失败：" + (e as Error).message);
@@ -1014,7 +1018,13 @@ export default function SkillsPage() {
       </AlertDialog>
 
       {/* ── 新建 Skill 对话框 ── */}
-      <Sheet open={newOpen} onOpenChange={setNewOpen}>
+      <Sheet
+        open={newOpen}
+        onOpenChange={(open) => {
+          setNewOpen(open);
+          if (open) setNewVisibility(null);
+        }}
+      >
         <SheetContent side="right" className="flex w-full flex-col gap-0 data-[side=right]:sm:max-w-xl">
           <SheetHeader className="px-4 pt-4">
             <SheetTitle>新建 Skill</SheetTitle>
@@ -1032,9 +1042,9 @@ export default function SkillsPage() {
               </TabsTrigger>
               <TabsTrigger value="visibility">
                 可见性
-                {newVisibility.length > 0 && (
+                {(newVisibility ?? agents.map((agent) => agent.id)).length > 0 && (
                   <span className="ml-1.5 rounded-full bg-primary px-1.5 py-0.5 text-[10px] leading-none text-primary-foreground">
-                    {newVisibility.length}
+                    {(newVisibility ?? agents.map((agent) => agent.id)).length}
                   </span>
                 )}
               </TabsTrigger>
@@ -1096,7 +1106,7 @@ export default function SkillsPage() {
 
             {/* 可见性 */}
             <TabsContent value="visibility" className="overflow-y-auto px-4 pb-4 pt-4 data-[state=inactive]:hidden">
-              <p className="mb-3 text-xs text-muted-foreground">选中的 Agent 创建后即可见此 Skill。</p>
+              <p className="mb-3 text-xs text-muted-foreground">默认授权所有 Agent；取消勾选后，对应 Agent 将无法使用此 Skill。</p>
               {agents.length === 0 ? (
                 <p className="text-xs text-muted-foreground">（暂无 Agent）</p>
               ) : (
@@ -1104,10 +1114,11 @@ export default function SkillsPage() {
                   {agents.map((a) => (
                     <label key={a.key} className="flex cursor-pointer items-center gap-2 text-sm">
                       <Checkbox
-                        checked={newVisibility.includes(a.id)}
-                        onCheckedChange={(on) =>
-                          setNewVisibility((cur) => on ? [...cur, a.id] : cur.filter((id) => id !== a.id))
-                        }
+                        checked={newVisibility === null || newVisibility.includes(a.id)}
+                        onCheckedChange={(on) => setNewVisibility((current) => {
+                          const selected = current ?? agents.map((agent) => agent.id);
+                          return on ? [...selected, a.id] : selected.filter((id) => id !== a.id);
+                        })}
                       />
                       {a.name}
                     </label>

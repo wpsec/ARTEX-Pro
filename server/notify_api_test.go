@@ -740,7 +740,7 @@ func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 }
 
 // TestNotifyDeepLinkUsesPublicBaseURL 覆盖回链拼接：配了 public_base_url 时
-// 单条消息必须用带按钮的 ActionCard，且链接指向漏洞详情页。
+// 单条 Markdown 消息应包含指向漏洞详情页的链接。
 func TestNotifyDeepLinkUsesPublicBaseURL(t *testing.T) {
 	f := newNotifyFixture(t)
 	hook := newFakeWebhook(t)
@@ -753,13 +753,12 @@ func TestNotifyDeepLinkUsesPublicBaseURL(t *testing.T) {
 	f.deliver(t, chID, "https://artex.example.com")
 
 	body := hook.last(t)
-	card, _ := body["actionCard"].(map[string]any)
-	if card == nil {
-		t.Fatalf("有回链时应用 ActionCard，得到 msgtype=%v", body["msgtype"])
+	if body["msgtype"] != "markdown" {
+		t.Fatalf("钉钉渠道应使用 Markdown，得到 msgtype=%v", body["msgtype"])
 	}
 	want := fmt.Sprintf("https://artex.example.com/function/findings/detail?id=%d", finding)
-	if card["singleURL"] != want {
-		t.Fatalf("回链不对\n期望 %s\n得到 %v", want, card["singleURL"])
+	if text := markdownText(t, body); !strings.Contains(text, want) {
+		t.Fatalf("详情回链不在 Markdown 正文中\n期望包含 %s\n得到 %s", want, text)
 	}
 }
 

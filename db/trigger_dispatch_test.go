@@ -97,6 +97,51 @@ SET next_attempt_at=now()-interval '1 second' WHERE id=$1`, claimed[0].ID); err 
 	}
 }
 
+func TestTriggerDispatchClaimsOnlyReadyAgents(t *testing.T) {
+	d := triggerDispatchTestDB(t)
+	ctx := context.Background()
+	triggerID := newTriggerDispatchFixture(t, d)
+	readyAgent := "trigger-ready-" + uuid.NewString()
+	waitingAgent := "trigger-waiting-" + uuid.NewString()
+	dispatches := []TriggerDispatch{
+		{TriggerID: triggerID, DedupeKey: "ready", AgentKey: readyAgent, Title: "ready", Message: "ready"},
+		{TriggerID: triggerID, DedupeKey: "waiting", AgentKey: waitingAgent, Title: "waiting", Message: "waiting"},
+	}
+	if inserted, err := d.PersistTriggerDispatches(ctx, dispatches, nil, nil); err != nil || inserted != len(dispatches) {
+		t.Fatalf("persist dispatches inserted=%d err=%v", inserted, err)
+	}
+
+	keys, err := d.PendingTriggerDispatchAgentKeys(ctx)
+	if err != nil {
+		t.Fatalf("pending agent keys=%v err=%v", keys, err)
+	}
+	seen := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		seen[key] = true
+	}
+	if !seen[readyAgent] || !seen[waitingAgent] {
+		t.Fatalf("pending agent keys=%v do not include both test agents", keys)
+	}
+	claimed, err := d.ClaimTriggerDispatchesForAgents(ctx, 10, time.Minute, []string{readyAgent, readyAgent})
+	if err != nil || len(claimed) != 1 || claimed[0].AgentKey != readyAgent || claimed[0].Attempts != 1 {
+		t.Fatalf("ready agent claim=%+v err=%v", claimed, err)
+	}
+	var state string
+	var attempts int
+	if err := d.QueryRowContext(ctx, `SELECT state,attempts FROM agent_trigger_dispatches
+WHERE trigger_id=$1 AND dedupe_key='waiting'`, triggerID).Scan(&state, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if state != "pending" || attempts != 0 {
+		t.Fatalf("unready dispatch state=%q attempts=%d, want pending and 0", state, attempts)
+	}
+
+	claimed, err = d.ClaimTriggerDispatchesForAgents(ctx, 10, time.Minute, []string{waitingAgent})
+	if err != nil || len(claimed) != 1 || claimed[0].AgentKey != waitingAgent || claimed[0].Attempts != 1 {
+		t.Fatalf("waiting agent claim after readiness=%+v err=%v", claimed, err)
+	}
+}
+
 func TestTriggerDispatchFailureDoesNotAdvanceWatermark(t *testing.T) {
 	d := triggerDispatchTestDB(t)
 	ctx := context.Background()

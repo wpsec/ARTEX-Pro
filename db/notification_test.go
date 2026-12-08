@@ -48,11 +48,16 @@ func newTestChannel(t *testing.T, d *DB, kind, mode string, filter string) *Noti
 }
 
 // addTestEvent 直接写一条事件（不经 finding），用于测试分派与投递。
-func addTestEvent(t *testing.T, d *DB, kind string, findingID int64, snap notify.Snapshot) int64 {
+func addTestEvent(t *testing.T, d *DB, kind string, snap notify.Snapshot) int64 {
 	t.Helper()
 	snap.Kind = kind
-	snap.FindingID = findingID
-	id, err := d.AddNotificationEvent(context.Background(), kind, findingID, snap)
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("序列化事件快照失败: %v", err)
+	}
+	var id int64
+	err = d.QueryRowContext(context.Background(), `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,NULL,$2) RETURNING id`,
+		kind, string(raw)).Scan(&id)
 	if err != nil {
 		t.Fatalf("写事件失败: %v", err)
 	}
@@ -124,7 +129,7 @@ func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
 	_ = newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, string(filter))
 	// The dispatcher can process old findings alongside this alert.
-	addTestEvent(t, d, notify.EventFindingCreated, 0, notify.Snapshot{Name: "Unrelated finding fixture", Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Name: "Unrelated finding fixture", Severity: "high"})
 	raw, err := json.Marshal(notify.Snapshot{
 		Kind: notify.EventTaskLLMError, TaskID: task.ID, Name: "任务因 LLM 异常暂停", Severity: "high", LLMErrorKind: "request_timeout",
 	})
@@ -261,9 +266,9 @@ func TestFanOutRoutesEventsByFilter(t *testing.T) {
 	onlyCritical := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"min_severity":"critical"}`)
 	sqlOnly := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["SQL"]}`)
 
-	highSQL := addTestEvent(t, d, notify.EventFindingCreated, 1001, notify.Snapshot{Severity: "high", VulnClass: "SQL注入"})
-	lowXSS := addTestEvent(t, d, notify.EventFindingCreated, 1002, notify.Snapshot{Severity: "low", VulnClass: "XSS"})
-	criticalXSS := addTestEvent(t, d, notify.EventFindingCreated, 1003, notify.Snapshot{Severity: "critical", VulnClass: "XSS"})
+	highSQL := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high", VulnClass: "SQL注入"})
+	lowXSS := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "low", VulnClass: "XSS"})
+	criticalXSS := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "critical", VulnClass: "XSS"})
 
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatalf("分派失败: %v", err)
@@ -313,7 +318,7 @@ func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
 	pick := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["绝不匹配的类型"]}`)
 	_ = pick
 
-	ev := addTestEvent(t, d, notify.EventFindingCreated, 2001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
+	ev := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
 	_, deliveries, err := d.FanOutPendingEvents(ctx, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -472,7 +477,7 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 	realtime := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 
-	addTestEvent(t, d, notify.EventFindingCreated, 3001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -492,8 +497,8 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 	if got[0].Channel == nil || len(got[0].Channel.Config) == 0 {
 		t.Fatal("领取结果缺少渠道配置，渲染会失败")
 	}
-	if got[0].FindingID != 3001 {
-		t.Fatalf("finding id 未从事件带出，得到 %d", got[0].FindingID)
+	if got[0].FindingID != 0 || got[0].EventKind != notify.EventFindingCreated {
+		t.Fatalf("无关联 finding 的事件上下文错误: finding=%d kind=%s", got[0].FindingID, got[0].EventKind)
 	}
 
 	// 租约未到期，第二次领取应为空——这是「同一行不会被两个 dispatcher 同时投递」
@@ -522,7 +527,7 @@ func TestClaimExpiredLeaseRecovers(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 4001, notify.Snapshot{Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -550,7 +555,7 @@ func TestClaimSkipsDisabledChannel(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 5001, notify.Snapshot{Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -579,7 +584,7 @@ func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 	for i := 0; i < 3; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(6000+i), notify.Snapshot{Severity: "high"})
+		addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -656,7 +661,7 @@ func TestDeliveryStateTransitions(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 7001, notify.Snapshot{Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -717,7 +722,7 @@ func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
 	for i := 0; i < 5; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(8000+i), notify.Snapshot{Severity: "high", Name: "分页测试"})
+		addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high", Name: "分页测试"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -745,7 +750,7 @@ func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
 		t.Fatalf("分页顺序应为新的在前，得到 page1[0]=%d page2[0]=%d", page1[0].ID, page2[0].ID)
 	}
 	// 渲染上下文必须随历史一起返回，否则列表无法展示「推的是什么」。
-	if page1[0].ChannelName == "" || page1[0].FindingID == 0 {
+	if page1[0].ChannelName == "" || page1[0].EventKind != notify.EventFindingCreated {
 		t.Fatalf("历史项缺少展示字段: %+v", page1[0])
 	}
 
@@ -844,7 +849,7 @@ func TestNotificationStatsSnapshot(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 9001, notify.Snapshot{Severity: "high"})
+	addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -984,7 +989,7 @@ func TestDeleteChannelCascadesDeliveries(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	ev := addTestEvent(t, d, notify.EventFindingCreated, 9101, notify.Snapshot{Severity: "high"})
+	ev := addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -1022,7 +1027,7 @@ func TestClaimDigestBatchHonorsCallerLimit(t *testing.T) {
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
 	for i := 0; i < 10; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(7000+i), notify.Snapshot{Severity: "high"})
+		addTestEvent(t, d, notify.EventFindingCreated, notify.Snapshot{Severity: "high"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)

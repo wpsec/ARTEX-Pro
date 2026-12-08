@@ -49,6 +49,10 @@ func TestFindingReportRecoveryClaimLeaseAndCompletion(t *testing.T) {
 	if err := d.SetPaused(task.ID, true); err != nil {
 		t.Fatal(err)
 	}
+	ctx := context.Background()
+	if has, err := d.HasFindingReportRecoveries(ctx, task.ID); err != nil || has {
+		t.Fatalf("empty recovery queue has_work=%t err=%v", has, err)
+	}
 
 	nodeID, err := d.Exploration(task.ExplorationID).AddNode(KindFinding, map[string]any{"summary": "恢复测试"}, 5, "confirmed", "worker", nil)
 	if err != nil {
@@ -75,9 +79,11 @@ func TestFindingReportRecoveryClaimLeaseAndCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx := context.Background()
 	if queued, err := d.EnqueueTaskIncompleteFindingReportRecoveries(ctx, task.ID); err != nil || queued != 1 {
 		t.Fatalf("enqueue queued=%d err=%v", queued, err)
+	}
+	if has, err := d.HasFindingReportRecoveries(ctx, task.ID); err != nil || !has {
+		t.Fatalf("queued recovery has_work=%t err=%v", has, err)
 	}
 	claims, err := d.ClaimTaskFindingReportRecoveries(ctx, task.ID, 1, time.Minute)
 	if err != nil || len(claims) != 1 {
@@ -103,6 +109,9 @@ func TestFindingReportRecoveryClaimLeaseAndCompletion(t *testing.T) {
 	}
 	if state != findingReportRecoveryComplete {
 		t.Fatalf("recovery state=%q, want complete", state)
+	}
+	if has, err := d.HasFindingReportRecoveries(ctx, task.ID); err != nil || has {
+		t.Fatalf("completed recovery has_work=%t err=%v", has, err)
 	}
 	if queued, err := d.EnqueueTaskIncompleteFindingReportRecoveries(ctx, task.ID); err != nil || queued != 0 {
 		t.Fatalf("complete report was re-enqueued: queued=%d err=%v", queued, err)

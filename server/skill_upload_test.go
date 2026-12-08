@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
+	"github.com/wpsec/ARTEX-local/db"
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
@@ -126,7 +127,66 @@ func uploadZipWithManager(t *testing.T, skillDir string, skillName string, filen
 			t.Errorf("remove test skill visibility: %v", err)
 		}
 	})
-	return uploadZipToServer(t, &Server{m: m, skillDir: skillDir}, filename, data)
+	rr, out := uploadZipToServer(t, &Server{m: m, skillDir: skillDir}, filename, data)
+	if rr.Code == http.StatusCreated {
+		assertSkillGrantedToEveryAgent(t, m.pg, skillName)
+	}
+	return rr, out
+}
+
+func assertSkillGrantedToEveryAgent(t *testing.T, pg *db.DB, skillName string) {
+	t.Helper()
+	agents, err := pg.ListAgents()
+	if err != nil {
+		t.Fatalf("list agents: %v", err)
+	}
+	visible, err := pg.SkillAgents(skillName)
+	if err != nil {
+		t.Fatalf("list Skill visibility: %v", err)
+	}
+	if len(visible) != len(agents) {
+		t.Fatalf("Skill %q visible to %d agents, want all %d", skillName, len(visible), len(agents))
+	}
+	got := make(map[int64]struct{}, len(visible))
+	for _, id := range visible {
+		got[id] = struct{}{}
+	}
+	for _, a := range agents {
+		if _, ok := got[a.ID]; !ok {
+			t.Errorf("Skill %q is not visible to Agent %q", skillName, a.Key)
+		}
+	}
+}
+
+func TestCreateSkillGrantsEveryAgentVisibility(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("database unavailable (%v) — skipping Skill creation test", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	skillName := "created-skill-" + uuid.NewString()
+	t.Cleanup(func() {
+		if err := m.pg.DeleteSkillVisibility(skillName); err != nil {
+			t.Errorf("remove test Skill visibility: %v", err)
+		}
+	})
+	body, err := json.Marshal(map[string]string{"name": skillName, "description": "测试默认可见性"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: m, skillDir: t.TempDir()}
+	req := httptest.NewRequest(http.MethodPost, "/api/skills", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	s.fsCreateSkill(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", rr.Code, rr.Body)
+	}
+	assertSkillGrantedToEveryAgent(t, m.pg, skillName)
 }
 
 func uploadZipToServer(t *testing.T, s *Server, filename string, data []byte) (*httptest.ResponseRecorder, map[string]any) {

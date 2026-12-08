@@ -72,14 +72,19 @@ func TestBundledObservationSkillInvocation(t *testing.T) {
 	for _, key := range []string{"worker", "pentest"} {
 		tools, _, cleanup := agent.AugmentTools(ctx, key, nil)
 		cleanup()
+		visible := false
 		for _, tool := range tools {
 			if tool.Name() == "Skill" && strings.Contains(tool.Prompt(), name) {
-				t.Fatalf("observation skill visible by default to %s", key)
+				visible = true
+				break
 			}
+		}
+		if !visible {
+			t.Fatalf("observation skill is not visible by default to %s", key)
 		}
 	}
 
-	tools, deferred, cleanup := agent.AugmentTools(ctx, "auto", nil)
+	tools, _, cleanup := agent.AugmentTools(ctx, "auto", nil)
 	defer cleanup()
 	input := json.RawMessage(`{"name":"interpret-cyberspace-observations"}`)
 	for _, tool := range tools {
@@ -87,8 +92,8 @@ func TestBundledObservationSkillInvocation(t *testing.T) {
 			continue
 		}
 		result, err := tool.Call(ctx, input, nil)
-		if err != nil || result.IsError || len(result.Extra) != 1 || !tool.IsReadOnly(input) || len(deferred.Deferred) != 0 {
-			t.Fatalf("expected a read-only skill invocation with guidance and no deferred tools: %v", err)
+		if err != nil || result.IsError || len(result.Extra) != 1 || !tool.IsReadOnly(input) {
+			t.Fatalf("expected a read-only skill invocation with guidance: %v", err)
 		}
 		var calls int
 		err = pg.QueryRow(`SELECT count(*) FROM skill_usage WHERE skill = $1 AND session_id = $2 AND agent_key = 'auto' AND found`, name, sessionID).Scan(&calls)

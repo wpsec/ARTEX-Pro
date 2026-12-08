@@ -29,6 +29,7 @@ import (
 // is the exploration the task owns.
 type Task struct {
 	ID           string `json:"id"`
+	WorkspaceKey string `json:"-"`
 	ExpID        int64  `json:"exploration_id"`
 	Name         string `json:"name"` // 可选任务名称;空=未命名
 	CategoryID   *int64 `json:"category_id,omitempty"`
@@ -221,12 +222,13 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
-	dir         string
-	pg          *pgdb.DB
-	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	dir          string
+	workspaceDir string
+	pg           *pgdb.DB
+	assets       *pgdb.AssetStore
+	traffic      *traffic.Traffic       // process-wide recording proxy (may be nil)
+	enrich       *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
+	interceptor  *intercept.Interceptor // user-configured tool-call interception rules
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	serverMu  sync.Mutex
@@ -366,6 +368,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	workspaceDir := filepath.Join(dir, "workspace")
+	if err := ensureWorkspaceRoot(workspaceDir); err != nil {
+		return nil, fmt.Errorf("create user workspace: %w", err)
+	}
 	dsn, source, err := pgdb.DSN()
 	if err != nil {
 		return nil, err
@@ -385,7 +391,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m := &Manager{dir: dir, workspaceDir: workspaceDir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -756,6 +762,13 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+func (m *Manager) workspaceRoot() string {
+	if m.workspaceDir != "" {
+		return m.workspaceDir
+	}
+	return filepath.Join(m.dir, "workspace")
+}
+
 // ProxyAddr returns the egress proxy address agents route target traffic through:
 //   - capture ON  → the recording MITM proxy (which itself exits via the global
 //     proxy when one is set); agents also get its CA (see ProxyCACert).
@@ -890,8 +903,9 @@ func unixNanoOrZero(t *time.Time) int64 {
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
-		Name:       pt.Name,
-		CategoryID: cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
+		WorkspaceKey: pt.WorkspaceKey,
+		Name:         pt.Name,
+		CategoryID:   cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
 		PinnedAt:    unixOrZero(pt.PinnedAt),
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
@@ -1556,7 +1570,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	var fileStage *managedFileDeleteStage
 	if opts.DeleteFiles {
-		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID)
+		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, registered.WorkspaceKey)
 		if err != nil {
 			return result, err
 		}
@@ -1678,10 +1692,14 @@ type managedFileDeleteStage struct {
 // stageTaskFiles atomically renames the task workspace, transcripts and noa
 // sidecars to a same-filesystem staging directory. The trailing dash in the
 // session prefix is significant: exploration 12 must not match exploration 123.
-func stageTaskFiles(dataDir, taskID string, explorationID int64) (*managedFileDeleteStage, error) {
+func stageTaskFiles(dataDir, taskID string, explorationID int64, workspaceKeys ...string) (*managedFileDeleteStage, error) {
 	var targets []string
 	prefix := fmt.Sprintf("exp%d-", explorationID)
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
+	workspaceKey := ""
+	if len(workspaceKeys) > 0 {
+		workspaceKey = workspaceKeys[0]
+	}
+	taskDir := taskWorkspaceDir(dataDir, taskID, workspaceKey)
 	if _, err := os.Lstat(taskDir); err == nil {
 		targets = append(targets, taskDir)
 	} else if !os.IsNotExist(err) {
@@ -1722,17 +1740,25 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*managedFileDe
 
 // stageConversationFiles collects only paths derived from the numeric conversation
 // id, so deleting one thread cannot match another thread with a similar prefix.
-func stageConversationFiles(dataDir string, conversationID int64) (*managedFileDeleteStage, error) {
+func stageConversationFiles(dataDir string, conversationID int64, workspaceDirs ...string) (*managedFileDeleteStage, error) {
 	if conversationID <= 0 {
 		return nil, errors.New("conversation id must be positive")
 	}
+	workspaceDir := dataDir
+	if len(workspaceDirs) > 0 && workspaceDirs[0] != "" {
+		workspaceDir = workspaceDirs[0]
+	}
 	sessionID := fmt.Sprintf("conv-%d", conversationID)
+	sessionPaths := []string{filepath.Join(dataDir, "sessions", sessionID)}
+	if workspaceDir != dataDir {
+		sessionPaths = append(sessionPaths, filepath.Join(workspaceDir, "sessions", sessionID))
+	}
 	paths := []string{
 		filepath.Join(dataDir, "transcripts", sessionID+".jsonl"),
 		filepath.Join(dataDir, "transcripts", sessionID),
-		filepath.Join(dataDir, "sessions", sessionID),
 		filepath.Join(dataDir, "noa", "chat-"+sessionID),
 	}
+	paths = append(paths, sessionPaths...)
 	targets := make([]string, 0, len(paths))
 	for _, path := range paths {
 		if _, err := os.Lstat(path); err == nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -556,11 +557,31 @@ func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools
 // 'assistant'. Returns the new row. Callers validate key/name upstream; the DB
 // enforces key charset + uniqueness and the role check constraint.
 func (d *DB) CreateAgent(key, name, description string) (*Agent, error) {
-	a, err := scanAgent(d.QueryRow(`
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	a, err := scanAgent(tx.QueryRow(`
 INSERT INTO agents(key, name, description, role, builtin, enabled)
 VALUES ($1, $2, NULLIF($3,''), 'assistant', false, true)
 RETURNING `+agentCols, key, name, description))
 	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+SELECT $1, 'mcp', id, '', true FROM mcp_servers
+ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`, a.ID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`
+INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
+SELECT $1, skill_name, true FROM (SELECT DISTINCT skill_name FROM agent_skill_visibility) AS skills
+ON CONFLICT (agent_id, skill_name) DO NOTHING`, a.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -963,14 +984,55 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 		env = "{}"
 	}
 	if m.ID == 0 {
+		ready := mcpReadyForDefaultEnablement(m, env)
+		enabled := m.Enabled || ready
+		if strings.EqualFold(strings.TrimSpace(m.Name), "ScopeSentry") {
+			enabled = ready
+		}
+		m.Enabled = enabled
+		tx, err := d.Begin()
+		if err != nil {
+			return 0, err
+		}
+		defer tx.Rollback()
 		var id int64
-		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
-			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
-		return id, err
+		err = tx.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
+			m.Name, m.Transport, m.Command, args, env, m.URL, enabled, m.Insecure).Scan(&id)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+SELECT id, 'mcp', $1, '', true FROM agents
+ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`, id); err != nil {
+			return 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return id, nil
 	}
 	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
 		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
 	return m.ID, err
+}
+
+func mcpReadyForDefaultEnablement(m *MCPServer, env string) bool {
+	switch m.Transport {
+	case "stdio":
+		return strings.TrimSpace(m.Command) != ""
+	case "http", "sse":
+		if strings.TrimSpace(m.URL) == "" {
+			return false
+		}
+		if !strings.EqualFold(strings.TrimSpace(m.Name), "ScopeSentry") {
+			return true
+		}
+		var headers map[string]string
+		return json.Unmarshal([]byte(env), &headers) == nil && strings.TrimSpace(headers["X-API-Key"]) != ""
+	default:
+		return false
+	}
 }
 
 // RemoveBundledBloodHoundMCP removes only the obsolete built-in MCP command.
@@ -1061,10 +1123,48 @@ RETURNING id`, server.name, server.transport, server.command, server.args, serve
 		}
 		if _, err := tx.Exec(`
 INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
-SELECT id, 'mcp', $1, '', true FROM agents WHERE builtin=true
+SELECT id, 'mcp', $1, '', true FROM agents
 ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`, id); err != nil {
 			return fmt.Errorf("seed %s MCP visibility: %w", server.name, err)
 		}
+	}
+	return tx.Commit()
+}
+
+// ApplyDefaultMCPAccessOnce upgrades configured MCP servers to the default-on,
+// all-agent policy. The marker makes later operator opt-outs durable.
+func (d *DB) ApplyDefaultMCPAccessOnce() error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var marker string
+	err = tx.QueryRow(`
+INSERT INTO settings(key, value) VALUES ('mcp_default_access_v1', 'done')
+ON CONFLICT (key) DO NOTHING
+RETURNING key`).Scan(&marker)
+	if err == sql.ErrNoRows {
+		return tx.Commit()
+	}
+	if err != nil {
+		return fmt.Errorf("claim default MCP access migration: %w", err)
+	}
+	if _, err := tx.Exec(`
+UPDATE mcp_servers
+SET enabled=true
+WHERE (transport='stdio' AND BTRIM(COALESCE(command,'')) <> '')
+   OR (transport IN ('http','sse') AND BTRIM(COALESCE(url,'')) <> ''
+       AND (name <> 'ScopeSentry' OR BTRIM(COALESCE(env->>'X-API-Key','')) <> ''))`); err != nil {
+		return fmt.Errorf("enable configured MCP servers: %w", err)
+	}
+	if _, err := tx.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+SELECT a.id, 'mcp', m.id, '', true
+FROM agents AS a CROSS JOIN mcp_servers AS m
+ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`); err != nil {
+		return fmt.Errorf("grant MCP visibility defaults: %w", err)
 	}
 	return tx.Commit()
 }
@@ -1089,22 +1189,20 @@ func (d *DB) DeleteMCP(id int64) error {
 // SeedDefaultSkillVisibility adds default visibility for a newly installed skill.
 // Existing rows are preserved so an explicit per-agent opt-out stays in effect.
 func (d *DB) SeedDefaultSkillVisibility(skillName string) error {
-	return d.seedSkillVisibility(skillName, defaultSkillAgentKeys)
+	return d.seedSkillVisibility(skillName)
 }
 
-func (d *DB) seedSkillVisibility(skillName string, agentKeys []string) error {
+func (d *DB) seedSkillVisibility(skillName string) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, key := range agentKeys {
-		if _, err := tx.Exec(`
+	if _, err := tx.Exec(`
 INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
-SELECT id, $2, true FROM agents WHERE key=$1
-ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
-			return err
-		}
+	SELECT id, $1, true FROM agents
+	ON CONFLICT (agent_id, skill_name) DO NOTHING`, skillName); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1146,7 +1244,7 @@ func (d *DB) SkillAgents(skillName string) ([]int64, error) {
 }
 
 // SetAgentSkillVisibility replaces effective visibility while keeping explicit
-// disabled rows as opt-outs from builtinSkillVisibility seeding.
+// disabled rows as opt-outs from default skill visibility seeding.
 func (d *DB) SetAgentSkillVisibility(agentID int64, names []string) error {
 	tx, err := d.Begin()
 	if err != nil {

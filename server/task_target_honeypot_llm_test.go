@@ -916,7 +916,7 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 	}
 	matchedAliasActivity := false
 	for _, activity := range aliasActivities {
-		if activity.ToolUseID == "fixture-call-ip-alias" && activity.ContextRelation == "same_host_asset" &&
+		if activity.ToolUseID == "fixture-call-ip-alias" && activity.ContextRelation == "same_asset" &&
 			activity.MatchedEndpoint == fmt.Sprintf("http://%s:8080", aliasHost) {
 			matchedAliasActivity = true
 			break
@@ -947,10 +947,21 @@ func TestTargetHoneypotLLMPayloadLoadsEighteenServiceFactsAndSSHControlFromTaskG
 		t.Fatalf("submit bound IP evidence to LLM: %v", err)
 	}
 	aliasInput := aliasProvider.requests[0].Messages[0].Text()
-	if !strings.Contains(aliasInput, fmt.Sprintf("GET http://%s:8080/admin -> 404", aliasHost)) ||
-		!strings.Contains(aliasInput, "fixture-call-ip-alias") ||
-		!strings.Contains(aliasInput, `"asset_ips":["192.0.2.209"]`) {
-		t.Fatal("LLM request omitted task-bound IP facts, activities, or host alias metadata")
+	wantAliasEvidence := fmt.Sprintf("GET http://%s:8080/admin -> 404", aliasHost)
+	var submitted targetHoneypotLLMSummary
+	if err := json.Unmarshal([]byte(aliasInput), &submitted); err != nil {
+		t.Fatalf("decode LLM request: %v", err)
+	}
+	matchedAliasEvidence, matchedAliasActivity := false, false
+	for _, fact := range submitted.RelatedFacts {
+		matchedAliasEvidence = matchedAliasEvidence || fact.Evidence == wantAliasEvidence
+	}
+	for _, activity := range submitted.RelatedActivity {
+		matchedAliasActivity = matchedAliasActivity || activity.ToolUseID == "fixture-call-ip-alias"
+	}
+	if !matchedAliasEvidence || !matchedAliasActivity || len(submitted.AssetIPs) != 1 || submitted.AssetIPs[0] != "192.0.2.209" {
+		t.Fatalf("LLM request omitted task-bound IP facts, activities, or host alias metadata: evidence=%t activity=%t ips=%v",
+			matchedAliasEvidence, matchedAliasActivity, submitted.AssetIPs)
 	}
 	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
 		RelatedServices: services, RelatedFacts: facts, RelatedActivity: activities,

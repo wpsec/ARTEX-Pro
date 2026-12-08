@@ -302,14 +302,14 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
 	}
-	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (用户
-	// 需要时自行启用), no proxy by default. The traffic-capture toggle injects/strips
+	// Seed the built-in browser (Playwright) MCP once, enabled by default with no proxy.
+	// The traffic-capture toggle injects/strips
 	// the recording proxy + CA at runtime (server.Manager.syncBrowserMCPProxy).
 	// Insert only if absent so we never clobber user edits (args/env/enabled/
 	// visibility) on restart.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
+VALUES ('browser', 'stdio', 'npx', $1, '{}', true)
 ON CONFLICT (name) DO NOTHING`,
 		`["@playwright/mcp","--headless"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
@@ -364,35 +364,28 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 	return d.SetSetting("asset_intercept_default_rules_v1", "done")
 }
 
-// defaultSkillAgentKeys are the built-in runtime agents that receive newly installed
-// skills by default. Explicit per-agent opt-outs remain stored in the visibility table.
-var defaultSkillAgentKeys = []string{"auto", "pentest", "worker"}
-
-// builtinSkillVisibility maps a shipped skill's directory name → the built-in
-// agent keys that should see it by default. The skill FILES themselves live on the
-// filesystem (SkillDir, loaded by norma at runtime); DB only carries this visibility
-// binding. ScopeSentry's MCP still requires separate enablement and configuration.
-var builtinSkillVisibility = map[string][]string{
-	"api-recon":                                    defaultSkillAgentKeys,
-	"api-security-testing":                         defaultSkillAgentKeys,
-	"application-security-testing":                 defaultSkillAgentKeys,
-	"authorized-pentest-router":                    defaultSkillAgentKeys,
-	"conducting-internal-network-penetration-test": defaultSkillAgentKeys,
-	"find-security-vulnerabilities-in-code":        defaultSkillAgentKeys,
-	"interpret-cyberspace-observations":            {"auto"},
-	"owasp-top-10-testing":                         defaultSkillAgentKeys,
-	"playwright-cli":                               defaultSkillAgentKeys,
-	"redteam-cyberspace-attack-surface":            {"worker"},
-	"scopesentry":                                  defaultSkillAgentKeys,
-	"web-app-penetration-testing":                  defaultSkillAgentKeys,
+// builtinSkillNames lists shipped Skills whose visibility rows are seeded for every
+// Agent. The Skill files live under SkillDir; the database stores only visibility.
+var builtinSkillNames = map[string]struct{}{
+	"api-recon":                                    {},
+	"api-security-testing":                         {},
+	"application-security-testing":                 {},
+	"authorized-pentest-router":                    {},
+	"conducting-internal-network-penetration-test": {},
+	"find-security-vulnerabilities-in-code":        {},
+	"interpret-cyberspace-observations":            {},
+	"owasp-top-10-testing":                         {},
+	"playwright-cli":                               {},
+	"redteam-cyberspace-attack-surface":            {},
+	"scopesentry":                                  {},
+	"web-app-penetration-testing":                  {},
 }
 
-// seedBuiltinSkillVisibility binds the shipped built-in skills to their default
-// agents. Insert-if-absent (ON CONFLICT DO NOTHING) so a user's later toggle-off is
-// never resurrected on restart — matches the browser-MCP / intercept-rule seed policy.
+// seedBuiltinSkillVisibility grants shipped Skills to every Agent, preserving explicit
+// opt-outs through insert-if-absent.
 func (d *DB) seedBuiltinSkillVisibility() error {
-	for skillName, agentKeys := range builtinSkillVisibility {
-		if err := d.seedSkillVisibility(skillName, agentKeys); err != nil {
+	for skillName := range builtinSkillNames {
+		if err := d.seedSkillVisibility(skillName); err != nil {
 			return fmt.Errorf("skill %s: %w", skillName, err)
 		}
 	}

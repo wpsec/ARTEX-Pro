@@ -15,8 +15,8 @@ import (
 	"strconv"
 	"strings"
 
-	pgdb "github.com/wpsec/ARTEX-local/db"
 	"github.com/klauspost/compress/zstd"
+	pgdb "github.com/wpsec/ARTEX-local/db"
 )
 
 const (
@@ -89,7 +89,27 @@ func taskArchivePath(dataDir string, archiveID int64, taskID string) string {
 	return filepath.Join(taskArchiveRoot(dataDir), fmt.Sprintf("task-%s-%d.tar.zst", taskID, archiveID))
 }
 
-func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64) (*taskArchiveFileStage, error) {
+func taskArchiveWorkspaceKey(snapshot *pgdb.TaskArchiveSnapshot) (string, error) {
+	if snapshot == nil {
+		return "", errors.New("nil task archive snapshot")
+	}
+	var rows []struct {
+		WorkspaceKey string `json:"workspace_key"`
+	}
+	raw, ok := snapshot.Tables["tasks"]
+	if !ok || len(raw) == 0 {
+		return "", nil
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return "", fmt.Errorf("read task workspace key from archive: %w", err)
+	}
+	if len(rows) != 1 {
+		return "", fmt.Errorf("task archive contains %d task rows", len(rows))
+	}
+	return rows[0].WorkspaceKey, nil
+}
+
+func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64, workspaceKeys ...string) (*taskArchiveFileStage, error) {
 	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", strconv.FormatInt(archiveID, 10))
 	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload")}
 	journalPath := filepath.Join(root, "journal.json")
@@ -117,7 +137,11 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	}
 	stage.journal = archiveStageJournal{ArchiveID: archiveID, TaskID: taskID}
 	targets := []archiveFileMove{}
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
+	workspaceKey := ""
+	if len(workspaceKeys) > 0 {
+		workspaceKey = workspaceKeys[0]
+	}
+	taskDir := taskWorkspaceDir(dataDir, taskID, workspaceKey)
 	if _, err := os.Lstat(taskDir); err == nil {
 		targets = append(targets, archiveFileMove{Source: taskDir, Relative: filepath.Join("files", "tasks", taskID)})
 	} else if !os.IsNotExist(err) {
@@ -227,7 +251,7 @@ func (s *taskArchiveFileStage) commit() error {
 	return os.RemoveAll(s.root)
 }
 
-func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int64) (*taskArchiveRestoreFiles, error) {
+func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int64, workspaceKeys ...string) (*taskArchiveRestoreFiles, error) {
 	stage := &taskArchiveRestoreFiles{extracted: extractedDir}
 	numericTaskID, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || numericTaskID <= 0 {
@@ -236,7 +260,11 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	sources := []restoredArchivePath{}
 	workspace := filepath.Join(extractedDir, "files", "tasks", taskID)
 	if _, err := os.Lstat(workspace); err == nil {
-		sources = append(sources, restoredArchivePath{Source: workspace, Destination: filepath.Join(dataDir, "tasks", taskID)})
+		workspaceKey := ""
+		if len(workspaceKeys) > 0 {
+			workspaceKey = workspaceKeys[0]
+		}
+		sources = append(sources, restoredArchivePath{Source: workspace, Destination: taskWorkspaceDir(dataDir, taskID, workspaceKey)})
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}

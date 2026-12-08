@@ -1094,6 +1094,10 @@ func cleanStrs(in []string) []string {
 }
 
 func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "管理后台数据源(PostgreSQL)未连接")
+		return
+	}
 	var body struct {
 		Name          string   `json:"name"`
 		Description   string   `json:"description"`   // required per agentskills.io spec
@@ -1153,6 +1157,14 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	if err := os.WriteFile(filepath.Join(skillPath, "SKILL.md"), []byte(sb.String()), 0o644); err != nil {
 		_ = os.RemoveAll(skillPath)
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := s.m.pg.SeedDefaultSkillVisibility(body.Name); err != nil {
+		log.Printf("[skills] 默认授权 %s 失败: %v", body.Name, err)
+		if removeErr := os.RemoveAll(skillPath); removeErr != nil {
+			log.Printf("[skills] 授权失败后清理 %s 失败: %v", body.Name, removeErr)
+		}
+		writeErr(w, 500, "Skill 创建失败：默认授权未完成")
 		return
 	}
 	writeJSON(w, 201, map[string]any{"name": body.Name})

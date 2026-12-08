@@ -512,6 +512,7 @@ CREATE TRIGGER trg_task_categories_upd BEFORE UPDATE ON task_categories
 
 CREATE TABLE IF NOT EXISTS tasks (
     id             BIGSERIAL PRIMARY KEY,
+    workspace_key  TEXT NOT NULL DEFAULT '',
     name           TEXT NOT NULL DEFAULT '',
     category_id    BIGINT REFERENCES task_categories(id) ON DELETE SET NULL,
     description    TEXT NOT NULL,
@@ -560,6 +561,9 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS anti_honeypot_enabled BOOLEAN NOT NUL
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cyberspace_provider_ids TEXT[];
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window_revision BIGINT NOT NULL DEFAULT 0;
+-- 新任务工作目录使用稳定 UUID，避免数据库重建后自增任务 ID 复用旧目录。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS workspace_key TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_workspace_key ON tasks(workspace_key) WHERE workspace_key <> '';
 
 CREATE TABLE IF NOT EXISTS task_run_window_audit (
     task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -650,7 +654,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     progress                   INTEGER NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
     error                      TEXT NOT NULL DEFAULT '',
     warnings                   JSONB NOT NULL DEFAULT '[]',
-    format_version             INTEGER NOT NULL DEFAULT 2,
+    format_version             INTEGER NOT NULL DEFAULT 5,
     archive_path               TEXT NOT NULL DEFAULT '',
     sha256                     TEXT NOT NULL DEFAULT '',
     original_size              BIGINT NOT NULL DEFAULT 0,
@@ -670,7 +674,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 2;
+ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 5;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_archives_sources ON task_archives USING GIN(source_task_ids);

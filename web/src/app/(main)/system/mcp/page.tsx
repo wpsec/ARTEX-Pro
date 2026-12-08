@@ -54,7 +54,6 @@ export default function MCPPage() {
   const [editing, setEditing] = React.useState<MCPServer | null>(null); // null = add mode
   const [tab, setTab] = React.useState<"config" | "tools">("config");
   const [form, setForm] = React.useState<FormState>(emptyForm);
-  const [presetDefaultDisabled, setPresetDefaultDisabled] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
@@ -104,7 +103,6 @@ export default function MCPPage() {
 
   function openAdd() {
     setEditing(null);
-    setPresetDefaultDisabled(false);
     setForm(emptyForm);
     setTools([]);
     setTab("config");
@@ -113,7 +111,6 @@ export default function MCPPage() {
 
   function openZAPPreset() {
     setEditing(null);
-    setPresetDefaultDisabled(true);
     setTools([]);
     setTab("config");
     setForm({
@@ -130,7 +127,6 @@ export default function MCPPage() {
 
   function openEdit(s: MCPServer) {
     setEditing(s);
-    setPresetDefaultDisabled(false);
     setForm({
       name: s.name,
       transport: s.transport,
@@ -191,7 +187,7 @@ export default function MCPPage() {
       await api.saveMcpServer({
         ...(editing ? { id: editing.id } : {}),
         name: form.name.trim(),
-        enabled: editing ? editing.enabled : !presetDefaultDisabled,
+        enabled: editing ? editing.enabled : true,
         ...base,
       });
       toast.success(editing ? "已保存" : "已添加 MCP 服务器");
@@ -482,8 +478,7 @@ export default function MCPPage() {
             <SheetTitle>{editing ? editing.name : "添加 MCP 服务器"}</SheetTitle>
             <SheetDescription>
               stdio 的 env 是子进程环境变量；http/sse 的 env 是请求头。使用 {mcpSecretRef("NAME")} 引用 ARTEX
-              进程环境变量中的凭据。
-              {presetDefaultDisabled && " 此预设保存后默认关闭且不授权给任何 Agent。"}
+              进程环境变量中的凭据。新 MCP 默认启用并授权所有 Agent，之后可在服务卡片中关闭或撤销授权。
             </SheetDescription>
           </SheetHeader>
 

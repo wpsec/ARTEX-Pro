@@ -176,6 +176,12 @@ func writeItem(b *strings.Builder, it Item, prefix string, single bool) {
 		if it.CVSSScore != "" {
 			fmt.Fprintf(b, "CVSS 4.0：%s\n", markdownText(it.CVSSScore, 0))
 		}
+		if it.IsStatusChange() {
+			fmt.Fprintf(b, "状态变更：%s → %s\n", markdownText(StatusLabel(it.FromStatus), 0), markdownText(StatusLabel(it.ToStatus), 0))
+		}
+	}
+	if it.DetailURL != "" {
+		fmt.Fprintf(b, "查看详情：[打开](%s)\n", markdownText(it.DetailURL, 0))
 	}
 	description := markdownText(it.Summary, maxSummaryRunes)
 	if description == "" {

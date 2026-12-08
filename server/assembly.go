@@ -399,8 +399,8 @@ func contains(ss []string, v string) bool {
 	return false
 }
 
-// seedInstalledSkillVisibility makes filesystem-installed skills available to the
-// default runtime agents while preserving visibility rows users already changed.
+// seedInstalledSkillVisibility makes filesystem-installed skills available to all
+// agents while preserving visibility rows users already changed.
 func seedInstalledSkillVisibility(pg *db.DB, skillDir string) {
 	if pg == nil {
 		return

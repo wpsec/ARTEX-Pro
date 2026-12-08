@@ -35,13 +35,14 @@ func (s *Server) startFindingReportRecoveries(ctx context.Context, trigger *db.A
 	if trigger == nil {
 		return 0, fmt.Errorf("Reporter 的 report_finding 触发器未启用")
 	}
-	if s.chatAgentRef() == nil {
-		return 0, fmt.Errorf("Reporter 当前不可用")
+	hasWork, err := s.m.pg.HasFindingReportRecoveries(ctx, taskID)
+	if err != nil {
+		return 0, err
 	}
-	var (
-		recoveries []*db.FindingReportRecovery
-		err        error
-	)
+	if !hasWork || s.chatAgentForAgent(trigger.AgentKey, nil) == nil {
+		return 0, nil
+	}
+	var recoveries []*db.FindingReportRecovery
 	if taskID > 0 {
 		recoveries, err = s.m.pg.ClaimTaskFindingReportRecoveries(ctx, taskID, limit, reportRecoveryLease)
 	} else {
@@ -103,6 +104,10 @@ func (s *Server) writeTaskReports(w http.ResponseWriter, r *http.Request) {
 	trigger := reporterRecoveryTrigger(triggers)
 	if trigger == nil {
 		writeErr(w, http.StatusConflict, "Reporter 的 report_finding 触发器未启用")
+		return
+	}
+	if s.chatAgentForAgent(trigger.AgentKey, nil) == nil {
+		writeErr(w, http.StatusConflict, "Reporter 没有可用的 LLM 配置；请绑定可用配置或启用全局配置后重试")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)

@@ -73,12 +73,12 @@ func TestMgmtAPI(t *testing.T) {
 		t.Fatalf("preview did not substitute: %q", out["rendered"])
 	}
 
-	// mcp create → visible to planner → resource-side sees planner → delete clears it
+	// mcp create → enabled and visible by default → planner visibility update → delete clears it
 	// Remove any leftover from prior run to keep the test idempotent.
 	m.pg.Exec(`DELETE FROM mcp_servers WHERE name = 't-itest'`)
 	t.Setenv("ARTEX_MCP_SECRET_MGMT_TEST", "fixture-api-secret")
 	code, out = do("POST", "/api/mcp", map[string]any{
-		"name": "t-itest", "transport": "stdio", "command": "x", "enabled": false,
+		"name": "t-itest", "transport": "stdio", "command": "x",
 		"env": map[string]string{"TOKEN": "${ARTEX_MCP_SECRET_MGMT_TEST}"},
 	})
 	if code != 200 {
@@ -107,8 +107,8 @@ func TestMgmtAPI(t *testing.T) {
 			continue
 		}
 		found = true
-		if enabled, ok := server["enabled"].(bool); !ok || enabled {
-			t.Fatalf("new MCP should remain disabled: %#v", server["enabled"])
+		if enabled, ok := server["enabled"].(bool); !ok || !enabled {
+			t.Fatalf("new configured MCP should be enabled by default: %#v", server["enabled"])
 		}
 	}
 	if !found {
@@ -118,8 +118,13 @@ func TestMgmtAPI(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("initial resource visibility: %d", code)
 	}
-	if agents, _ := out["agents"].([]any); len(agents) != 0 {
-		t.Fatalf("new MCP should not be assigned automatically: %v", agents)
+	assigned, _ := out["agents"].([]any)
+	allAgents, err := m.pg.ListAgents()
+	if err != nil {
+		t.Fatalf("list agents for default MCP authorization: %v", err)
+	}
+	if len(assigned) != len(allAgents) {
+		t.Fatalf("new MCP should be authorized for every agent by default: got %v, want %d agents", assigned, len(allAgents))
 	}
 
 	ag, _ := m.pg.GetAgentByKey("planner")
@@ -131,8 +136,16 @@ func TestMgmtAPI(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("resource visibility: %d", code)
 	}
-	if agents, _ := out["agents"].([]any); len(agents) != 1 || agents[0].(string) != itoaTest(ag.ID) {
-		t.Fatalf("resource-side should list planner, got %v", out["agents"])
+	resourceAgents, _ := out["agents"].([]any)
+	plannerVisible := false
+	for _, id := range resourceAgents {
+		if agentID, ok := id.(string); ok && agentID == itoaTest(ag.ID) {
+			plannerVisible = true
+			break
+		}
+	}
+	if !plannerVisible || len(resourceAgents) != len(allAgents) {
+		t.Fatalf("resource-side should retain default access for every agent, got %v", resourceAgents)
 	}
 
 	// cleanup

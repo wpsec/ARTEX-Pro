@@ -108,6 +108,48 @@ ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value); err != nil {
 // ClaimTriggerDispatches leases due fires. A crashed dispatcher leaves rows in
 // sending until the lease expires, at which point another process can continue.
 func (d *DB) ClaimTriggerDispatches(ctx context.Context, limit int, lease time.Duration) ([]*TriggerDispatch, error) {
+	return d.claimTriggerDispatches(ctx, limit, lease, nil)
+}
+
+func (d *DB) PendingTriggerDispatchAgentKeys(ctx context.Context) ([]string, error) {
+	rows, err := d.QueryContext(ctx, `SELECT DISTINCT agent_key FROM agent_trigger_dispatches
+	WHERE state IN ('pending','sending') AND next_attempt_at<=now() ORDER BY agent_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+func (d *DB) ClaimTriggerDispatchesForAgents(ctx context.Context, limit int, lease time.Duration, agentKeys []string) ([]*TriggerDispatch, error) {
+	keys := make([]string, 0, len(agentKeys))
+	seen := make(map[string]struct{}, len(agentKeys))
+	for _, key := range agentKeys {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	return d.claimTriggerDispatches(ctx, limit, lease, keys)
+}
+
+func (d *DB) claimTriggerDispatches(ctx context.Context, limit int, lease time.Duration, agentKeys []string) ([]*TriggerDispatch, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -120,11 +162,18 @@ func (d *DB) ClaimTriggerDispatches(ctx context.Context, limit int, lease time.D
 	}
 	defer tx.Rollback() //nolint:errcheck // commit makes rollback a no-op
 
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM agent_trigger_dispatches
-WHERE state IN ('pending','sending') AND next_attempt_at<=now()
-ORDER BY next_attempt_at,id
-FOR UPDATE SKIP LOCKED
-LIMIT $1`, limit)
+	query := `SELECT id FROM agent_trigger_dispatches
+WHERE state IN ('pending','sending') AND next_attempt_at<=now()`
+	args := make([]any, 0, 2)
+	limitArg := 1
+	if len(agentKeys) > 0 {
+		query += ` AND agent_key=ANY($1::text[])`
+		args = append(args, agentKeys)
+		limitArg = 2
+	}
+	query += fmt.Sprintf(` ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT $%d`, limitArg)
+	args = append(args, limit)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -154,6 +154,35 @@ func TestStageTaskFilesRollbackRestoresWorkspaceTranscriptsAndNoaArchives(t *tes
 	}
 }
 
+func TestStageConversationFilesCleansLegacyAndIsolatedWorkspace(t *testing.T) {
+	dataDir := t.TempDir()
+	workspaceDir := filepath.Join(dataDir, "workspace")
+	legacySession := filepath.Join(dataDir, "sessions", "conv-31", "uploads", "legacy.txt")
+	newSession := filepath.Join(workspaceDir, "sessions", "conv-31", "uploads", "current.txt")
+	for path, body := range map[string]string{legacySession: "legacy", newSession: "current"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stage, err := stageConversationFiles(dataDir, 31, workspaceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{legacySession, newSession} {
+		assertPathMissing(t, path)
+	}
+	if err := stage.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{legacySession, newSession} {
+		assertPathExists(t, path)
+	}
+}
+
 func TestStageTaskFilesRollbackReportsRestoreFailure(t *testing.T) {
 	dataDir := t.TempDir()
 	workspace := filepath.Join(dataDir, "tasks", "77")
@@ -202,7 +231,10 @@ func TestManagerDeleteTaskRestoresFilesAndTrafficWhenPostgresDeleteFails(t *test
 	if _, err := m.Assets().UpsertHTTPService(pgdb.UpsertHTTPServiceReq{URL: "https://" + host, TaskID: taskID}); err != nil {
 		t.Fatal(err)
 	}
-	createDeleteFixture(t, dataDir, filepath.Join("tasks", task.ID), true)
+	taskDir := taskWorkspaceDir(dataDir, task.ID, task.WorkspaceKey)
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	transcriptPath := filepath.Join(dataDir, "transcripts", fmt.Sprintf("exp%d-main.jsonl", task.ExpID))
 	createDeleteFixture(t, dataDir, filepath.Join("transcripts", filepath.Base(transcriptPath)), false)
 
@@ -240,7 +272,7 @@ FOR EACH ROW WHEN (OLD.id = %d) EXECUTE FUNCTION %s()`, triggerName, taskID, fun
 	if got, err := m.pg.GetTask(taskID); err != nil || got == nil {
 		t.Fatalf("task row was lost after failed delete: task=%+v err=%v", got, err)
 	}
-	assertPathExists(t, filepath.Join(dataDir, "tasks", task.ID))
+	assertPathExists(t, taskDir)
 	assertPathExists(t, transcriptPath)
 	if got, err := os.ReadFile(trafficMarker); err != nil || string(got) != "original traffic" {
 		t.Fatalf("traffic tree was not restored: content=%q err=%v", got, err)

@@ -229,7 +229,7 @@ func TestBuiltinSkillVisibilitySeedsAndPreservesOptOut(t *testing.T) {
 		}
 	}
 	assertObservationVisibility(auto.ID, true)
-	assertObservationVisibility(ag.ID, false)
+	assertObservationVisibility(ag.ID, true)
 	if err := d.ToggleSkillVisibility(auto.ID, observationSkill, false); err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +294,200 @@ func TestBuiltinSkillVisibilitySeedsAndPreservesOptOut(t *testing.T) {
 	}
 	if hasSkillName(visible, skillNames[0]) {
 		t.Fatalf("builtin seed restored manually toggled-off skill %s: %v", skillNames[0], visible)
+	}
+}
+
+func TestDefaultMCPAccessMigratesAndSeedsNewAgents(t *testing.T) {
+	dsn := isolatedTestDSN(t)
+	d, err := Open(dsn)
+	if err != nil {
+		t.Fatalf("open isolated PostgreSQL database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close database: %v", err)
+		}
+	})
+
+	agents, err := d.ListAgents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := d.GetAgentByKey("worker")
+	if err != nil || worker == nil {
+		t.Fatalf("worker agent: %v", err)
+	}
+	newMCP := &MCPServer{
+		Name: "test-configured-mcp", Transport: "http", URL: "http://127.0.0.1:12345",
+	}
+	mcpID, err := d.SaveMCP(newMCP)
+	if err != nil {
+		t.Fatalf("save MCP: %v", err)
+	}
+	if !newMCP.Enabled {
+		t.Fatal("SaveMCP should expose the effective default-enabled state to callers")
+	}
+	createdMCPs, err := d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, server := range createdMCPs {
+		if server.ID == mcpID && !server.Enabled {
+			t.Fatal("configured MCP should default to enabled when created")
+		}
+	}
+	visibleAgents, err := d.ResourceAgents("mcp", mcpID)
+	if err != nil || len(visibleAgents) != len(agents) {
+		t.Fatalf("new MCP visibility=%v err=%v, want all %d agents", visibleAgents, err, len(agents))
+	}
+	if _, err := d.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+VALUES ($1, 'mcp', $2, '', false)`, worker.ID, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE mcp_servers SET enabled=false WHERE id=$1`, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE mcp_servers SET enabled=false WHERE name='browser'`); err != nil {
+		t.Fatal(err)
+	}
+	placeholder := &MCPServer{
+		Name: "ScopeSentry", Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`),
+	}
+	for _, server := range createdMCPs {
+		if server.Name == placeholder.Name {
+			placeholder.ID = server.ID
+			break
+		}
+	}
+	if placeholder.ID == 0 {
+		t.Fatal("seeded ScopeSentry placeholder is missing")
+	}
+	placeholderID, err := d.SaveMCP(placeholder)
+	if err != nil {
+		t.Fatalf("save ScopeSentry placeholder: %v", err)
+	}
+	if placeholder.Enabled {
+		t.Fatal("SaveMCP should keep an unconfigured ScopeSentry placeholder disabled")
+	}
+	createdMCPs, err = d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, server := range createdMCPs {
+		if server.ID == placeholderID && server.Enabled {
+			t.Fatal("unconfigured ScopeSentry placeholder should remain disabled")
+		}
+	}
+	if err := d.SeedDefaultSkillVisibility("test-installed-skill"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ApplyDefaultMCPAccessOnce(); err != nil {
+		t.Fatalf("apply MCP access defaults: %v", err)
+	}
+
+	servers, err := d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var browserEnabled, configuredMCPEnabled, scopeSentryDisabled bool
+	for _, server := range servers {
+		switch server.Name {
+		case "browser":
+			browserEnabled = server.Enabled
+		case "test-configured-mcp":
+			configuredMCPEnabled = server.Enabled
+		case "ScopeSentry":
+			scopeSentryDisabled = !server.Enabled
+		}
+	}
+	if !browserEnabled {
+		t.Fatal("configured browser MCP should be enabled by the migration")
+	}
+	if !configuredMCPEnabled {
+		t.Fatal("configured MCP should be enabled by the migration")
+	}
+	if !scopeSentryDisabled {
+		t.Fatal("unconfigured ScopeSentry placeholder should remain disabled")
+	}
+
+	visibleAgents, err = d.ResourceAgents("mcp", mcpID)
+	if err != nil || len(visibleAgents) != len(agents)-1 {
+		t.Fatalf("migrated MCP visibility=%v err=%v, want all agents except the explicit opt-out", visibleAgents, err)
+	}
+	for _, id := range visibleAgents {
+		if id == worker.ID {
+			t.Fatal("initial migration overwrote an explicit MCP opt-out")
+		}
+	}
+	for _, agent := range agents {
+		names, err := d.AgentSkillNames(agent.ID)
+		if err != nil || !hasSkillName(names, "test-installed-skill") {
+			t.Fatalf("skill not visible to agent %s: names=%v err=%v", agent.Key, names, err)
+		}
+	}
+
+	if err := d.ToggleSkillVisibility(worker.ID, "test-installed-skill", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SeedDefaultSkillVisibility("test-installed-skill"); err != nil {
+		t.Fatal(err)
+	}
+	workerSkills, err := d.AgentSkillNames(worker.ID)
+	if err != nil || hasSkillName(workerSkills, "test-installed-skill") {
+		t.Fatalf("skill default seeding restored explicit opt-out: skills=%v err=%v", workerSkills, err)
+	}
+
+	newAgent, err := d.CreateAgent("resource_test_agent", "Resource Test Agent", "")
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	newAgentResources, err := d.AgentVisible(newAgent.ID, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMCP := false
+	for _, id := range newAgentResources {
+		if id == mcpID {
+			foundMCP = true
+		}
+	}
+	if !foundMCP {
+		t.Fatalf("new Agent did not inherit MCP %d visibility: %v", mcpID, newAgentResources)
+	}
+	newAgentSkills, err := d.AgentSkillNames(newAgent.ID)
+	if err != nil || !hasSkillName(newAgentSkills, "test-installed-skill") {
+		t.Fatalf("new Agent did not inherit Skill: skills=%v err=%v", newAgentSkills, err)
+	}
+
+	if _, err := d.Exec(`UPDATE mcp_servers SET enabled=false WHERE id=$1`, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2`, worker.ID, mcpID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ApplyDefaultMCPAccessOnce(); err != nil {
+		t.Fatalf("repeat MCP defaults migration: %v", err)
+	}
+	servers, err = d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, server := range servers {
+		if server.ID == mcpID && server.Enabled {
+			t.Fatal("repeated migration re-enabled an explicitly disabled MCP")
+		}
+	}
+	visibleAgents, err = d.ResourceAgents("mcp", mcpID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range visibleAgents {
+		if id == worker.ID {
+			t.Fatal("repeated migration restored an explicitly revoked MCP grant")
+		}
 	}
 }
 
@@ -433,7 +627,7 @@ func TestConfigStores(t *testing.T) {
 	// filesystem-based, so their visibility is keyed by skill (directory) name in a
 	// dedicated table. Clear any pre-existing MCP visibility rows so the assertions
 	// below isolate on exactly what this test sets.
-	d.Exec(`DELETE FROM agent_visibility WHERE agent_id = $1 AND resource_kind = 'mcp'`, ag.ID)
+	d.Exec(`DELETE FROM agent_visibility WHERE resource_kind = 'mcp' AND resource_id = $1`, mid)
 	if err := d.ToggleVisibility(ag.ID, "mcp", mid, true); err != nil {
 		t.Fatal(err)
 	}

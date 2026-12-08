@@ -47,9 +47,9 @@ type chatAttachment struct {
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	var sub string
 	taskScoped := false
+	rootDir := s.m.workspaceRoot()
 	switch r.URL.Query().Get("scope") {
 	case "task":
-		sub = "tasks"
 		taskScoped = true
 	case "session":
 		sub = "sessions"
@@ -65,10 +65,12 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if taskScoped {
-		if s.m.ResolveTask(id) == nil {
+		task := s.m.ResolveTask(id)
+		if task == nil {
 			writeErr(w, 404, "task not found")
 			return
 		}
+		rootDir = taskWorkspaceDir(s.m.dir, task.ID, task.WorkspaceKey)
 		if !s.engine.beginTaskOperation(id) {
 			writeErr(w, http.StatusConflict, "任务正在删除，无法上传附件")
 			return
@@ -100,13 +102,16 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		defer s.endConversationFileOp(conversationID)
 	}
-	dir := filepath.Join(s.m.dir, sub, id, "uploads")
-	root, ok := openWorkspaceRoot(w, s.m.dir)
+	dir := filepath.Join(rootDir, sub, id, "uploads")
+	if taskScoped {
+		dir = filepath.Join(rootDir, "uploads")
+	}
+	root, ok := openWorkspaceRoot(w, rootDir)
 	if !ok {
 		return
 	}
 	defer closeWorkspaceRoot(root)
-	dirRel, err := filepath.Rel(s.m.dir, dir)
+	dirRel, err := filepath.Rel(rootDir, dir)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "上传目录无效")
 		return
@@ -142,7 +147,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		base := filepath.Base(destRel)
 		out = append(out, chatAttachment{
-			Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: filepath.Join(s.m.dir, destRel),
+			Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: filepath.Join(rootDir, destRel),
 		})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})

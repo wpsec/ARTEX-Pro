@@ -41,6 +41,15 @@ set_env_value(){
   fi
 }
 
+resolve_data_dir(){
+  local data_dir
+  data_dir="$(env_value ARTEX_DATA_DIR)"
+  data_dir="${data_dir:-./data}"
+  [[ "$data_dir" = /* ]] || data_dir="$root_dir/$data_dir"
+  mkdir -p "$data_dir"
+  (cd "$data_dir" && pwd -P)
+}
+
 ensure_env_default(){
   local key="$1" value="$2"
   if ! grep -q "^${key}=" .env; then
@@ -87,6 +96,7 @@ prepare_docker_env(){
   fi
   ensure_env_secret POSTGRES_PASSWORD
   ensure_env_default ARTEX_VERSION "$(tr -d '[:space:]' < VERSION)"
+  ensure_env_default ARTEX_DATA_DIR ./data
   ensure_env_default ARTEX_ZAP_ENABLED true
   ensure_env_default ARTEX_BUNDLED_MCP_DEFAULTS true
   chmod 600 .env
@@ -94,7 +104,8 @@ prepare_docker_env(){
 }
 
 prepare_sandbox_env(){
-  local sandbox_env="$root_dir/.env.sandbox" created=0 image image_ref image_digest
+  local sandbox_env="$root_dir/.env.sandbox" created=0 image image_ref image_digest data_dir sandbox_data_dir
+  data_dir="$(resolve_data_dir)"
   if [ ! -f "$sandbox_env" ]; then
     cp "$root_dir/.env.sandbox.example" "$sandbox_env"
     chmod 600 "$sandbox_env"
@@ -103,13 +114,17 @@ prepare_sandbox_env(){
 
   if [ "$created" = 1 ]; then
     set_config_value "$sandbox_env" ARTEX_SANDBOX_HOST_DIR "$root_dir/.sandbox"
-    set_config_value "$sandbox_env" ARTEX_SANDBOX_DATA_HOST_DIR "$root_dir/data"
+    set_config_value "$sandbox_env" ARTEX_SANDBOX_DATA_HOST_DIR "$data_dir"
     set_config_value "$sandbox_env" ARTEX_SANDBOX_SKILLS_SOURCE "$root_dir/skills"
   else
     [ -n "$(config_value "$sandbox_env" ARTEX_SANDBOX_HOST_DIR)" ] || set_config_value "$sandbox_env" ARTEX_SANDBOX_HOST_DIR "$root_dir/.sandbox"
-    [ -n "$(config_value "$sandbox_env" ARTEX_SANDBOX_DATA_HOST_DIR)" ] || set_config_value "$sandbox_env" ARTEX_SANDBOX_DATA_HOST_DIR "$root_dir/data"
+    [ -n "$(config_value "$sandbox_env" ARTEX_SANDBOX_DATA_HOST_DIR)" ] || set_config_value "$sandbox_env" ARTEX_SANDBOX_DATA_HOST_DIR "$data_dir"
     [ -n "$(config_value "$sandbox_env" ARTEX_SANDBOX_SKILLS_SOURCE)" ] || set_config_value "$sandbox_env" ARTEX_SANDBOX_SKILLS_SOURCE "$root_dir/skills"
   fi
+
+  sandbox_data_dir="$(config_value "$sandbox_env" ARTEX_SANDBOX_DATA_HOST_DIR)"
+  [[ "$sandbox_data_dir" = /* ]] || die "ARTEX_SANDBOX_DATA_HOST_DIR 必须是绝对路径"
+  [ "$sandbox_data_dir" = "$data_dir" ] || die "ARTEX_SANDBOX_DATA_HOST_DIR 必须与 .env 中 ARTEX_DATA_DIR 指向同一目录"
 
   image="$(config_value "$sandbox_env" ARTEX_SANDBOX_IMAGE)"
   if [[ "$image" == *REPLACE_WITH_RELEASE_DIGEST* || -z "$image" ]]; then

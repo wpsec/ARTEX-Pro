@@ -182,10 +182,25 @@ func (sc *Scheduler) step() {
 }
 
 func (sc *Scheduler) dispatchTriggerRuns() {
-	if sc.s == nil {
+	if sc.s == nil || sc.pg == nil {
 		return
 	}
-	dispatches, err := sc.pg.ClaimTriggerDispatches(sc.schedulerContext(), triggerDispatchBatch, triggerDispatchLease)
+	ctx := sc.schedulerContext()
+	keys, err := sc.pg.PendingTriggerDispatchAgentKeys(ctx)
+	if err != nil {
+		log.Printf("[scheduler] 读取待投递 Trigger Agent 失败: %v", err)
+		return
+	}
+	readyKeys := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if sc.s.chatAgentForAgent(key, nil) != nil {
+			readyKeys = append(readyKeys, key)
+		}
+	}
+	if len(readyKeys) == 0 {
+		return
+	}
+	dispatches, err := sc.pg.ClaimTriggerDispatchesForAgents(ctx, triggerDispatchBatch, triggerDispatchLease, readyKeys)
 	if err != nil {
 		log.Printf("[scheduler] 领取 Trigger 投递失败: %v", err)
 		return
@@ -194,9 +209,7 @@ func (sc *Scheduler) dispatchTriggerRuns() {
 		if sc.s.StartTriggeredDispatchRun(dispatch) {
 			continue
 		}
-		if err := sc.pg.ReleaseTriggerDispatches(sc.schedulerContext(), []int64{dispatch.ID}, fmt.Errorf("trigger queue unavailable")); err != nil {
-			log.Printf("[scheduler] 释放 Trigger 投递 %d 失败: %v", dispatch.ID, err)
-		}
+		log.Printf("[scheduler] Trigger 投递 %d 未能进入本地队列，将在租约到期后继续", dispatch.ID)
 	}
 }
 

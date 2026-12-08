@@ -204,8 +204,11 @@ func TestWireAgentAugmentUnlocksSeededZAPAfterSkillLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	var zap *db.MCPServer
+	var originalZAP *db.MCPServer
 	for _, candidate := range servers {
 		if candidate.Name == serverName {
+			original := *candidate
+			originalZAP = &original
 			copy := *candidate
 			zap = &copy
 			break
@@ -214,6 +217,11 @@ func TestWireAgentAugmentUnlocksSeededZAPAfterSkillLoad(t *testing.T) {
 	if zap == nil {
 		t.Fatalf("seeded MCP %q is missing", serverName)
 	}
+	t.Cleanup(func() {
+		if _, err := pg.SaveMCP(originalZAP); err != nil {
+			t.Errorf("restore seeded MCP configuration: %v", err)
+		}
+	})
 	zap.Transport = "http"
 	zap.URL = mcp.URL
 	zap.Env = json.RawMessage(`{}`)
@@ -228,6 +236,15 @@ func TestWireAgentAugmentUnlocksSeededZAPAfterSkillLoad(t *testing.T) {
 	if penTest == nil {
 		t.Fatal("built-in pentest agent is missing")
 	}
+	originalSkills, err := pg.AgentSkillNames(penTest.ID)
+	if err != nil {
+		t.Fatalf("get pentest Skill visibility: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := pg.SetAgentSkillVisibility(penTest.ID, originalSkills); err != nil {
+			t.Errorf("restore pentest Skill visibility: %v", err)
+		}
+	})
 	if err := pg.SetAgentSkillVisibility(penTest.ID, []string{skillName}); err != nil {
 		t.Fatal(err)
 	}
@@ -237,11 +254,17 @@ func TestWireAgentAugmentUnlocksSeededZAPAfterSkillLoad(t *testing.T) {
 	t.Cleanup(func() { agent.ToolAugment = previousAugment })
 	tools, deferred, cleanup := agent.ToolAugment(context.Background(), penTest.Key)
 	t.Cleanup(cleanup)
-	if len(deferred.Deferred) != 1 {
-		t.Fatalf("expected one deferred ZAP tool, got %v", deferred.Deferred)
+	var toolName string
+	for _, name := range deferred.Deferred {
+		if strings.HasPrefix(name, "mcp__OWASP ZAP__") {
+			toolName = name
+			break
+		}
 	}
-	toolName := deferred.Deferred[0]
-	if len(deferred.GlobalNames) != 0 || deferred.Unlock == nil || deferred.Unlock.Has(toolName) {
+	if toolName == "" {
+		t.Fatalf("expected a deferred ZAP tool, got %v", deferred.Deferred)
+	}
+	if deferred.Unlock == nil || deferred.Unlock.Has(toolName) {
 		t.Fatalf("ZAP tool should stay hidden and locked before Skill load: %+v", deferred)
 	}
 	var skillTool, zapTool actool.CoreTool

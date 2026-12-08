@@ -33,9 +33,8 @@ services:
       - "8787:8787"
       - "127.0.0.1:8788:8788"
     volumes:
-      # 把数据目录（含 jwt.key、SQLite 等）绑定到项目根目录的 data/，
-      # 方便在宿主机直接查看/备份，容器重建也不丢。
-      - ./data:/app/data
+      # 每个 ARTEX 实例应配置独立数据根目录；其中包含认证密钥、流量和任务文件。
+      - ${ARTEX_DATA_DIR:-./data}:/app/data
       # 把项目根目录的 skills 挂进容器（覆盖镜像内置的 /app/skills）；
       # 改 skill 无需重建镜像，容器读的就是宿主机这份。
       - ./skills:/app/skills
