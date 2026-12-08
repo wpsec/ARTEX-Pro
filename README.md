@@ -29,6 +29,10 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 
 生产部署默认启用 Sandbox Supervisor 与受控 egress；它们是反蜜罐任务的执行边界，不是可选附加组件。支持 Linux amd64/arm64 Docker daemon；macOS 或 Windows 上的 Docker Desktop 使用其 Linux daemon 自动选择匹配镜像：
 
+首次 Docker 安装运行 `./install.sh` 并选择 `1`。安装器默认准备并启动 ARTEX-Pro、Sandbox Supervisor 与受控 egress；首次运行会创建本地 Sandbox 配置、从 ARTEX-Pro 镜像固定 Sandbox digest，并初始化 mTLS 证书与随机令牌。已有 `.env.sandbox` 和完整证书材料会沿用；检测到不完整材料时会停止，避免覆盖。选项 `2` 是本地开发运行，不部署 Sandbox。
+
+需要手动部署或自定义 Sandbox 路径时，先准备以下配置与证书，再运行 `scripts/deploy.sh`：
+
 ```bash
 cp .env.example .env
 cp .env.sandbox.example .env.sandbox

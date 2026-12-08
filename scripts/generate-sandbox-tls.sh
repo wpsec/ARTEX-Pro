@@ -6,8 +6,9 @@ if [[ $# -ne 1 || "$1" != /* ]]; then
   exit 2
 fi
 
-if [[ $(uname -s) != Linux || $(id -u) != 0 ]]; then
-  echo "请在 Linux Docker 主机上使用 sudo 生成材料，以设置非 root egress 服务的文件权限。" >&2
+host_os=$(uname -s)
+if [[ ( $host_os != Linux && $host_os != Darwin ) || $(id -u) != 0 ]]; then
+  echo "请在 Linux Docker 主机或 macOS Docker Desktop 主机上使用 sudo 生成材料，以设置非 root egress 服务的文件权限。" >&2
   exit 1
 fi
 
