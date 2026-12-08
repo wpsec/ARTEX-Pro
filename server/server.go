@@ -40,8 +40,8 @@ var BuildVersion = "dev"
 
 const antiHoneypotRunnerCheckTimeout = 3 * time.Second
 
-var errAntiHoneypotRunnerUnavailable = errors.New("蜜罐识别与规避 Runner 未就绪")
-var errAntiHoneypotDisabled = errors.New("系统未启用蜜罐识别与规避，任务不能单独开启")
+var errAntiHoneypotRunnerUnavailable = errors.New("沙箱隔离与蜜罐捕获对抗 Runner 未就绪")
+var errAntiHoneypotDisabled = errors.New("系统未启用沙箱隔离与蜜罐捕获对抗，任务不能单独开启")
 
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
@@ -1855,7 +1855,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, errAntiHoneypotRunnerUnavailable) {
-			writeErr(w, http.StatusServiceUnavailable, "蜜罐识别与规避 Runner 未就绪，拒绝创建任务："+err.Error())
+			writeErr(w, http.StatusServiceUnavailable, "沙箱隔离与蜜罐捕获对抗 Runner 未就绪，拒绝创建任务："+err.Error())
 			return
 		}
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -4032,7 +4032,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if honeypotAvoidanceEnabled != nil {
 		if err := s.setAntiHoneypotEnabled(r.Context(), *honeypotAvoidanceEnabled); err != nil {
 			if *honeypotAvoidanceEnabled {
-				writeErr(w, http.StatusServiceUnavailable, "蜜罐识别与规避需要就绪的专用 Worker Runner："+err.Error())
+				writeErr(w, http.StatusServiceUnavailable, "沙箱隔离与蜜罐捕获对抗需要就绪的专用 Worker Runner："+err.Error())
 				return
 			}
 			writeErr(w, 500, err.Error())

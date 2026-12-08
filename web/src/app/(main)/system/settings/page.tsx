@@ -177,7 +177,7 @@ export default function SystemSettingsPage() {
 
   const toggleHoneypotAvoidance = (v: boolean) => {
     if (v && !honeypotAvoidanceRunnerAvailable) {
-      toast.error("蜜罐识别与规避需要先部署专用 Worker Runner");
+      toast.error("沙箱隔离与蜜罐捕获对抗需要先部署专用 Sandbox Runner");
       return;
     }
     setHoneypotAvoidance(v);
@@ -186,7 +186,7 @@ export default function SystemSettingsPage() {
       .setSettings({ honeypot_avoidance_enabled: v })
       .then((s) => {
         apply(s);
-        toast.success(v ? "已开启蜜罐识别与规避（仅影响之后新建的任务）" : "已关闭蜜罐识别与规避默认策略");
+        toast.success(v ? "已开启沙箱隔离与蜜罐捕获对抗（仅影响之后新建的任务）" : "已关闭沙箱隔离与蜜罐捕获对抗默认策略");
       })
       .catch((e) => {
         setHoneypotAvoidance(!v);
@@ -331,7 +331,7 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <ShieldAlertIcon className="size-4" />
-              蜜罐识别与规避
+              沙箱隔离与蜜罐捕获对抗
             </CardTitle>
             <CardDescription id="honeypot-avoidance-description">
               对目标响应中的恶意文件投递、交互陷阱等中高置信线索自动记录风险并规避精确端点；低置信线索等待复核。疑似风险会调用任务当前已激活的 LLM 辅助识别与评估，并提供裁定建议。任务的命令、文件操作和目标访问放到每任务独立的非 root Runner；目标流量强制经过 Supervisor、egress 策略与流量记录链路，隔离运行。开启后会给每个并发受保护任务占用独立容器及其 CPU、内存、网络资源，性能将会降低。
