@@ -550,7 +550,7 @@ function TaskTargetHoneypotsCard({
   onPageChange: (page: number) => void;
   onSearch: (search: string) => void;
   onViewChange: (showHandled: boolean) => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: (handled?: boolean) => Promise<void>;
 }) {
   const [currentRisks, setCurrentRisks] = React.useState(risks);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
@@ -604,7 +604,8 @@ function TaskTargetHoneypotsCard({
         asset_label: isolateRisk.asset_label,
         llm_assessment: isolateRisk.llm_assessment ? { ...isolateRisk.llm_assessment, state: "accepted" } : undefined,
       });
-      await onRefresh();
+      onViewChange(true);
+      await onRefresh(true);
       toast.success(
         `已隔离 ${isolateRisk.asset_label || "目标服务"} · ${result.risk.port}/${result.risk.scheme}；` +
           "已从当前线索移入“已处置记录”，可在那里撤销隔离",
@@ -626,7 +627,8 @@ function TaskTargetHoneypotsCard({
         asset_label: risk.asset_label,
         llm_assessment: risk.llm_assessment ? { ...risk.llm_assessment, state: "rejected" } : undefined,
       });
-      await onRefresh();
+      onViewChange(true);
+      await onRefresh(true);
       if (risk.port == null || risk.scheme === "unknown") {
         toast.success("已关闭这条历史范围规则；可在“已处置记录”中恢复复核");
       } else if (risk.status === "suspected") {
@@ -661,6 +663,7 @@ function TaskTargetHoneypotsCard({
           : "已恢复为待复核；此前的端点拦截规则保持关闭",
       );
       onViewChange(false);
+      await onRefresh(false);
       setRestoreRisk(null);
     } catch (reason) {
       toast.error(`恢复失败：${reason instanceof Error ? reason.message : String(reason)}`);
@@ -1140,14 +1143,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
 
   const refreshTargetHoneypots = React.useCallback(
-    async (resetPage = false) => {
+    async (resetPage = false, handled = targetHoneypotsHandled) => {
       try {
         const page = resetPage ? 0 : targetHoneypotsPage;
         if (resetPage && targetHoneypotsPage !== 0) setTargetHoneypotsPage(0);
         const response = await api.taskTargetHoneypots(taskId, {
           page,
           search: targetHoneypotsSearch,
-          handled: targetHoneypotsHandled,
+          handled,
         });
         setTargetHoneypots(response.items);
         setTargetHoneypotsTotal(response.total);
@@ -1536,7 +1539,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             setTargetHoneypots([]);
             setTargetHoneypotsTotal(0);
           }}
-          onRefresh={() => refreshTargetHoneypots(true)}
+          onRefresh={(handled) => refreshTargetHoneypots(true, handled)}
           onSearch={(search) => {
             setTargetHoneypotsSearch(search);
             setTargetHoneypotsPage(0);

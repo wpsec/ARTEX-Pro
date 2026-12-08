@@ -130,9 +130,6 @@ test("task overview archives isolation and false-positive actions with a recover
   const isolateDialog = page.getByRole("alertdialog");
   await expect(isolateDialog.getByText("确认隔离该服务端点？")).toBeVisible();
   await isolateDialog.getByRole("button", { name: "确认隔离", exact: true }).click();
-  await expect(page.getByRole("button", { name: "当前线索", pressed: true })).toBeVisible();
-  await expect(page.getByRole("link", { name: /合成服务:9443/ })).not.toBeVisible();
-  await page.getByRole("button", { name: "已处置记录", exact: true }).click();
   await expect(page.getByRole("button", { name: "已处置记录", pressed: true })).toBeVisible();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
   expect(writes).toEqual(["isolate"]);
@@ -151,10 +148,8 @@ test("task overview archives isolation and false-positive actions with a recover
   const resolveDialog = page.getByRole("alertdialog");
   await expect(resolveDialog.getByText("确认标记为非蜜罐？")).toBeVisible();
   await resolveDialog.getByRole("button", { name: "确认标记为非蜜罐", exact: true }).click();
-  await expect(page.getByRole("button", { name: "当前线索", pressed: true })).toBeVisible();
-  await expect(page.getByRole("link", { name: /合成服务:9443/ })).not.toBeVisible();
-  await page.getByRole("button", { name: "已处置记录", exact: true }).click();
   await expect(page.getByRole("button", { name: "已处置记录", pressed: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
   await expect(page.getByText("已解除", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "恢复待复核", exact: true }).click();
   const reviewDialog = page.getByRole("alertdialog");
