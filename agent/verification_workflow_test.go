@@ -23,6 +23,18 @@ type verificationProvider struct {
 	system string
 }
 
+type plannerFinalTextProvider struct {
+	text string
+}
+
+func (p plannerFinalTextProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(p.text)}}, "end_turn", llm.Usage{}, nil
+}
+
+func (plannerFinalTextProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(func(llm.StreamEvent, error) bool) {}
+}
+
 func (p *verificationProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.system = strings.Join(req.System, "\n")
 	if len(p.calls) == 0 {
@@ -178,5 +190,61 @@ func TestVerificationWorkflowUsesNativeWorkerAndPlanner(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPlannerAutomaticallyReportsFinalAnalysisForCompletedIntents(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("Planner 蜜罐分析交接测试", "验证已完成意图分析自动交接", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete test task: %v", err)
+		}
+	})
+	assetID, err := d.Assets().UpsertApp(db.UpsertAppReq{Name: "analysis-handoff-fixture", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Assets().DeleteByIDs([]int64{assetID}); err != nil {
+			t.Errorf("delete test asset: %v", err)
+		}
+	})
+	store := d.Exploration(task.ExplorationID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "完成授权服务行为复核"}, 5, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(intentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	planner := NewPlanner(plannerFinalTextProvider{text: "  8080 服务行为与已登记产品不一致，建议对照原始响应复核。  "}, "fixture", t.TempDir(), nil, 0, 8)
+	planner.SetNonStreaming(func() bool { return true })
+	var reported []TargetHoneypotPlannerAnalysis
+	planner.SetTargetHoneypotPlannerAnalysisReporter(func(analysis TargetHoneypotPlannerAnalysis) error {
+		reported = append(reported, analysis)
+		return nil
+	})
+	triggers := []TriggerEvent{
+		{Kind: "done", IntentID: intentID},
+		{Kind: "finding", IntentID: intentID + 1},
+		{Kind: "done", IntentID: intentID},
+	}
+	if _, _, err := planner.Plan(t.Context(), task.ID, d.Assets(), store, "复核授权服务", triggers, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(reported) != 1 || reported[0].Summary != "8080 服务行为与已登记产品不一致，建议对照原始响应复核。" {
+		t.Fatalf("Planner analysis handoff=%+v", reported)
+	}
+	if len(reported[0].IntentIDs) != 1 || reported[0].IntentIDs[0] != intentID {
+		t.Fatalf("handoff should contain only unique completed Worker intents, got %v", reported[0].IntentIDs)
 	}
 }

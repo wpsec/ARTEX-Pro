@@ -78,6 +78,13 @@ type TargetHoneypotReportResult struct {
 // endpoint; the Worker cannot expand scope, confirm isolation, or resume work.
 type TargetHoneypotReporter func(TargetHoneypotSignal) (TargetHoneypotReportResult, error)
 
+type TargetHoneypotPlannerAnalysis struct {
+	Summary   string
+	IntentIDs []int64
+}
+
+type TargetHoneypotPlannerAnalysisReporter func(TargetHoneypotPlannerAnalysis) error
+
 // TargetHoneypotHTTPDetectionReporter lets the control plane resolve a
 // Runner-side result to an already anchored task asset before containment and
 // returns only the resulting endpoint status to the Worker boundary.

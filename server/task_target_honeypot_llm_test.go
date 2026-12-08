@@ -292,6 +292,9 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 			t.Errorf("close manager: %v", err)
 		}
 	})
+	if err := m.PG().SetBool(settingAntiHoneypotEnabled, true); err != nil {
+		t.Fatal(err)
+	}
 	task, err := m.CreateTask("蜜罐事实时序测试", "验证评估先于 Worker 事实时的重评估", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -339,6 +342,19 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 		t.Fatal(err)
 	}
 	if err := task.Store.SetIntentState(factIntentID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	newServiceID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "http://192.0.2.241:8443/", IP: host, TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newServiceIntentID, err := task.Store.AddIntent(map[string]any{"summary": "复核新增服务资产"}, 5, []int64{newServiceID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(newServiceIntentID, "done"); err != nil {
 		t.Fatal(err)
 	}
 	port := 8080
@@ -440,6 +456,90 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 	duplicate, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{risk.ID})
 	if err != nil || duplicate[risk.ID] == nil || duplicate[risk.ID].ID != after[risk.ID].ID {
 		t.Fatalf("duplicate fact notification created another assessment: latest=%v err=%v", duplicate[risk.ID], err)
+	}
+	noExchangeRisk, err := m.PG().RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: serviceID, Port: 8081, Scheme: "http", IntentID: intentID,
+		Source: "worker", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.queueTargetHoneypotLLMAssessment(task, noExchangeRisk)
+	noExchangeBefore, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{noExchangeRisk.ID})
+	if err != nil || noExchangeBefore[noExchangeRisk.ID] == nil {
+		t.Fatalf("no-exchange candidate assessment missing: %v", err)
+	}
+	noExchangeAssessmentID := noExchangeBefore[noExchangeRisk.ID].ID
+	if err := task.Store.SetIntentState(factIntentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	analysisReporter := s.targetHoneypotPlannerAnalysisReporter(task)
+	if analysisReporter == nil {
+		t.Fatal("Planner analysis reporter is unavailable for an enabled task")
+	}
+	if err := analysisReporter(agent.TargetHoneypotPlannerAnalysis{
+		Summary:   "8080 的海康服务行为与产品声明不一致；8081 需要独立直接核验；8443 是另一条需要识别的服务。",
+		IntentIDs: []int64{factIntentID, newServiceIntentID},
+	}); err != nil {
+		t.Fatalf("Planner analysis handoff failed: %v", err)
+	}
+	plannerUpdated, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{risk.ID})
+	if err != nil || plannerUpdated[risk.ID] == nil || plannerUpdated[risk.ID].ID == after[risk.ID].ID {
+		t.Fatalf("completed Planner analysis did not queue a fresh assessment: previous=%d latest=%v err=%v", after[risk.ID].ID, plannerUpdated[risk.ID], err)
+	}
+	noExchangeAfter, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{noExchangeRisk.ID})
+	if err != nil || noExchangeAfter[noExchangeRisk.ID] == nil || noExchangeAfter[noExchangeRisk.ID].ID != noExchangeAssessmentID {
+		t.Fatalf("Planner summary bypassed the direct-evidence gate: previous=%d latest=%v err=%v", noExchangeAssessmentID, noExchangeAfter[noExchangeRisk.ID], err)
+	}
+	otherAfterPlanner, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{otherRisk.ID})
+	if err != nil || otherAfterPlanner[otherRisk.ID] == nil || otherAfterPlanner[otherRisk.ID].ID != otherPreviousID {
+		t.Fatalf("Planner analysis escaped to another host: previous=%d latest=%v err=%v", otherPreviousID, otherAfterPlanner[otherRisk.ID], err)
+	}
+	allRisks, err := m.PG().ListTaskTargetHoneypots(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var discovered *db.TaskTargetHoneypot
+	for _, candidate := range allRisks {
+		if candidate != nil && candidate.AssetID == newServiceID && candidate.Port != nil && *candidate.Port == 8443 {
+			discovered = candidate
+			break
+		}
+	}
+	if discovered == nil || discovered.Status != db.TaskTargetHoneypotStatusSuspected {
+		t.Fatalf("completed Planner intent did not create a visible service candidate: %+v", discovered)
+	}
+	newCandidateAssessment, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{discovered.ID})
+	if err != nil || newCandidateAssessment[discovered.ID] != nil {
+		t.Fatalf("candidate without direct evidence should await bounded verification, assessment=%v err=%v", newCandidateAssessment[discovered.ID], err)
+	}
+	select {
+	case <-task.notify:
+	default:
+		t.Fatal("new service candidate did not wake the planner for direct verification")
+	}
+	plannerInput, err := m.PG().TaskTargetHoneypotLLMAssessmentInput(taskID, plannerUpdated[risk.ID].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plannerSummary targetHoneypotLLMSummary
+	if err := json.Unmarshal(plannerInput, &plannerSummary); err != nil {
+		t.Fatal(err)
+	}
+	if plannerSummary.PlannerAnalysisSummary != "8080 的海康服务行为与产品声明不一致；8081 需要独立直接核验；8443 是另一条需要识别的服务。" ||
+		plannerSummary.TargetURL != "http://192.0.2.241:8080/" || plannerSummary.ResponseBody != "original direct response" ||
+		len(plannerSummary.RelatedFacts) != 1 || plannerSummary.RelatedFacts[0].IntentID != factIntentID || plannerSummary.RelatedFacts[0].IntentState != "done" {
+		t.Fatalf("Planner summary, completed facts or original direct exchange missing from LLM input: %+v", plannerSummary)
+	}
+	if err := analysisReporter(agent.TargetHoneypotPlannerAnalysis{
+		Summary:   "端口 80800 有异常，请复核。",
+		IntentIDs: []int64{factIntentID},
+	}); err != nil {
+		t.Fatalf("non-matching Planner summary failed: %v", err)
+	}
+	portBoundaryCheck, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{risk.ID})
+	if err != nil || portBoundaryCheck[risk.ID] == nil || portBoundaryCheck[risk.ID].ID != plannerUpdated[risk.ID].ID {
+		t.Fatalf("port 80800 was incorrectly matched to candidate 8080: latest=%v err=%v", portBoundaryCheck[risk.ID], err)
 	}
 }
 

@@ -642,6 +642,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	if t.AntiHoneypotEnabled {
 		pl.SetTargetHoneypotReporter(s.targetHoneypotSignalReporterWithSource(t, "planner", false))
 		pl.SetTargetHoneypotFactReporter(s.targetHoneypotFactReporter(t))
+		pl.SetTargetHoneypotPlannerAnalysisReporter(s.targetHoneypotPlannerAnalysisReporter(t))
 	}
 	if t.AntiHoneypotEnabled && s.antiHoneypotRunnerAvailable() {
 		pl.SetCommandRunner(s.workerCommandRunner)

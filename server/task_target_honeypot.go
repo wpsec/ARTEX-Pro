@@ -159,6 +159,198 @@ func (s *Server) targetHoneypotFactReporter(task *Task) agent.TargetHoneypotFact
 	}
 }
 
+func (s *Server) targetHoneypotPlannerAnalysisReporter(task *Task) agent.TargetHoneypotPlannerAnalysisReporter {
+	if s == nil || task == nil || !task.AntiHoneypotEnabled || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	return func(analysis agent.TargetHoneypotPlannerAnalysis) error {
+		taskID, err := parseTaskID(task.ID)
+		if err != nil || taskID <= 0 {
+			return errors.New("蜜罐 Planner 分析交接缺少有效任务")
+		}
+		return s.reassessTargetHoneypotsAfterPlannerAnalysis(task, taskID, analysis)
+	}
+}
+
+func (s *Server) reassessTargetHoneypotsAfterPlannerAnalysis(task *Task, taskID int64, analysis agent.TargetHoneypotPlannerAnalysis) error {
+	if s == nil || task == nil || !task.AntiHoneypotEnabled || task.Store == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return errors.New("蜜罐 Planner 分析重评估上下文不可用")
+	}
+	summary := strings.TrimSpace(analysis.Summary)
+	if summary == "" || utf8.RuneCountInString(summary) > 2048 {
+		return errors.New("蜜罐 Planner 分析摘要无效")
+	}
+	intentIDs := make(map[int64]struct{}, len(analysis.IntentIDs))
+	var firstErr error
+	for _, intentID := range analysis.IntentIDs {
+		if intentID <= 0 {
+			continue
+		}
+		if _, exists := intentIDs[intentID]; exists {
+			continue
+		}
+		node, err := task.Store.GetNode(intentID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("load Planner analysis intent %d: %w", intentID, err)
+			}
+			continue
+		}
+		if node == nil || node.Kind != db.KindIntent || !targetHoneypotIntentCompleted(node.State) {
+			continue
+		}
+		intentIDs[intentID] = struct{}{}
+		created, err := s.m.Assets().EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("ensure candidates for completed Planner intent %d: %w", intentID, err)
+			}
+			continue
+		}
+		if created > 0 {
+			task.Notify()
+		}
+	}
+	if len(intentIDs) == 0 {
+		return firstErr
+	}
+	unlock := s.lockTargetHoneypotFactReassessment(taskID)
+	defer unlock()
+
+	risks, err := s.m.pg.ListTaskTargetHoneypots(taskID)
+	if err != nil {
+		return fmt.Errorf("list Planner analysis candidates: %w", err)
+	}
+	riskIDs := make([]int64, 0, len(risks))
+	for _, risk := range risks {
+		if risk != nil && risk.Status == db.TaskTargetHoneypotStatusSuspected && risk.Port != nil && *risk.Port > 0 && targetHoneypotPlannerSummaryMentionsPort(summary, *risk.Port) {
+			riskIDs = append(riskIDs, risk.ID)
+		}
+	}
+	if len(riskIDs) == 0 {
+		return nil
+	}
+	latest, err := s.m.pg.LatestTaskTargetHoneypotLLMAssessments(taskID, riskIDs)
+	if err != nil {
+		return fmt.Errorf("list Planner analysis assessments: %w", err)
+	}
+
+	for _, risk := range risks {
+		if risk == nil || risk.Status != db.TaskTargetHoneypotStatusSuspected || risk.Port == nil || *risk.Port <= 0 ||
+			!targetHoneypotPlannerSummaryMentionsPort(summary, *risk.Port) || latest[risk.ID] == nil {
+			continue
+		}
+		assets, err := s.m.Assets().GetByIDs([]int64{risk.AssetID})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("load Planner analysis candidate %d: %w", risk.ID, err)
+			}
+			continue
+		}
+		if len(assets) != 1 || !targetHoneypotAssetBelongsToTask(assets[0], taskID) {
+			continue
+		}
+		var relatedAssets []db.TargetHoneypotRelatedAsset
+		if host := targetHoneypotAssetHost(assets[0]); host != "" {
+			relatedAssets, err = s.m.Assets().TargetHoneypotRelatedAssets(taskID, host, *risk.Port, risk.Scheme)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("load Planner analysis endpoint context for candidate %d: %w", risk.ID, err)
+				}
+				continue
+			}
+		}
+		facts, err := targetHoneypotRelatedFactsForIntents(task.Store, assets[0], relatedAssets, risk, intentIDs)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("load Planner analysis facts for candidate %d: %w", risk.ID, err)
+			}
+			continue
+		}
+		activities, err := targetHoneypotRelatedActivity(task.Store, assets[0], relatedAssets, risk)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("load Planner analysis activity for candidate %d: %w", risk.ID, err)
+			}
+			continue
+		}
+		triggerAssetIDs := make(map[int64]struct{})
+		for _, fact := range facts {
+			if _, fromCompletedIntent := intentIDs[fact.IntentID]; fromCompletedIntent && fact.IntentState == "done" && fact.AssetID > 0 {
+				triggerAssetIDs[fact.AssetID] = struct{}{}
+			}
+		}
+		triggerActivity := false
+		for _, activity := range activities {
+			if _, fromCompletedIntent := intentIDs[activity.IntentID]; fromCompletedIntent && activity.IntentState == "done" {
+				triggerActivity = true
+				break
+			}
+		}
+		if !triggerActivity && (len(triggerAssetIDs) == 0 || !targetHoneypotFactTouchesCandidate(assets[0].ID, relatedAssets, triggerAssetIDs)) {
+			continue
+		}
+
+		input, err := s.m.pg.TaskTargetHoneypotLLMAssessmentInput(taskID, latest[risk.ID].ID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("load Planner analysis assessment input %d: %w", latest[risk.ID].ID, err)
+			}
+			continue
+		}
+		var previous targetHoneypotLLMSummary
+		if err := json.Unmarshal(input, &previous); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("decode Planner analysis assessment input %d: %w", latest[risk.ID].ID, err)
+			}
+			continue
+		}
+		evidence, hasDirectEvidence, err := targetHoneypotAssessmentEvidenceFromSummary(previous)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("restore direct evidence for Planner candidate %d: %w", risk.ID, err)
+			}
+			continue
+		}
+		if !hasDirectEvidence {
+			continue
+		}
+		evidence.RelatedFacts = facts
+		evidence.RelatedActivity = activities
+		evidence.PlannerAnalysisSummary = summary
+		s.queueTargetHoneypotLLMAssessment(task, risk, evidence)
+	}
+	return firstErr
+}
+
+func targetHoneypotIntentCompleted(state string) bool {
+	switch state {
+	case "done", "blocked", "exhausted", "stopped":
+		return true
+	default:
+		return false
+	}
+}
+
+func targetHoneypotPlannerSummaryMentionsPort(summary string, port int) bool {
+	if port < 1 || port > 65535 {
+		return false
+	}
+	value := strconv.Itoa(port)
+	for offset := 0; offset <= len(summary)-len(value); offset++ {
+		if summary[offset:offset+len(value)] != value {
+			continue
+		}
+		beforeDigit := offset > 0 && summary[offset-1] >= '0' && summary[offset-1] <= '9'
+		after := offset + len(value)
+		afterDigit := after < len(summary) && summary[after] >= '0' && summary[after] <= '9'
+		if !beforeDigit && !afterDigit {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) reassessTargetHoneypotsAfterFacts(task *Task, taskID int64, facts []agent.TargetHoneypotFact) error {
 	if s == nil || task == nil || !task.AntiHoneypotEnabled || s.m == nil || s.m.pg == nil || taskID <= 0 {
 		return errors.New("蜜罐事实重评估上下文不可用")

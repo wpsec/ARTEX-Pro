@@ -25,28 +25,29 @@ import (
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
-	findingRecorder            FindingRecorder
-	targetHoneypotReporter     TargetHoneypotReporter
-	targetHoneypotFactReporter TargetHoneypotFactReporter
-	requireFindingEndpoint     bool
-	prov                       llm.Provider
-	model                      string
-	tx                         *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window                     int                                    // context window in tokens (for compaction)
-	windowFn                   func() int                             // optional dynamic task-chain minimum
-	maxTurns                   int                                    // max agent turns per run (0 = unlimited)
-	killWork                   func(intentID int64) error             // engine callback to terminate a running work (nil = off)
-	steerWork                  func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	proxyAddr                  string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert                string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch                  WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir                    string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints          func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	nonStreamingFn             func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn               func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn                func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	compactor                  *Compactor                             // cold-node compaction (§7); nil = disabled
-	commandRunner              WorkerCommandRunner                    // task execution boundary for Bash and scratch files
+	findingRecorder                FindingRecorder
+	targetHoneypotReporter         TargetHoneypotReporter
+	targetHoneypotFactReporter     TargetHoneypotFactReporter
+	targetHoneypotAnalysisReporter TargetHoneypotPlannerAnalysisReporter
+	requireFindingEndpoint         bool
+	prov                           llm.Provider
+	model                          string
+	tx                             *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window                         int                                    // context window in tokens (for compaction)
+	windowFn                       func() int                             // optional dynamic task-chain minimum
+	maxTurns                       int                                    // max agent turns per run (0 = unlimited)
+	killWork                       func(intentID int64) error             // engine callback to terminate a running work (nil = off)
+	steerWork                      func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	proxyAddr                      string                                 // recording proxy for WebFetch (empty = direct)
+	proxyCACert                    string                                 // recording proxy's CA cert path (HTTPS verify)
+	webSearch                      WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir                        string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	injectConstraints              func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
+	nonStreamingFn                 func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn                   func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn                    func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	compactor                      *Compactor                             // cold-node compaction (§7); nil = disabled
+	commandRunner                  WorkerCommandRunner                    // task execution boundary for Bash and scratch files
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -75,6 +76,10 @@ func (p *Planner) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 
 func (p *Planner) SetTargetHoneypotFactReporter(fn TargetHoneypotFactReporter) {
 	p.targetHoneypotFactReporter = fn
+}
+
+func (p *Planner) SetTargetHoneypotPlannerAnalysisReporter(fn TargetHoneypotPlannerAnalysisReporter) {
+	p.targetHoneypotAnalysisReporter = fn
 }
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
@@ -687,12 +692,38 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
-	_, _, err = captureRun(ctx, opts, input,
+	finalText, _, err := captureRun(ctx, opts, input,
 		func(r db.Activity) {
 			if emit != nil {
 				r.Worker = "planner" // planner activity has no intent_id (it generates them)
 				emit(r)
 			}
 		})
+	if err == nil && p.targetHoneypotAnalysisReporter != nil {
+		summary := strings.TrimSpace(finalText)
+		if summary != "" {
+			runes := []rune(summary)
+			if len(runes) > 2048 {
+				summary = string(runes[:2048])
+			}
+			intentIDs := make([]int64, 0, len(triggers))
+			seenIntentIDs := make(map[int64]struct{}, len(triggers))
+			for _, trigger := range triggers {
+				if trigger.Kind != "done" || trigger.IntentID <= 0 {
+					continue
+				}
+				if _, exists := seenIntentIDs[trigger.IntentID]; exists {
+					continue
+				}
+				seenIntentIDs[trigger.IntentID] = struct{}{}
+				intentIDs = append(intentIDs, trigger.IntentID)
+			}
+			if len(intentIDs) > 0 {
+				if reportErr := p.targetHoneypotAnalysisReporter(TargetHoneypotPlannerAnalysis{Summary: summary, IntentIDs: intentIDs}); reportErr != nil {
+					log.Printf("[target-honeypot] task %d Planner 分析交接失败: %v", taskID, reportErr)
+				}
+			}
+		}
+	}
 	return tsx.GoalMet, tsx.Reason, err
 }
