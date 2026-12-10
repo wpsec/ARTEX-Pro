@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math"
@@ -72,7 +73,7 @@ func normalizeTaskSandboxMetric(input TaskSandboxMetricInput) (TaskSandboxMetric
 
 func validTaskSandboxDestructionCause(cause string) bool {
 	switch cause {
-	case "task_closed", "task_deleted", "honeypot_detected", "task_timeout", "task_completed", "task_stopped_by_user", "task_scheduled_pause", "supervisor_shutdown":
+	case "task_closed", "task_deleted", "honeypot_detected", "task_timeout", "task_completed", "task_stopped_by_user", "task_paused", "task_scheduled_pause", "supervisor_shutdown":
 		return true
 	default:
 		return false
@@ -171,13 +172,17 @@ func (d *DB) TaskSandboxRunnerReleased(taskID int64) (bool, error) {
 
 // SetTaskSandboxRunnerReleased persists operator controls because Runner state is lost when Supervisor restarts.
 func (d *DB) SetTaskSandboxRunnerReleased(taskID int64, released bool) error {
+	return d.SetTaskSandboxRunnerReleasedContext(context.Background(), taskID, released)
+}
+
+func (d *DB) SetTaskSandboxRunnerReleasedContext(ctx context.Context, taskID int64, released bool) error {
 	if d == nil || d.DB == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 	if taskID <= 0 {
 		return fmt.Errorf("task id must be positive")
 	}
-	_, err := d.Exec(`
+	_, err := d.ExecContext(ctx, `
 		INSERT INTO task_sandbox_runner_state(task_id, runner_released, updated_at)
 		SELECT $1, $2, now() WHERE EXISTS (SELECT 1 FROM tasks WHERE id=$1)
 		ON CONFLICT (task_id) DO UPDATE SET runner_released=EXCLUDED.runner_released, updated_at=EXCLUDED.updated_at`,

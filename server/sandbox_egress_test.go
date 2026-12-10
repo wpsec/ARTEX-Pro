@@ -49,6 +49,58 @@ func TestSandboxEgressTunnelCannotBypassBlockedURL(t *testing.T) {
 	}
 }
 
+func TestSandboxTaskEgressDenial(t *testing.T) {
+	t.Parallel()
+	checks := []struct {
+		name      string
+		lifecycle taskLifecycleState
+		port      int
+		deny      bool
+		category  string
+	}{
+		{name: "普通端点交给授权检查", port: 8080},
+		{name: "管理端口", port: 22, deny: true, category: "protected_management_port"},
+		{name: "已暂停", lifecycle: taskLifecycleState{Paused: true}, port: 8080, deny: true},
+		{name: "排队中", lifecycle: taskLifecycleState{Queued: true}, port: 8080, deny: true},
+		{name: "停止中", lifecycle: taskLifecycleState{Status: "stopping"}, port: 8080, deny: true},
+		{name: "已完成", lifecycle: taskLifecycleState{Status: "done"}, port: 8080, deny: true},
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			reason, category := sandboxTaskEgressDenial(check.lifecycle, check.port)
+			if (reason != "") != check.deny || category != check.category {
+				t.Fatalf("reason=%q category=%q", reason, category)
+			}
+		})
+	}
+}
+
+func TestSandboxExactEgressGrant(t *testing.T) {
+	t.Parallel()
+	request := sandbox.EgressPolicyRequest{Host: "fixture.example.test", Scheme: "https", Port: 8443}
+	if sandboxHasExactEgressGrant(nil, request) {
+		t.Fatal("空规则不能授权连接")
+	}
+	for _, check := range []struct {
+		kind, pattern string
+		enabled, want bool
+	}{
+		{"exact_url", "https://fixture.example.test:8443", true, true},
+		{"exact_url", "https://fixture.example.test:8443", false, false},
+		{"exact_url", "https://fixture.example.test:443", true, false},
+		{"exact_url", "tcp://fixture.example.test:8443", true, false},
+		{"exact_url", "https://other.example.test:8443", true, false},
+		{"exact_url", "https://fixture.example.test:8443/path", true, false},
+		{"exact_domain", "fixture.example.test", true, false},
+		{"cidr", "192.0.2.0/24", true, false},
+	} {
+		allow := []db.AssetInterceptRule{{Kind: check.kind, Pattern: check.pattern, Enabled: check.enabled}}
+		if sandboxHasExactEgressGrant(allow, request) != check.want {
+			t.Errorf("kind=%s pattern=%s enabled=%v want=%v", check.kind, check.pattern, check.enabled, check.want)
+		}
+	}
+}
+
 func TestNormalizeSandboxEgressHost(t *testing.T) {
 	t.Parallel()
 	valid, err := normalizeSandboxEgressHost("Target.Example.Test.")

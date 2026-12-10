@@ -1340,6 +1340,10 @@ func (p *EgressProxy) dialTrafficProxyTunnel(ctx context.Context, target, token 
 	if err != nil {
 		return nil, err
 	}
+	// The connection is established before the recording proxy acknowledges
+	// CONNECT. Revocation must also interrupt that handshake.
+	stopClose := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+	defer stopClose()
 	request := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
 	request.Header.Set("Proxy-Authorization", sandboxProxyAuthorization(token))
 	if detectHoneypot {
@@ -1361,6 +1365,10 @@ func (p *EgressProxy) dialTrafficProxyTunnel(ctx context.Context, target, token 
 		return nil, fmt.Errorf("sandbox traffic proxy tunnel failed: status %d", response.StatusCode)
 	}
 	response.Body.Close()
+	if err := ctx.Err(); err != nil {
+		_ = upstream.Close()
+		return nil, err
+	}
 	return &bufferedEgressConn{Conn: upstream, reader: reader}, nil
 }
 

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"strconv"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
@@ -52,4 +54,22 @@ func (s *Server) closeTaskRunner(ctx context.Context, taskID int64, cause string
 		return closer.CloseTask(ctx, taskID)
 	}
 	return nil
+}
+
+// releasePausedTaskRunner deliberately requires a closer before reporting a
+// release; the best-effort close used by terminal task cleanup can omit one.
+func (s *Server) releasePausedTaskRunner(id string) error {
+	taskID, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || taskID <= 0 {
+		return errors.New("任务标识无效")
+	}
+	_, hasReasonedCloser := s.workerCommandRunner.(agent.TaskCommandCloserWithCause)
+	_, hasCloser := s.workerCommandRunner.(agent.TaskCommandCloser)
+	if !hasReasonedCloser && !hasCloser {
+		return errors.New("Sandbox Supervisor 无法释放任务执行环境")
+	}
+	if err := s.closeTaskRunner(context.Background(), taskID, runner.TaskDestructionCausePaused); err != nil {
+		return err
+	}
+	return s.m.PG().SetTaskSandboxRunnerReleased(taskID, true)
 }

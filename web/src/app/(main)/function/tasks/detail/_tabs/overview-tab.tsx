@@ -162,6 +162,7 @@ const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
   scope: "未命中任务授权范围",
   intercept: "命中资产拦截规则",
   protected_destination: "目标地址属于受保护网络",
+  protected_management_port: "目标端口属于受保护管理面",
   target_honeypot: "命中蜜罐目标规避规则",
   public_service_collection: "已阻断公开服务身份信息采集",
   target_induced_public_service_collection: "疑似目标诱导公开服务信息采集",

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -69,6 +70,7 @@ type Task struct {
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
 	runWindowMu          sync.RWMutex
+	integrityInProgress  atomic.Int32
 	runWindow            taskRunWindowState
 	cancelFinalPlanner   context.CancelCauseFunc
 
@@ -1234,7 +1236,7 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 // preservePosition applies only when the row is already queued. A repeated
 // admission keeps its FIFO timestamp; a task that was explicitly paused and is
 // now re-queued receives a fresh tail position.
-func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool) error {
+func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition, allowIsolatedResume bool) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1278,7 +1280,8 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE deadline_at
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6 AND status NOT IN ('stopping','stopped')
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
+	  AND ($7 OR NOT anti_honeypot_enabled OR NOT paused)
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus, allowIsolatedResume).
 		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
@@ -1321,6 +1324,10 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 // bootstrap task still performs goal decomposition, but the next enqueue receives
 // a new queued_at timestamp and therefore moves to the FIFO tail.
 func (m *Manager) ApplyTaskPause(id string) error {
+	return m.applyTaskPause(context.Background(), id, false)
+}
+
+func (m *Manager) applyTaskPause(ctx context.Context, id string, allowAlreadyPaused bool) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1328,11 +1335,11 @@ func (m *Manager) ApplyTaskPause(id string) error {
 		return err
 	}
 	var mode string
-	err = m.pg.QueryRow(`UPDATE tasks
+	err = m.pg.QueryRowContext(ctx, `UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL
-		WHERE id=$1 AND deleted_at IS NULL AND paused=false
+			WHERE id=$1 AND deleted_at IS NULL AND ($2 OR NOT paused)
 		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
-		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
+			RETURNING COALESCE(queue_mode,'')`, n, allowAlreadyPaused).Scan(&mode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for pause", id)
 	}

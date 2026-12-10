@@ -156,7 +156,7 @@ func TestTaskRunWindowGuardPausesExpiredTaskAndCancelsInFlight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ApplyTaskAdmission(task.ID, task.lifecycleSnapshot().Status, "running", true, "bootstrap", false); err != nil {
+	if err := m.ApplyTaskAdmission(task.ID, task.lifecycleSnapshot().Status, "running", true, "bootstrap", false, false); err != nil {
 		t.Fatal(err)
 	}
 	task.runWindowMu.Lock()

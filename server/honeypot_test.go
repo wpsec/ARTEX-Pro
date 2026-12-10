@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
@@ -30,11 +32,54 @@ func TestTripHoneypotCancelsTaskBeforeAuditAvailability(t *testing.T) {
 	if !engine.IsPaused(task.ID) {
 		t.Fatal("honeypot signal did not pause the task")
 	}
+	engine.Resume(task)
+	if !engine.IsPaused(task.ID) || engine.execContextFor(t.Context(), task.ID).Err() == nil {
+		t.Fatal("resume cleared the integrity hold before the pause was persisted")
+	}
 	if code, _, _, ok := agent.AbortReason(ctx); !ok || code != "honeypot_detected" {
 		t.Fatalf("cancellation code=%q ok=%v, want honeypot_detected", code, ok)
 	}
 	if revokedTaskID != 42 {
 		t.Fatalf("revoked task id=%d, want 42", revokedTaskID)
+	}
+}
+
+func TestRunnerIntegritySignalHoldsExecutionWhileSchedulerIsBusy(t *testing.T) {
+	task := &Task{ID: "42", AntiHoneypotEnabled: true}
+	s := newAdmissionTestServer(&Manager{tasks: map[string]*Task{task.ID: task}}, nil)
+	releaseStarted := make(chan struct{})
+	s.engine.SetRunnerTaskCloser(func(int64) { close(releaseStarted) })
+	run := s.engine.execContextFor(t.Context(), task.ID)
+	s.concMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handleRunnerIntegritySignal(agent.RunnerIntegritySignal{
+			TaskID: 42, EventType: "runner_rootfs_invalid", Detail: "classification=rootfs_writable",
+		})
+	}()
+	select {
+	case <-run.Done():
+	case <-time.After(2 * time.Second):
+		s.concMu.Unlock()
+		t.Fatal("scheduler lock delayed the integrity hold")
+	}
+	select {
+	case <-releaseStarted:
+	case <-time.After(2 * time.Second):
+		s.concMu.Unlock()
+		t.Fatal("scheduler lock delayed Runner release")
+	}
+	s.engine.Resume(task)
+	paused := s.engine.IsPaused(task.ID)
+	s.concMu.Unlock()
+	if !paused {
+		t.Fatal("resume cleared the integrity hold before the handler could persist it")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("integrity event handler did not finish")
 	}
 }
 
@@ -533,7 +578,7 @@ func TestTripHoneypotPersistsTaskLocalPausePostgresIntegration(t *testing.T) {
 	defer cancelSecond()
 	other := engine.execContextFor(t.Context(), b.ID)
 	closed := 0
-	engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) {
+	engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) error {
 		closed++
 		if taskID != aRow.ID || cause != runner.TaskDestructionCauseHoneypotDetected {
 			t.Errorf("Runner closure=(%d, %q), want task %d with integrity cause", taskID, cause, aRow.ID)
@@ -543,6 +588,7 @@ func TestTripHoneypotPersistsTaskLocalPausePostgresIntegration(t *testing.T) {
 				t.Errorf("parallel Worker cancellation at Runner closure: code=%q ok=%v", code, ok)
 			}
 		}
+		return nil
 	})
 	if err := engine.TripHoneypot(a, 0, "worker_runner", db.SecurityEventRunnerIntegrity, "classifier=fixture"); err != nil {
 		t.Fatal(err)
@@ -571,5 +617,40 @@ func TestTripHoneypotPersistsTaskLocalPausePostgresIntegration(t *testing.T) {
 	}
 	if events, err := pg.ListTaskSecurityEvents(bRow.ID, 10); err != nil || len(events) != 0 {
 		t.Fatalf("unrelated task audit events=%d, err=%v", len(events), err)
+	}
+}
+
+func TestTripHoneypotKeepsPauseAcrossCleanupAndAuditFailures(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	row, err := pg.CreateTaskWithOptions("integrity fixture", "verify failed disposition", db.TaskCreateOptions{
+		AntiHoneypotEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := taskFromPG(row, nil, nil)
+	engine := NewEngine(&Manager{pg: pg, tasks: map[string]*Task{task.ID: task}})
+	unavailable := errors.New("fixture Supervisor unavailable")
+	engine.SetRunnerTaskCloserWithCause(func(int64, string) error { return unavailable })
+	err = engine.TripHoneypot(task, 0, "worker_runner", db.SecurityEventRunnerIntegrity, "invalid fixture label")
+	if !errors.Is(err, unavailable) || !strings.Contains(err.Error(), "记录蜜罐识别与规避事件") {
+		t.Fatalf("expected both cleanup and audit errors, got %v", err)
+	}
+	stored, err := pg.GetTask(row.ID)
+	if err != nil || stored == nil || !stored.Paused || !engine.IsPaused(task.ID) {
+		t.Fatalf("failed containment or audit undid the pause: stored=%+v err=%v", stored, err)
+	}
+	if released, err := pg.TaskSandboxRunnerReleased(row.ID); err != nil || released {
+		t.Fatalf("failed cleanup was recorded as complete: released=%t err=%v", released, err)
+	}
+	engine.SetRunnerTaskCloserWithCause(func(int64, string) error { return nil })
+	if err := engine.TripHoneypot(task, 0, "worker_runner", db.SecurityEventRunnerIntegrity, "classifier=fixture"); err != nil {
+		t.Fatalf("redelivery while the task is already paused failed: %v", err)
+	}
+	if released, err := pg.TaskSandboxRunnerReleased(row.ID); err != nil || !released {
+		t.Fatalf("successful cleanup was not recorded: released=%t err=%v", released, err)
+	}
+	if events, err := pg.ListTaskSecurityEvents(row.ID, 10); err != nil || len(events) != 1 {
+		t.Fatalf("expected the successful redelivery to be audited: events=%d err=%v", len(events), err)
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/wpsec/ARTEX-local/llmpool"
 	"github.com/wpsec/ARTEX-local/llmrec"
 	"github.com/wpsec/ARTEX-local/report"
+	"github.com/wpsec/ARTEX-local/runner"
 	"github.com/wpsec/ARTEX-local/traffic"
 )
 
@@ -275,36 +276,25 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 	s.initSideQuestions()
 	s.engine.SetLLMPauseHandler(s.pauseTaskForLLM)
 	if reporter, ok := options.WorkerCommandRunner.(agent.RunnerIntegritySignalReporter); ok {
-		reporter.SetRunnerIntegritySignalHandler(func(signal agent.RunnerIntegritySignal) {
-			task, found := s.m.Task(strconv.FormatInt(signal.TaskID, 10))
-			if !found || !validRunnerIntegritySignal(signal) {
-				log.Printf("[runner] 忽略无效完整性事件：task=%d type=%q", signal.TaskID, signal.EventType)
-				return
-			}
-			if err := s.engine.TripHoneypot(task, signal.IntentID, "worker_runner", signal.EventType, signal.Detail); err != nil {
-				log.Printf("[runner] 任务 %d 完整性事件处置失败: %v", signal.TaskID, err)
-			}
-		})
+		reporter.SetRunnerIntegritySignalHandler(s.handleRunnerIntegritySignal)
 	}
-	if _, ok := options.WorkerCommandRunner.(agent.TaskCommandCloserWithCause); ok {
-		s.engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) {
-			if err := s.closeTaskRunner(context.Background(), taskID, cause); err != nil {
-				log.Printf("[runner] 销毁任务 %d 的 scratch 失败: %v", taskID, err)
-			}
-		})
-	} else if _, ok := options.WorkerCommandRunner.(agent.TaskCommandCloser); ok {
-		s.engine.SetRunnerTaskCloser(func(taskID int64) {
-			if err := s.closeTaskRunner(context.Background(), taskID, ""); err != nil {
-				log.Printf("[runner] 销毁任务 %d 的 scratch 失败: %v", taskID, err)
-			}
+	_, hasCloserWithCause := options.WorkerCommandRunner.(agent.TaskCommandCloserWithCause)
+	_, hasCloser := options.WorkerCommandRunner.(agent.TaskCommandCloser)
+	if hasCloserWithCause || hasCloser {
+		s.engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) error {
+			return s.closeTaskRunner(context.Background(), taskID, cause)
 		})
 	} else if revoker, ok := options.WorkerCommandRunner.(agent.TaskCommandRevoker); ok {
-		s.engine.SetRunnerTaskCloser(func(taskID int64) {
+		s.engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if err := revoker.RevokeTask(ctx, taskID); err != nil {
-				log.Printf("[runner] 撤销任务 %d 的能力失败: %v", taskID, err)
+				return fmt.Errorf("撤销任务能力失败: %w", err)
 			}
+			if cause == runner.TaskDestructionCauseHoneypotDetected {
+				return errors.New("已撤销任务能力，执行环境释放未确认")
+			}
+			return nil
 		})
 	}
 	if _, ok := options.WorkerCommandRunner.(agent.DedicatedWorkerRunnerMetrics); ok {

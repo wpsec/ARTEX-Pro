@@ -882,6 +882,66 @@ func TestEgressDataClosesEstablishedTunnelOnRevocation(t *testing.T) {
 	}
 }
 
+func TestEgressRevocationInterruptsTrafficProxyConnectHandshake(t *testing.T) {
+	proxy := newTestEgressProxy(t, &fakeEgressPolicy{})
+	ip := netip.MustParseAddr("192.0.2.10")
+	proxy.registrations[ip] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
+	ctx, release, ok := proxy.trackRegisteredRequest(t.Context(), ip, 42, 1)
+	if !ok {
+		t.Fatal("fixture registered request was refused")
+	}
+	defer release()
+	waitingForResponse := make(chan struct{})
+	upstreamClosed := make(chan error, 1)
+	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) {
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		reader := bufio.NewReader(conn)
+		if _, err := http.ReadRequest(reader); err != nil {
+			upstreamClosed <- err
+			return
+		}
+		close(waitingForResponse)
+		_, err := reader.ReadByte()
+		upstreamClosed <- err
+	}}
+	done := make(chan error, 1)
+	go func() {
+		conn, err := proxy.dialTrafficProxyTunnel(ctx, "allowed.example.test:443", "fixture", false)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-waitingForResponse:
+	case <-time.After(5 * time.Second):
+		t.Fatal("traffic proxy did not receive CONNECT")
+	}
+	request := httptest.NewRequest(http.MethodDelete, "/v1/registrations/42?supervisor=a", nil)
+	request.Header.Set("Authorization", "Bearer "+proxy.adminToken)
+	response := httptest.NewRecorder()
+	proxy.AdminHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("registration deletion status = %d", response.Code)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("CONNECT handshake succeeded after revocation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CONNECT handshake was not interrupted by revocation")
+	}
+	select {
+	case err := <-upstreamClosed:
+		if err != io.EOF {
+			t.Fatalf("traffic proxy connection after revocation = %v, want EOF", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("traffic proxy connection remained open after revocation")
+	}
+}
+
 func TestHTTPPolicyAuthorizerUsesDedicatedBearerToken(t *testing.T) {
 	t.Parallel()
 	var got EgressPolicyRequest

@@ -317,17 +317,17 @@ function TaskDetailInner() {
     const next = !paused;
     setControlling(true);
     try {
-      await api.controlTask(id, next ? "pause" : "resume");
+      const result = await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
-      if (!next) {
-        setTask((current) => (current?.id === id ? { ...current, runner_released: false } : current));
-      }
-      taskLoadInFlight.current = null;
-      load();
-      toast.success(next ? "已暂停探索" : "已恢复探索");
+      setTask((current) =>
+        current?.id === id ? { ...current, runner_released: next && !!result.runner_released } : current,
+      );
+      toast.success(next ? (result.runner_released ? "已暂停探索，执行环境已释放" : "已暂停探索") : "已恢复探索");
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
     } finally {
+      taskLoadInFlight.current = null;
+      load();
       setControlling(false);
     }
   }

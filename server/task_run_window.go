@@ -184,13 +184,16 @@ func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.m.taskStateMu.Lock()
-	revision, err := pg.ReplaceTaskRunWindow(taskID, *req.Revision, policy, !scheduled)
+	keepPaused := task.AntiHoneypotEnabled && (task.lifecycleSnapshot().Paused || task.integrityInProgress.Load() > 0 ||
+		s.engine.integrityPausePending(id))
+	nextPaused := keepPaused || !scheduled
+	revision, err := pg.ReplaceTaskRunWindow(taskID, *req.Revision, policy, nextPaused)
 	if err == nil {
-		if !scheduled {
+		if nextPaused && !keepPaused {
 			s.engine.Pause(id, errRunWindowChanged)
 		}
 		task.updateLifecycle(func(state *taskLifecycleState) {
-			state.Paused = !scheduled
+			state.Paused = nextPaused
 			state.Queued = false
 			state.QueuedAt = 0
 		})
@@ -208,7 +211,7 @@ func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.cancelTaskChat(id, agent.AbortChatPausedWithTask)
-	if scheduled {
+	if scheduled || keepPaused {
 		dto := taskDTO(task, s.resolvedTaskStatus(task))
 		writeJSON(w, http.StatusOK, dto)
 		return

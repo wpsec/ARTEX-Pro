@@ -144,6 +144,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if db.IsTaskStopState(lifecycle.Status) {
 		return false, fmt.Errorf("任务正在停止或已停止")
 	}
+	if t.integrityInProgress.Load() > 0 || s.engine.integrityPausePending(t.ID) {
+		return false, fmt.Errorf("安全事件导致的暂停尚未保存，请重试暂停后再继续")
+	}
+	if t.AntiHoneypotEnabled && lifecycle.Paused && !requirePaused {
+		return false, fmt.Errorf("隔离任务已暂停，请先使用任务的继续操作")
+	}
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {
 			return false, fmt.Errorf("终态任务不能执行继续")
@@ -151,6 +157,26 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if !lifecycle.Paused {
 			return false, fmt.Errorf("仅已暂停的任务可以继续")
 		}
+		if t.AntiHoneypotEnabled {
+			// Confirm cleanup while admission is still locked and egress remains denied.
+			if err := s.releasePausedTaskRunner(t.ID); err != nil {
+				return false, fmt.Errorf("前一轮沙箱释放未确认，任务保持暂停: %w", err)
+			}
+		}
+		defer func() {
+			// A concurrent pause must not persist its release before this resume resets it.
+			if err != nil {
+				return
+			}
+			taskID, parseErr := strconv.ParseInt(t.ID, 10, 64)
+			if parseErr != nil {
+				log.Printf("[task] parse resumed Runner state task=%s: %v", t.ID, parseErr)
+				return
+			}
+			if persistErr := s.m.PG().SetTaskSandboxRunnerReleased(taskID, false); persistErr != nil {
+				log.Printf("[task] clear released Runner state task=%s: %v", t.ID, persistErr)
+			}
+		}()
 		if window.waitingToStart(now) && lifecycle.Status == "created" {
 			if err := s.m.SetTaskPaused(t.ID, false); err != nil {
 				return false, err
@@ -201,7 +227,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// status: a concurrent terminal transition must win instead of being silently
 	// reported as a successful follow-up admission.
 	if !wasTerminal && !wasPaused && !wasQueued && s.engine.Started(t.ID) && (!enabled || ready) {
-		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
+		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false, false); err != nil {
 			return false, err
 		}
 		s.startAdmittedTask(t, "resume")
@@ -235,7 +261,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if wasTerminal {
 		status = "running"
 	}
-	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
+	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued, requirePaused); err != nil {
 		if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
 		}
@@ -267,7 +293,8 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) &&
+		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && task.integrityInProgress.Load() == 0 &&
+			!s.engine.integrityPausePending(task.ID) && !isTerminalStatus(lifecycle.Status) &&
 			task.windowSnapshot().allowed(time.Now()) && s.engine.ReadyFor(task) {
 			return true
 		}
@@ -379,7 +406,8 @@ func (s *Server) reconcileConcurrency() {
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
-		if lifecycle.Paused || !task.windowSnapshot().allowed(time.Now()) || (enabled && !s.engine.ReadyFor(task)) {
+		if lifecycle.Paused || task.integrityInProgress.Load() > 0 || s.engine.integrityPausePending(task.ID) ||
+			!task.windowSnapshot().allowed(time.Now()) || (enabled && !s.engine.ReadyFor(task)) {
 			continue
 		}
 		mode := lifecycle.QueueMode
@@ -392,7 +420,7 @@ func (s *Server) reconcileConcurrency() {
 		if !s.engine.beginTaskOperation(task.ID) {
 			continue
 		}
-		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, lifecycle.Status, false, mode, false); err != nil {
+		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, lifecycle.Status, false, mode, false, false); err != nil {
 			s.engine.decInflight(task.ID)
 			continue
 		}

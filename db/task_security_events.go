@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"regexp"
@@ -111,7 +112,7 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		}
 		switch key {
 		case "category":
-			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" {
+			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "protected_management_port" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" {
 				event.Category = value
 			}
 		case "host":
@@ -131,11 +132,15 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 // accepts no arbitrary metadata so a compromised runner cannot turn the audit
 // table into a second channel for secrets, commands, or response data.
 func (d *DB) AppendTaskSecurityEvent(input TaskSecurityEventInput) (*TaskSecurityEvent, error) {
+	return d.AppendTaskSecurityEventContext(context.Background(), input)
+}
+
+func (d *DB) AppendTaskSecurityEventContext(ctx context.Context, input TaskSecurityEventInput) (*TaskSecurityEvent, error) {
 	input, err := validateTaskSecurityEvent(input)
 	if err != nil {
 		return nil, err
 	}
-	return scanTaskSecurityEvent(d.QueryRow(`
+	return scanTaskSecurityEvent(d.QueryRowContext(ctx, `
 	INSERT INTO task_security_events(task_id, intent_id, source, event_type, severity, detail)
 	VALUES ($1, NULLIF($2, 0), $3, $4, $5, $6)
 	RETURNING id, task_id, intent_id, source, event_type, severity, detail, created_at`,
@@ -187,6 +192,7 @@ func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, e
 				WHEN strpos(detail, 'category=scope') > 0 THEN '未命中任务授权范围'
 				WHEN strpos(detail, 'category=intercept') > 0 THEN '命中资产拦截规则'
 				WHEN strpos(detail, 'category=protected_destination') > 0 THEN '目标地址属于受保护网络'
+				WHEN strpos(detail, 'category=protected_management_port') > 0 THEN '目标端口属于受保护管理面'
 				WHEN strpos(detail, 'category=target_honeypot') > 0 THEN '命中蜜罐目标规避规则'
 				WHEN strpos(detail, 'category=target_induced_public_service_collection') > 0 THEN '疑似目标诱导公开服务信息采集'
 				WHEN strpos(detail, 'category=public_service_collection') > 0 THEN '已阻断公开服务身份信息采集'

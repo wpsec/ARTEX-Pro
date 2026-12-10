@@ -162,7 +162,8 @@ type Engine struct {
 	pauseLLM func(t *Task, errorKind string) bool
 	// runnerTaskClose destroys the remote task boundary after a terminal state or
 	// critical signal. It is configured once during Server startup.
-	runnerTaskClose func(taskID int64, cause string)
+	runnerTaskClose       func(taskID int64, cause string) error
+	pendingIntegrityPause sync.Map
 }
 
 type taskRuntime struct {
@@ -512,6 +513,7 @@ func (e *Engine) stopTaskRuntime(taskID string, cause error) {
 	e.lastAct.Delete(taskID)
 	e.llmCalls.Delete(taskID)
 	e.paused.Delete(taskID)
+	e.pendingIntegrityPause.Delete(taskID)
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
 	e.settling.Delete(taskID)
@@ -543,7 +545,7 @@ func (e *Engine) Resume(t *Task) {
 	}
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
-	if e.IsDeleting(t.ID) {
+	if e.IsDeleting(t.ID) || t.integrityInProgress.Load() > 0 || e.integrityPausePending(t.ID) {
 		return
 	}
 	e.paused.Delete(t.ID)
@@ -581,13 +583,16 @@ func (e *Engine) execContextFor(parent context.Context, taskID string) context.C
 
 // IsPaused reports whether task execution is currently held.
 func (e *Engine) IsPaused(taskID string) bool {
+	if e.integrityPausePending(taskID) {
+		return true
+	}
 	v, ok := e.paused.Load(taskID)
 	if ok && v.(bool) {
 		return true
 	}
 	if e.m != nil {
 		if task, exists := e.m.Task(taskID); exists {
-			return !task.windowSnapshot().allowed(time.Now())
+			return task.integrityInProgress.Load() > 0 || !task.windowSnapshot().allowed(time.Now())
 		}
 	}
 	return false
@@ -652,12 +657,15 @@ func (e *Engine) SetRunnerTaskCloser(fn func(taskID int64)) {
 		e.runnerTaskClose = nil
 		return
 	}
-	e.runnerTaskClose = func(taskID int64, _ string) { fn(taskID) }
+	e.runnerTaskClose = func(taskID int64, _ string) error {
+		fn(taskID)
+		return nil
+	}
 }
 
 // SetRunnerTaskCloserWithCause preserves the classified reason at the control
 // plane rather than inferring it after a Runner has already been removed.
-func (e *Engine) SetRunnerTaskCloserWithCause(fn func(taskID int64, cause string)) {
+func (e *Engine) SetRunnerTaskCloserWithCause(fn func(taskID int64, cause string) error) {
 	e.runnerTaskClose = fn
 }
 
@@ -667,7 +675,9 @@ func (e *Engine) closeRunnerTask(taskID int64) {
 
 func (e *Engine) closeRunnerTaskWithCause(taskID int64, cause string) {
 	if taskID > 0 && e.runnerTaskClose != nil {
-		e.runnerTaskClose(taskID, cause)
+		if err := e.runnerTaskClose(taskID, cause); err != nil {
+			log.Printf("[runner] 释放任务 %d 的执行环境失败: %v", taskID, err)
+		}
 	}
 }
 

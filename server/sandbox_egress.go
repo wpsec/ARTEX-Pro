@@ -15,7 +15,10 @@ import (
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
-const maxSandboxEgressPolicyRequestBytes = 4 << 10
+const (
+	maxSandboxEgressPolicyRequestBytes = 4 << 10
+	sandboxSSHManagementPort           = 22
+)
 
 func sandboxEgressPolicyRoute(path string) bool {
 	switch path {
@@ -74,9 +77,8 @@ func (s *Server) sandboxEgressPolicyHealth(w http.ResponseWriter, r *http.Reques
 }
 
 // authorizeSandboxEgress keeps the execution boundary from following an
-// untrusted target into known public identity-collection services. Task scope is
-// enforced before execution; this connection-level check must not second-guess
-// normal probing, port discovery, or toolchain behavior.
+// untrusted target into known public identity-collection services. The egress
+// check also protects the management port and enforces exact grants for isolated tasks.
 func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) {
 	if !s.sandboxEgressAuthorized(r) {
 		writeErr(w, http.StatusUnauthorized, "未授权")
@@ -99,8 +101,15 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	}
 	request.Host = host
 	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
-	if !taskFound || task == nil || db.IsTaskStopState(task.lifecycleSnapshot().Status) {
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在或已结束"})
+	if !taskFound || task == nil || (s.engine != nil && s.engine.IsPaused(task.ID)) {
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在、已暂停或不再运行"})
+		return
+	}
+	if reason, category := sandboxTaskEgressDenial(task.lifecycleSnapshot(), request.Port); reason != "" {
+		if category != "" {
+			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, category, request.Host, request.Port)
+		}
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: reason})
 		return
 	}
 	if task.AntiHoneypotEnabled {
@@ -137,6 +146,11 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, "任务拦截规则读取失败")
 		return
 	}
+	if task.AntiHoneypotEnabled && !sandboxHasExactEgressGrant(taskAllow, request) {
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "scope", request.Host, request.Port)
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "沙箱缺少该协议、主机和端口的明确授权"})
+		return
+	}
 	blockRules := append(globalBlock, taskBlock...)
 	var domains, ips []string
 	addEndpoint := func(host string) {
@@ -156,6 +170,27 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		Allowed:        true,
 		DetectHoneypot: task.AntiHoneypotEnabled,
 	})
+}
+
+func sandboxTaskEgressDenial(lifecycle taskLifecycleState, port int) (reason, category string) {
+	if lifecycle.Paused || lifecycle.Queued || db.IsTaskStopState(lifecycle.Status) || isTerminalStatus(lifecycle.Status) {
+		return "任务不存在、已暂停或不再运行", ""
+	}
+	if port == sandboxSSHManagementPort {
+		return "沙箱禁止连接宿主管理端口", "protected_management_port"
+	}
+	return "", ""
+}
+
+func sandboxHasExactEgressGrant(allow []db.AssetInterceptRule, request sandbox.EgressPolicyRequest) bool {
+	authority := request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port))
+	// A host-wide rule has no service boundary and cannot grant a Runner socket.
+	for _, rule := range allow {
+		if rule.Enabled && rule.Kind == "exact_url" && strings.TrimSpace(rule.Pattern) == authority {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Request) {

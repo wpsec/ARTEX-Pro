@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -120,7 +119,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if isTerminalStatus(lifecycle.Status) || db.IsTaskStopState(lifecycle.Status) {
 			return out, fmt.Errorf("任务已结束或正在停止，无法暂停")
 		}
-		if lifecycle.Paused {
+		if lifecycle.Paused && !t.AntiHoneypotEnabled {
 			return out, fmt.Errorf("任务已经暂停")
 		}
 		if !lifecycle.Paused {
@@ -143,15 +142,17 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			s.goBackground(s.reconcileConcurrency)
 		}
 		out.Paused, out.Status = true, "paused"
+		if t.AntiHoneypotEnabled {
+			if err := s.releasePausedTaskRunner(t.ID); err != nil {
+				return out, fmt.Errorf("任务已暂停，但沙箱释放未确认，可重试暂停: %w", err)
+			}
+			s.engine.pendingIntegrityPause.Delete(t.ID)
+			out.RunnerReleased = true
+		}
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
-		}
-		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err != nil {
-			log.Printf("[task] parse resumed Runner state task=%s: %v", t.ID, err)
-		} else if err := s.m.PG().SetTaskSandboxRunnerReleased(taskID, false); err != nil {
-			log.Printf("[task] clear released Runner state task=%s: %v", t.ID, err)
 		}
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
