@@ -39,7 +39,12 @@ import (
 // Defaults to "dev" for local builds. Exposed to the frontend via GET /api/health.
 var BuildVersion = "dev"
 
-const antiHoneypotRunnerCheckTimeout = 3 * time.Second
+// A Docker daemon restart can briefly remove the Supervisor DNS record while its services recover.
+const (
+	antiHoneypotRunnerCheckTimeout       = 30 * time.Second
+	antiHoneypotRunnerAttemptTimeout     = 3 * time.Second
+	antiHoneypotRunnerCheckRetryInterval = 500 * time.Millisecond
+)
 
 var errAntiHoneypotRunnerUnavailable = errors.New("沙箱隔离与蜜罐捕获对抗 Runner 未就绪")
 var errAntiHoneypotDisabled = errors.New("系统未启用沙箱隔离与蜜罐捕获对抗，任务不能单独开启")
@@ -203,10 +208,39 @@ func (s *Server) checkAntiHoneypotRunner(ctx context.Context) error {
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, antiHoneypotRunnerCheckTimeout)
 	defer cancel()
-	if err := checker.CheckDedicatedRunner(checkCtx); err != nil {
-		return fmt.Errorf("专用 Worker Runner 未就绪: %w", err)
+	for {
+		attemptCtx, cancelAttempt := context.WithTimeout(checkCtx, antiHoneypotRunnerAttemptTimeout)
+		err := checker.CheckDedicatedRunner(attemptCtx)
+		cancelAttempt()
+		if err == nil {
+			return nil
+		}
+		if checkCtx.Err() == nil && !retryableAntiHoneypotRunnerError(err) {
+			return fmt.Errorf("专用 Worker Runner 未就绪: %w", err)
+		}
+		timer := time.NewTimer(antiHoneypotRunnerCheckRetryInterval)
+		select {
+		case <-checkCtx.Done():
+			timer.Stop()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return fmt.Errorf("等待专用 Worker Runner 恢复时请求已结束: %w", ctxErr)
+			}
+			return fmt.Errorf("等待专用 Worker Runner 恢复超时: %w", err)
+		case <-timer.C:
+		}
 	}
-	return nil
+}
+
+func retryableAntiHoneypotRunnerError(err error) bool {
+	if errors.Is(err, agent.ErrDedicatedRunnerNotReady) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
 }
 
 func (s *Server) createTaskWithOptions(ctx context.Context, description, goal string, opts db.TaskCreateOptions) (*Task, error) {
@@ -474,6 +508,33 @@ func (s *Server) restoreTaskRuntimes() {
 				log.Printf("[cyberspace-discovery] task %s 恢复发现记录失败: %v", t.ID, err)
 			} else if n > 0 {
 				log.Printf("[cyberspace-discovery] task %s 将 %d 条中断发现记录标记为可人工重试", t.ID, n)
+			}
+		}
+		if t.AntiHoneypotEnabled {
+			taskID, parseErr := strconv.ParseInt(t.ID, 10, 64)
+			if parseErr == nil && taskID > 0 {
+				ctx, cancel := context.WithTimeout(s.ctx, runnerIntegrityStoreTimeout)
+				pending, queryErr := m.PG().TaskRunnerIntegrityReleasePending(ctx, taskID)
+				cancel()
+				if queryErr != nil {
+					log.Printf("[runner] task %s 读取未确认完整性回收状态失败: %v", t.ID, queryErr)
+					pending = true
+				}
+				if pending {
+					s.engine.pendingIntegrityPause.Store(t.ID, true)
+					s.engine.Pause(t.ID, agent.AbortHoneypotDetected)
+					if !lifecycle.Paused {
+						if err := m.ApplyTaskPause(t.ID); err != nil {
+							log.Printf("[runner] task %s 无法持久化完整性暂停: %v", t.ID, err)
+						} else {
+							lifecycle = t.lifecycleSnapshot()
+						}
+					}
+				}
+			} else {
+				log.Printf("[runner] task %s 完整性回收检查失败: 无效任务 ID", t.ID)
+				s.engine.pendingIntegrityPause.Store(t.ID, true)
+				s.engine.Pause(t.ID, agent.AbortHoneypotDetected)
 			}
 		}
 		if lifecycle.Paused {

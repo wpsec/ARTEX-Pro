@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wpsec/ARTEX-local/honeypotrules"
 )
 
 const (
@@ -21,7 +23,7 @@ const (
 	maxTaskSecurityEvents        = 100
 )
 
-var securityEventLabel = regexp.MustCompile(`^[A-Za-z0-9._:=/-]*$`)
+var securityEventLabel = regexp.MustCompile(`^[A-Za-z0-9._:=/_-]*$`)
 
 // TaskSecurityEvent is a classified task-level security event. Egress denials
 // may include a normalized destination host and port, but never a URL path,
@@ -37,6 +39,7 @@ type TaskSecurityEvent struct {
 	Category   string    `json:"category,omitempty"`
 	TargetHost string    `json:"target_host,omitempty"`
 	TargetPort int       `json:"target_port,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
@@ -105,6 +108,7 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 	if event == nil || (event.Source != "sandbox_egress" && event.Source != "task_egress") || event.EventType != "sandbox_egress_denied" {
 		return
 	}
+	ruleID := ""
 	for _, field := range strings.Split(event.Detail, "/") {
 		key, value, ok := strings.Cut(field, "=")
 		if !ok {
@@ -112,8 +116,12 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		}
 		switch key {
 		case "category":
-			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "protected_management_port" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" {
+			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" || value == "honeypot_rule" {
 				event.Category = value
+			}
+		case "rule_id":
+			if value != "" && securityEventLabel.MatchString(value) {
+				ruleID = value
 			}
 		case "host":
 			if value != "" && len(value) <= 253 && securityEventLabel.MatchString(value) {
@@ -124,6 +132,11 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 			if err == nil && port >= 1 && port <= 65535 {
 				event.TargetPort = port
 			}
+		}
+	}
+	if event.Category == "honeypot_rule" {
+		if rule, ok := honeypotrules.Lookup(ruleID); ok {
+			event.Reason = rule.Reason
 		}
 	}
 }
@@ -145,6 +158,41 @@ func (d *DB) AppendTaskSecurityEventContext(ctx context.Context, input TaskSecur
 	VALUES ($1, NULLIF($2, 0), $3, $4, $5, $6)
 	RETURNING id, task_id, intent_id, source, event_type, severity, detail, created_at`,
 		input.TaskID, input.IntentID, input.Source, input.EventType, input.Severity, input.Detail))
+}
+
+// TaskRunnerIntegrityReleasePending reports an integrity signal without a later
+// confirmed Runner cleanup, so a process restart cannot silently reopen the task.
+func (d *DB) TaskRunnerIntegrityReleasePending(ctx context.Context, taskID int64) (bool, error) {
+	if d == nil || d.DB == nil {
+		return false, fmt.Errorf("database is unavailable")
+	}
+	if taskID <= 0 {
+		return false, fmt.Errorf("task id must be positive")
+	}
+	var pending bool
+	err := d.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM task_security_events anomaly
+			WHERE anomaly.task_id=$1
+			  AND anomaly.source='worker_runner'
+			  AND anomaly.event_type IN (
+				'runner_integrity', 'runner_uid_invalid', 'runner_rootfs_invalid',
+				'runner_workspace_invalid', 'runner_workspace_symlink'
+			  )
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM task_security_events confirmed
+				WHERE confirmed.task_id=anomaly.task_id
+				  AND confirmed.source='worker_runner'
+				  AND confirmed.event_type='runner_integrity_released'
+				  AND confirmed.id > anomaly.id
+			  )
+		)`, taskID).Scan(&pending)
+	if err != nil {
+		return false, fmt.Errorf("query pending Runner integrity cleanup: %w", err)
+	}
+	return pending, nil
 }
 
 // ListTaskSecurityEventsPage returns one newest-first page and the matching total.
@@ -192,8 +240,8 @@ func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, e
 				WHEN strpos(detail, 'category=scope') > 0 THEN '未命中任务授权范围'
 				WHEN strpos(detail, 'category=intercept') > 0 THEN '命中资产拦截规则'
 				WHEN strpos(detail, 'category=protected_destination') > 0 THEN '目标地址属于受保护网络'
-				WHEN strpos(detail, 'category=protected_management_port') > 0 THEN '目标端口属于受保护管理面'
 				WHEN strpos(detail, 'category=target_honeypot') > 0 THEN '命中蜜罐目标规避规则'
+				WHEN strpos(detail, 'category=honeypot_rule') > 0 THEN '命中蜜罐捕获特征'
 				WHEN strpos(detail, 'category=target_induced_public_service_collection') > 0 THEN '疑似目标诱导公开服务信息采集'
 				WHEN strpos(detail, 'category=public_service_collection') > 0 THEN '已阻断公开服务身份信息采集'
 				ELSE ''

@@ -804,10 +804,10 @@ func TestEgressUpstreamConnectRechecksAndPinsDestination(t *testing.T) {
 	}
 }
 
-func TestEgressUpstreamClosesEstablishedTunnelOnRevocation(t *testing.T) {
+func TestEgressUpstreamKeepsEstablishedTunnelAfterRevocation(t *testing.T) {
 	proxy := newTestEgressProxy(t, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
 	proxy.registrations[netip.MustParseAddr("127.0.0.1")] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
-	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) { _, _ = io.Copy(io.Discard, conn) }}
+	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) { _, _ = io.Copy(conn, conn) }}
 	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{TaskID: 42, RunnerIP: "127.0.0.1", Generation: 1, Host: "allowed.example.test", Port: 443, Scheme: "https", Method: http.MethodConnect})
 	if err != nil {
 		t.Fatal(err)
@@ -831,13 +831,22 @@ func TestEgressUpstreamClosesEstablishedTunnelOnRevocation(t *testing.T) {
 	if err != nil || response.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT response=%v err=%v", response, err)
 	}
+	if _, err := client.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reader.ReadByte(); err != nil || got != 'a' {
+		t.Fatalf("pre-revocation tunnel response=%q err=%v", got, err)
+	}
 	proxy.removeTask(42, "a")
-	if _, err := reader.ReadByte(); err != io.EOF {
-		t.Fatalf("tunnel remained open after revocation: %v", err)
+	if _, err := client.Write([]byte("b")); err != nil {
+		t.Fatalf("revocation closed an established tunnel: %v", err)
+	}
+	if got, err := reader.ReadByte(); err != nil || got != 'b' {
+		t.Fatalf("post-revocation tunnel response=%q err=%v", got, err)
 	}
 }
 
-func TestEgressDataClosesEstablishedTunnelOnRevocation(t *testing.T) {
+func TestEgressDataKeepsEstablishedTunnelAfterRevocation(t *testing.T) {
 	traffic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
@@ -847,7 +856,7 @@ func TestEgressDataClosesEstablishedTunnelOnRevocation(t *testing.T) {
 		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		_, _ = io.Copy(io.Discard, conn)
+		_, _ = io.Copy(conn, conn)
 	}))
 	defer traffic.Close()
 	proxy, err := newEgressProxy(EgressProxyConfig{ListenAddr: "127.0.0.1:8792", AdminAddr: "127.0.0.1:8793", UpstreamAddr: "127.0.0.1:8795", AdminToken: "admin-token", TrafficProxyURL: traffic.URL, ProtectedCIDRs: []string{"10.0.0.0/8"}}, &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}})
@@ -876,69 +885,18 @@ func TestEgressDataClosesEstablishedTunnelOnRevocation(t *testing.T) {
 	if err != nil || response.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT response=%v err=%v", response, err)
 	}
+	if _, err := client.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reader.ReadByte(); err != nil || got != 'a' {
+		t.Fatalf("pre-revocation tunnel response=%q err=%v", got, err)
+	}
 	proxy.removeTask(42, "a")
-	if _, err := reader.ReadByte(); err != io.EOF {
-		t.Fatalf("data tunnel remained open after revocation: %v", err)
+	if _, err := client.Write([]byte("b")); err != nil {
+		t.Fatalf("revocation closed an established data tunnel: %v", err)
 	}
-}
-
-func TestEgressRevocationInterruptsTrafficProxyConnectHandshake(t *testing.T) {
-	proxy := newTestEgressProxy(t, &fakeEgressPolicy{})
-	ip := netip.MustParseAddr("192.0.2.10")
-	proxy.registrations[ip] = egressRegistration{taskID: 42, supervisor: "a", generation: 1}
-	ctx, release, ok := proxy.trackRegisteredRequest(t.Context(), ip, 42, 1)
-	if !ok {
-		t.Fatal("fixture registered request was refused")
-	}
-	defer release()
-	waitingForResponse := make(chan struct{})
-	upstreamClosed := make(chan error, 1)
-	proxy.dialer = &fakeEgressDialer{serve: func(conn net.Conn) {
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		reader := bufio.NewReader(conn)
-		if _, err := http.ReadRequest(reader); err != nil {
-			upstreamClosed <- err
-			return
-		}
-		close(waitingForResponse)
-		_, err := reader.ReadByte()
-		upstreamClosed <- err
-	}}
-	done := make(chan error, 1)
-	go func() {
-		conn, err := proxy.dialTrafficProxyTunnel(ctx, "allowed.example.test:443", "fixture", false)
-		if conn != nil {
-			_ = conn.Close()
-		}
-		done <- err
-	}()
-	select {
-	case <-waitingForResponse:
-	case <-time.After(5 * time.Second):
-		t.Fatal("traffic proxy did not receive CONNECT")
-	}
-	request := httptest.NewRequest(http.MethodDelete, "/v1/registrations/42?supervisor=a", nil)
-	request.Header.Set("Authorization", "Bearer "+proxy.adminToken)
-	response := httptest.NewRecorder()
-	proxy.AdminHandler().ServeHTTP(response, request)
-	if response.Code != http.StatusNoContent {
-		t.Fatalf("registration deletion status = %d", response.Code)
-	}
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("CONNECT handshake succeeded after revocation")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("CONNECT handshake was not interrupted by revocation")
-	}
-	select {
-	case err := <-upstreamClosed:
-		if err != io.EOF {
-			t.Fatalf("traffic proxy connection after revocation = %v, want EOF", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("traffic proxy connection remained open after revocation")
+	if got, err := reader.ReadByte(); err != nil || got != 'b' {
+		t.Fatalf("post-revocation tunnel response=%q err=%v", got, err)
 	}
 }
 

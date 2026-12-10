@@ -52,15 +52,3 @@ func TestPopulateTaskEgressEventFieldsForTargetInducedCollection(t *testing.T) {
 		t.Fatalf("parsed task egress event = %+v", event)
 	}
 }
-
-func TestPopulateSandboxManagementDenialFields(t *testing.T) {
-	event := &TaskSecurityEvent{
-		Source:    "sandbox_egress",
-		EventType: "sandbox_egress_denied",
-		Detail:    "category=protected_management_port/host=fixture.example.test/port=22",
-	}
-	populateSandboxEgressEventFields(event)
-	if event.Category != "protected_management_port" || event.TargetPort != 22 {
-		t.Fatalf("parsed sandbox management denial = %+v", event)
-	}
-}

@@ -55,11 +55,11 @@ scripts/deploy.sh
 
 该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。四者位于固定控制网络：Supervisor 仅负责创建和回收任务 Runner，egress 是 Runner 唯一的目标访问出口；每个 Runner 另外使用独立内部网络，不能直接访问控制面。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
 
-隔离任务的出口授权使用任务资产允许规则中的「URL(全等)」，按 `协议://主机:端口` 配置，每项只授权一个服务端点。地址使用规范的小写主机名或 IP，显式填写端口，IPv6 地址用方括号。通配规则、整段地址或单个主机规则不能授予沙箱连接。沙箱拒绝 SSH 的标准管理端口 22，已暂停、排队中或已结束的任务无法建立新连接。部署时仍应将所有宿主管理接口与靶场网络隔离。
-
-手动暂停隔离任务会先停止执行，再由 Supervisor 断开该任务的沙箱出口并释放 Runner。Runner 完整性异常也会触发暂停和释放。释放成功后，任务详情显示「执行环境已释放」。如果释放未确认，任务保持暂停。用户在任务详情点「继续」时，系统会先重新确认释放结果。重跑意图和修改运行窗口会保留隔离任务已有的暂停状态。
+沙箱部署使用控制网络的固定地址解析内部服务名，原有 mTLS 继续校验服务身份。Docker 恢复后，常驻容器按重启策略启动，Supervisor 清理遗留 Runner 并重新检查依赖。创建隔离任务时，控制面会为临时连接故障或 Supervisor 尚未就绪等待最多 30 秒。只有就绪检查通过才会创建任务。Docker 停机期间沙箱无法执行，已经中断的 Runner 命令需要按任务状态处理。
 
 如果页面提示沙箱未就绪，在安装目录执行 `bash scripts/deploy.sh doctor` 查看容器状态和 mTLS 就绪结果。诊断只查询现有服务，失败时返回非零退出码。已使用本地开发镜像覆盖配置的部署，诊断时加 `--local`。
+
+确认任务已结束或暂停后，执行 `bash scripts/deploy.sh recover` 恢复服务。脚本发现沙箱已就绪时直接退出。需要恢复时，脚本会检查活动 Runner，启动 PostgreSQL 并沿用现有容器和数据卷，再按当前配置重建三个沙箱相关服务。证书已过期时，管理员需先更新证书，再执行恢复。使用本地开发镜像部署沙箱时，恢复命令加 `--local`。
 
 本地直接运行后端时，需通过 `ARTEX_PG_DSN` 或 `config.json` 指向隔离数据库；不要将数据库凭据、LLM Key 或 Token 写入源码和文档。
 
@@ -117,7 +117,38 @@ git diff --check
 
 ARTEX-Pro 由 Go 控制面、Next.js 前端、PostgreSQL、Sandbox Supervisor 与受控 egress 组成。Planner/Worker 围绕资产图和探索图推进任务，流量记录、范围规则和拦截审批共同约束执行。蜜罐识别与规避启用后，Supervisor 为任务创建非 root、只读根文件系统的独立 Runner；Runner 的命令、文件和目标访问经受限能力协议与 egress 策略处理。明确的高置信度目标侧蜜罐线索会立即规避关联资产并停止相关工作，中低置信度线索只上报操作员复核，不会尝试反制或绕过目标防护。
 
-开发记录按用途存放：
+沙箱出口拦截内网和受保护地址、已配置的任务拦截目标，以及命中蜜罐捕获规则的服务或 URL 特征。百度、YY、微博等普通公网服务不会仅因服务类别被拦。蜜罐命中记录会显示具体规则原因，并由已启用且筛选条件匹配的通知渠道投递。撤销出口登记会阻止新连接；已经建立的连接不会因此被主动断开。
+
+### 沙箱部署架构
+
+```mermaid
+flowchart LR
+  subgraph control["控制网络 · 四个常驻容器"]
+    artex["ARTEX 控制面与流量记录"]
+    pg["PostgreSQL"]
+    supervisor["Sandbox Supervisor"]
+    egress["Sandbox egress"]
+  end
+
+  subgraph task["任务专用内部网桥 · 每任务一张"]
+    runner["Worker Runner · 按需启动"]
+  end
+
+  docker["Docker Engine"]
+  artex -->|"任务与审计记录"| pg
+  artex -->|"mTLS · 短期能力票据"| supervisor
+  supervisor -->|"唯一挂载 Docker socket"| docker
+  docker -.->|"创建与回收"| runner
+  supervisor -->|"Runner 协议"| runner
+  runner -->|"唯一网络出口"| egress
+  egress -->|"策略校验与流量记录"| artex
+```
+
+启用「沙箱隔离与蜜罐捕获对抗」的任务在需要执行时最多创建一个 Runner。Supervisor 和 egress 接入该任务的内部网桥，ARTEX 和 PostgreSQL 留在控制网络。
+
+在任务总览中，点击全任务端点统计可筛选对应记录，再点一次取消。展开「核验与任务 Token 用量」可按用途查看输入、输出、缓存读和缓存写。
+
+### 开发文档
 
 | 目录 | 内容 |
 | --- | --- |

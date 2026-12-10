@@ -87,6 +87,9 @@ type DedicatedWorkerRunnerHealthChecker interface {
 	CheckDedicatedRunner(context.Context) error
 }
 
+// ErrDedicatedRunnerNotReady marks a Supervisor that is still restoring its Docker dependencies.
+var ErrDedicatedRunnerNotReady = errors.New("runner deployment is not ready")
+
 // DedicatedWorkerRunnerMetrics is available only from the disposable-container
 // Supervisor. It carries classified lifecycle data, never task payloads.
 type DedicatedWorkerRunnerMetrics interface {
@@ -309,8 +312,14 @@ func (r *RemoteWorkerCommandRunner) CheckDedicatedRunner(ctx context.Context) er
 	if !health.SandboxSupervisor {
 		return fmt.Errorf("runner endpoint is not a Sandbox Supervisor")
 	}
-	if !health.Ready || !health.NonRootRequired || !health.ReadOnlyRootRequired || !health.RootFilesystemReadOnly || !health.WorkspaceReady {
-		return fmt.Errorf("runner deployment is not ready")
+	if !health.NonRootRequired || !health.ReadOnlyRootRequired || !health.RootFilesystemReadOnly {
+		return fmt.Errorf("runner deployment does not satisfy isolation requirements")
+	}
+	if !health.Ready {
+		return ErrDedicatedRunnerNotReady
+	}
+	if !health.WorkspaceReady {
+		return fmt.Errorf("runner workspace is not ready")
 	}
 	return nil
 }

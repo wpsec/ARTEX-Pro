@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"log"
@@ -10,15 +11,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/honeypotrules"
+	"github.com/wpsec/ARTEX-local/notify"
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
 
-const (
-	maxSandboxEgressPolicyRequestBytes = 4 << 10
-	sandboxSSHManagementPort           = 22
-)
+const maxSandboxEgressPolicyRequestBytes = 4 << 10
 
 func sandboxEgressPolicyRoute(path string) bool {
 	switch path {
@@ -76,9 +77,9 @@ func (s *Server) sandboxEgressPolicyHealth(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]bool{"ready": true})
 }
 
-// authorizeSandboxEgress keeps the execution boundary from following an
-// untrusted target into known public identity-collection services. The egress
-// check also protects the management port and enforces exact grants for isolated tasks.
+// authorizeSandboxEgress applies endpoint avoidance and configured asset rules.
+// Task scope is handled before execution; this connection-level check must not
+// second-guess normal probing, port discovery, or toolchain behavior.
 func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) {
 	if !s.sandboxEgressAuthorized(r) {
 		writeErr(w, http.StatusUnauthorized, "未授权")
@@ -101,15 +102,8 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	}
 	request.Host = host
 	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
-	if !taskFound || task == nil || (s.engine != nil && s.engine.IsPaused(task.ID)) {
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在、已暂停或不再运行"})
-		return
-	}
-	if reason, category := sandboxTaskEgressDenial(task.lifecycleSnapshot(), request.Port); reason != "" {
-		if category != "" {
-			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, category, request.Host, request.Port)
-		}
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: reason})
+	if !taskFound || task == nil || db.IsTaskStopState(task.lifecycleSnapshot().Status) {
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在或已结束"})
 		return
 	}
 	if task.AntiHoneypotEnabled {
@@ -119,20 +113,8 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if avoided {
-			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_honeypot", request.Host, request.Port)
+			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_honeypot", "", request.Host, request.Port)
 			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "该服务端点已自动规避，停止对此端点的请求并转向其他授权目标"})
-			return
-		}
-	}
-	if db.PublicServiceCollectionDestination(request.Host) {
-		explicitTarget, _, err := s.m.Assets().TaskExecutionTargetMatch(r.Context(), request.TaskID, request.Host)
-		if err != nil {
-			writeErr(w, http.StatusServiceUnavailable, "任务目标匹配失败")
-			return
-		}
-		if !explicitTarget {
-			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_induced_public_service_collection", request.Host, request.Port)
-			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "疑似目标诱导的公开服务信息采集已阻断；原目标和其他测试继续执行"})
 			return
 		}
 	}
@@ -146,11 +128,6 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, "任务拦截规则读取失败")
 		return
 	}
-	if task.AntiHoneypotEnabled && !sandboxHasExactEgressGrant(taskAllow, request) {
-		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "scope", request.Host, request.Port)
-		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "沙箱缺少该协议、主机和端口的明确授权"})
-		return
-	}
 	blockRules := append(globalBlock, taskBlock...)
 	var domains, ips []string
 	addEndpoint := func(host string) {
@@ -162,7 +139,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	}
 	addEndpoint(request.Host)
 	if decision := sandboxEgressAssetGate(blockRules, taskAllow, domains, ips, nil, request); !decision.Allowed {
-		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "intercept", request.Host, request.Port)
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "intercept", "", request.Host, request.Port)
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
 		return
 	}
@@ -170,27 +147,6 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		Allowed:        true,
 		DetectHoneypot: task.AntiHoneypotEnabled,
 	})
-}
-
-func sandboxTaskEgressDenial(lifecycle taskLifecycleState, port int) (reason, category string) {
-	if lifecycle.Paused || lifecycle.Queued || db.IsTaskStopState(lifecycle.Status) || isTerminalStatus(lifecycle.Status) {
-		return "任务不存在、已暂停或不再运行", ""
-	}
-	if port == sandboxSSHManagementPort {
-		return "沙箱禁止连接宿主管理端口", "protected_management_port"
-	}
-	return "", ""
-}
-
-func sandboxHasExactEgressGrant(allow []db.AssetInterceptRule, request sandbox.EgressPolicyRequest) bool {
-	authority := request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port))
-	// A host-wide rule has no service boundary and cannot grant a Runner socket.
-	for _, rule := range allow {
-		if rule.Enabled && rule.Kind == "exact_url" && strings.TrimSpace(rule.Pattern) == authority {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Request) {
@@ -279,7 +235,7 @@ func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Requ
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxSandboxEgressPolicyRequestBytes)
 	var report sandbox.EgressDenyReport
-	if err := decode(r, &report); err != nil || report.TaskID <= 0 || report.Category != "protected_destination" {
+	if err := decode(r, &report); err != nil || report.TaskID <= 0 || report.IntentID < 0 || !validSandboxEgressDenyReport(report) {
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
 		return
 	}
@@ -294,8 +250,39 @@ func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	s.writeSandboxEgressDenied(report.TaskID, 0, report.Category, report.Host, report.Port)
+	audited := s.writeSandboxEgressDenied(report.TaskID, report.IntentID, report.Category, report.RuleID, report.Host, report.Port)
+	if audited && report.Category == "honeypot_rule" {
+		rule, _ := honeypotrules.Lookup(report.RuleID)
+		endpoint := net.JoinHostPort(report.Host, strconv.Itoa(report.Port))
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if _, err := s.m.PG().AddNotificationEvent(ctx, notify.EventTaskHoneypotDetected, 0, notify.Snapshot{
+			Kind:      notify.EventTaskHoneypotDetected,
+			TaskID:    report.TaskID,
+			Name:      "已识别蜜罐捕获特征并规避",
+			VulnClass: "目标蜜罐规避",
+			Severity:  "critical",
+			Summary:   "原因：" + rule.Reason + "；已阻止访问服务 " + endpoint + "。",
+		}); err != nil {
+			log.Printf("[sandbox-egress] task %d 登记蜜罐通知失败: %v", report.TaskID, err)
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func validSandboxEgressDenyReport(report sandbox.EgressDenyReport) bool {
+	switch report.Category {
+	case "protected_destination":
+		return report.RuleID == ""
+	case "honeypot_rule":
+		if report.Host == "" || report.Port < 1 || report.Port > 65535 {
+			return false
+		}
+		_, ok := honeypotrules.Lookup(report.RuleID)
+		return ok
+	default:
+		return false
+	}
 }
 
 func (s *Server) sandboxEgressAuthorized(r *http.Request) bool {
@@ -328,11 +315,17 @@ func normalizeSandboxEgressHost(value string) (string, error) {
 	return domain, nil
 }
 
-func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, host string, port int) {
+func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, ruleID, host string, port int) bool {
 	if taskID <= 0 || s == nil || s.m == nil || s.m.PG() == nil {
-		return
+		return false
 	}
 	detail := "category=" + category
+	if category == "honeypot_rule" {
+		if _, ok := honeypotrules.Lookup(ruleID); !ok {
+			return false
+		}
+		detail += "/rule_id=" + ruleID
+	}
 	if normalized, err := normalizeSandboxEgressHost(host); err == nil && normalized == host && len(host) <= 253 && port >= 1 && port <= 65535 {
 		detail += "/host=" + host + "/port=" + strconv.Itoa(port)
 	}
@@ -341,7 +334,9 @@ func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, host
 	}); err != nil {
 		// A denial remains fail-closed even if the audit datastore is temporarily unavailable.
 		log.Printf("[sandbox-egress] task %d 写入拒绝审计事件失败: %v", taskID, err)
+		return false
 	}
+	return true
 }
 
 // A TCP or TLS tunnel has no path. Reject it when an exact URL block shares its

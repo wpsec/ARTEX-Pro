@@ -3,10 +3,11 @@ package server
 import (
 	"context"
 	"errors"
-	"strconv"
+	"fmt"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/runner"
 )
 
@@ -56,20 +57,23 @@ func (s *Server) closeTaskRunner(ctx context.Context, taskID int64, cause string
 	return nil
 }
 
-// releasePausedTaskRunner deliberately requires a closer before reporting a
-// release; the best-effort close used by terminal task cleanup can omit one.
-func (s *Server) releasePausedTaskRunner(id string) error {
-	taskID, err := strconv.ParseInt(id, 10, 64)
-	if err != nil || taskID <= 0 {
-		return errors.New("任务标识无效")
+func (s *Server) confirmIntegrityRunnerRelease(taskID int64) error {
+	if s == nil || s.m == nil || s.m.PG() == nil || s.engine == nil || s.engine.runnerTaskClose == nil {
+		return errors.New("Sandbox Supervisor 无法确认完整性告警后的 Runner 回收")
 	}
-	_, hasReasonedCloser := s.workerCommandRunner.(agent.TaskCommandCloserWithCause)
-	_, hasCloser := s.workerCommandRunner.(agent.TaskCommandCloser)
-	if !hasReasonedCloser && !hasCloser {
-		return errors.New("Sandbox Supervisor 无法释放任务执行环境")
+	ctx, cancel := context.WithTimeout(context.Background(), taskRunnerCloseTimeout)
+	defer cancel()
+	if err := s.engine.runnerTaskClose(taskID, runner.TaskDestructionCauseHoneypotDetected); err != nil {
+		return fmt.Errorf("回收完整性异常的 Runner 失败: %w", err)
 	}
-	if err := s.closeTaskRunner(context.Background(), taskID, runner.TaskDestructionCausePaused); err != nil {
+	if err := s.m.PG().SetTaskSandboxRunnerReleasedContext(ctx, taskID, true); err != nil {
 		return err
 	}
-	return s.m.PG().SetTaskSandboxRunnerReleased(taskID, true)
+	if _, err := s.m.PG().AppendTaskSecurityEventContext(ctx, db.TaskSecurityEventInput{
+		TaskID: taskID, Source: "worker_runner", EventType: "runner_integrity_released",
+		Severity: "info", Detail: "classification=runner_cleanup_confirmed",
+	}); err != nil {
+		return fmt.Errorf("记录 Runner 完整性回收确认失败: %w", err)
+	}
+	return nil
 }

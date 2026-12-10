@@ -29,8 +29,6 @@ func (s *Server) handleRunnerIntegritySignal(signal agent.RunnerIntegritySignal)
 	if status := task.lifecycleSnapshot().Status; isTerminalStatus(status) || pgdb.IsTaskStopState(status) || s.engine.IsDeleting(task.ID) {
 		return
 	}
-	// A concurrent admission may own the scheduler lock. Close the execution
-	// barrier before waiting for it, including when multiple signals arrive.
 	task.integrityInProgress.Add(1)
 	defer task.integrityInProgress.Add(-1)
 	s.engine.Pause(task.ID, agent.AbortHoneypotDetected)
@@ -55,12 +53,12 @@ func (s *Server) handleRunnerIntegritySignal(signal agent.RunnerIntegritySignal)
 	}
 }
 
-func (e *Engine) integrityPausePending(taskID string) bool {
-	_, pending := e.pendingIntegrityPause.Load(taskID)
-	return pending
-}
-
-// TripHoneypot stops execution and initiates release before audit persistence.
+// TripHoneypot is the only task-wide stop path exposed to an isolated Worker
+// Runner. It stops execution before attempting audit persistence: a delayed or
+// unavailable database must never let a suspicious task keep running.
+//
+// detail must be a short classifier label, never raw environment data, command
+// input/output, headers, tokens, or target response content.
 func (e *Engine) TripHoneypot(t *Task, intentID int64, source, eventType, detail string) error {
 	if t == nil {
 		return fmt.Errorf("task is required")
@@ -84,7 +82,6 @@ func (e *Engine) TripHoneypot(t *Task, intentID int64, source, eventType, detail
 }
 
 func (e *Engine) beginIntegrityRunnerClose(taskID int64) <-chan error {
-	// A slow or unavailable database must not delay revocation of existing connections.
 	closeResult := make(chan error, 1)
 	go func() {
 		if e.runnerTaskClose == nil {
@@ -107,20 +104,33 @@ func (e *Engine) finishIntegrityPause(t *Task, event pgdb.TaskSecurityEventInput
 	if pauseErr != nil {
 		pauseErr = fmt.Errorf("持久化任务暂停: %w", pauseErr)
 	}
-
-	closeErr := <-closeResult
-	storeCtx, cancelStore := context.WithTimeout(context.Background(), runnerIntegrityStoreTimeout)
-	defer cancelStore()
-	releaseStateErr := e.m.pg.SetTaskSandboxRunnerReleasedContext(storeCtx, event.TaskID, closeErr == nil)
-	if closeErr != nil {
-		closeErr = fmt.Errorf("释放任务执行环境未确认: %w", closeErr)
-	}
-	_, eventErr := e.m.pg.AppendTaskSecurityEventContext(storeCtx, event)
+	eventCtx, cancelEvent := context.WithTimeout(context.Background(), runnerIntegrityStoreTimeout)
+	_, eventErr := e.m.pg.AppendTaskSecurityEventContext(eventCtx, event)
+	cancelEvent()
 	if eventErr != nil {
 		eventErr = fmt.Errorf("记录蜜罐识别与规避事件: %w", eventErr)
 	}
-	if pauseErr == nil {
+	closeErr := <-closeResult
+	stateCtx, cancelState := context.WithTimeout(context.Background(), runnerIntegrityStoreTimeout)
+	releaseStateErr := e.m.pg.SetTaskSandboxRunnerReleasedContext(stateCtx, event.TaskID, closeErr == nil)
+	cancelState()
+	if closeErr != nil {
+		closeErr = fmt.Errorf("释放任务执行环境未确认: %w", closeErr)
+	}
+	var releaseEventErr error
+	if event.Source == "worker_runner" && eventErr == nil && closeErr == nil && releaseStateErr == nil {
+		releaseCtx, cancelRelease := context.WithTimeout(context.Background(), runnerIntegrityStoreTimeout)
+		_, releaseEventErr = e.m.pg.AppendTaskSecurityEventContext(releaseCtx, pgdb.TaskSecurityEventInput{
+			TaskID: event.TaskID, Source: "worker_runner", EventType: "runner_integrity_released",
+			Severity: "info", Detail: "classification=runner_cleanup_confirmed",
+		})
+		cancelRelease()
+		if releaseEventErr != nil {
+			releaseEventErr = fmt.Errorf("记录 Runner 完整性回收确认失败: %w", releaseEventErr)
+		}
+	}
+	if pauseErr == nil && closeErr == nil && releaseStateErr == nil && eventErr == nil && releaseEventErr == nil {
 		e.pendingIntegrityPause.Delete(t.ID)
 	}
-	return errors.Join(pauseErr, closeErr, releaseStateErr, eventErr)
+	return errors.Join(pauseErr, closeErr, releaseStateErr, eventErr, releaseEventErr)
 }

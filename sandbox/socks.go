@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/wpsec/ARTEX-local/honeypotrules"
 )
 
 // serveSOCKS keeps non-HTTP TCP tools behind the same task authorization as HTTP.
@@ -65,6 +67,11 @@ func (p *EgressProxy) handleSOCKS(ctx context.Context, client net.Conn) {
 		_ = writeSOCKSReply(client, 2)
 		return
 	}
+	if rule, matched := honeypotrules.MatchHost(host); matched {
+		p.reportHardDeny(registration.taskID, 0, "honeypot_rule", rule.ID, host, port)
+		_ = writeSOCKSReply(client, 2)
+		return
+	}
 	dialCtx, stopDial := context.WithTimeout(ctx, 10*time.Second)
 	upstream, err := p.dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(address.String(), strconv.Itoa(port)))
 	stopDial()
@@ -75,6 +82,10 @@ func (p *EgressProxy) handleSOCKS(ctx context.Context, client net.Conn) {
 	defer upstream.Close()
 	stopUpstream := context.AfterFunc(ctx, func() { _ = upstream.Close() })
 	defer stopUpstream()
+	if !p.markSOCKSEstablished(client, registration) {
+		_ = writeSOCKSReply(client, 5)
+		return
+	}
 	if err := writeSOCKSReply(client, 0); err != nil {
 		return
 	}
@@ -175,6 +186,7 @@ func writeSOCKSReply(conn net.Conn, status byte) error {
 type socksConnection struct {
 	registration egressRegistration
 	cancel       context.CancelFunc
+	established  bool
 }
 
 func (p *EgressProxy) trackSOCKS(conn net.Conn, expected egressRegistration, cancel context.CancelFunc) bool {
@@ -193,6 +205,27 @@ func (p *EgressProxy) trackSOCKS(conn net.Conn, expected egressRegistration, can
 		return false
 	}
 	p.socksConnections[conn] = socksConnection{registration: registration, cancel: cancel}
+	return true
+}
+
+func (p *EgressProxy) markSOCKSEstablished(conn net.Conn, expected egressRegistration) bool {
+	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	connection, active := p.socksConnections[conn]
+	registration, registered := p.registrations[ip.Unmap()]
+	if !active || !registered || connection.registration != expected || registration != expected {
+		return false
+	}
+	connection.established = true
+	p.socksConnections[conn] = connection
 	return true
 }
 

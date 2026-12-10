@@ -144,8 +144,28 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if db.IsTaskStopState(lifecycle.Status) {
 		return false, fmt.Errorf("任务正在停止或已停止")
 	}
-	if t.integrityInProgress.Load() > 0 || s.engine.integrityPausePending(t.ID) {
+	if t.integrityInProgress.Load() > 0 {
 		return false, fmt.Errorf("安全事件导致的暂停尚未保存，请重试暂停后再继续")
+	}
+	pendingIntegrityRelease := s.engine.integrityPausePending(t.ID)
+	if pendingIntegrityRelease && !requirePaused {
+		return false, fmt.Errorf("安全事件导致的 Runner 回收尚未确认，请先使用任务的继续操作")
+	}
+	if t.AntiHoneypotEnabled && lifecycle.Paused {
+		taskID, err := strconv.ParseInt(t.ID, 10, 64)
+		if err != nil {
+			return false, fmt.Errorf("无效任务 ID: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), runnerIntegrityStoreTimeout)
+		persistedPending, queryErr := s.m.PG().TaskRunnerIntegrityReleasePending(ctx, taskID)
+		cancel()
+		if queryErr != nil {
+			return false, fmt.Errorf("读取 Runner 完整性回收状态失败: %w", queryErr)
+		}
+		pendingIntegrityRelease = pendingIntegrityRelease || persistedPending
+		if persistedPending && !requirePaused {
+			return false, fmt.Errorf("安全事件导致的 Runner 回收尚未确认，请先使用任务的继续操作")
+		}
 	}
 	if t.AntiHoneypotEnabled && lifecycle.Paused && !requirePaused {
 		return false, fmt.Errorf("隔离任务已暂停，请先使用任务的继续操作")
@@ -157,15 +177,18 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if !lifecycle.Paused {
 			return false, fmt.Errorf("仅已暂停的任务可以继续")
 		}
-		if t.AntiHoneypotEnabled {
-			// Confirm cleanup while admission is still locked and egress remains denied.
-			if err := s.releasePausedTaskRunner(t.ID); err != nil {
-				return false, fmt.Errorf("前一轮沙箱释放未确认，任务保持暂停: %w", err)
+		if pendingIntegrityRelease {
+			taskID, err := strconv.ParseInt(t.ID, 10, 64)
+			if err != nil {
+				return false, fmt.Errorf("无效任务 ID: %w", err)
 			}
+			if err := s.confirmIntegrityRunnerRelease(taskID); err != nil {
+				return false, fmt.Errorf("完整性事件后的 Runner 回收未确认，任务保持暂停: %w", err)
+			}
+			s.engine.pendingIntegrityPause.Delete(t.ID)
 		}
 		defer func() {
-			// A concurrent pause must not persist its release before this resume resets it.
-			if err != nil {
+			if err != nil || !t.AntiHoneypotEnabled {
 				return
 			}
 			taskID, parseErr := strconv.ParseInt(t.ID, 10, 64)

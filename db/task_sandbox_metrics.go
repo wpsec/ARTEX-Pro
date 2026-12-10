@@ -73,7 +73,7 @@ func normalizeTaskSandboxMetric(input TaskSandboxMetricInput) (TaskSandboxMetric
 
 func validTaskSandboxDestructionCause(cause string) bool {
 	switch cause {
-	case "task_closed", "task_deleted", "honeypot_detected", "task_timeout", "task_completed", "task_stopped_by_user", "task_paused", "task_scheduled_pause", "supervisor_shutdown":
+	case "task_closed", "task_deleted", "honeypot_detected", "task_timeout", "task_completed", "task_stopped_by_user", "task_scheduled_pause", "supervisor_shutdown":
 		return true
 	default:
 		return false

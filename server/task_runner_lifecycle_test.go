@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -82,87 +79,6 @@ func TestCloseTaskRunnerReturnsCleanupFailure(t *testing.T) {
 	s := &Server{workerCommandRunner: &taskRunnerLifecycleFake{err: want}}
 	if err := s.closeTaskRunner(context.Background(), 29, runner.TaskDestructionCauseStoppedByUser); !errors.Is(err, want) {
 		t.Fatalf("close error=%v, want %v", err, want)
-	}
-}
-
-func TestReleasePausedTaskRunnerRequiresSupervisor(t *testing.T) {
-	s := &Server{}
-	if err := s.releasePausedTaskRunner("29"); err == nil {
-		t.Fatal("pause cleanup must not be confirmed without a Sandbox Supervisor")
-	}
-}
-
-func TestIsolatedTaskPausePersistsWhenRunnerCleanupFails(t *testing.T) {
-	pg := openSandboxIntegrationDB(t)
-	stored, err := pg.CreateTaskWithOptions("pause fixture", "release isolated runner", db.TaskCreateOptions{
-		AntiHoneypotEnabled: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	task := taskFromPG(stored, pg.Exploration(stored.ExplorationID), nil)
-	m := &Manager{pg: pg, assets: pg.Assets(), tasks: map[string]*Task{task.ID: task}}
-	s := newAdmissionTestServer(m, nil)
-	unavailable := errors.New("fixture Supervisor unavailable")
-	fake := &taskRunnerLifecycleFake{err: unavailable}
-	s.workerCommandRunner = fake
-
-	assertPaused := func(wantReleased bool) {
-		t.Helper()
-		row, err := pg.GetTask(stored.ID)
-		if err != nil || row == nil || !row.Paused || !s.engine.IsPaused(task.ID) {
-			t.Fatalf("task pause was not persisted and enforced: stored=%+v err=%v", row, err)
-		}
-		released, err := pg.TaskSandboxRunnerReleased(stored.ID)
-		if err != nil || released != wantReleased {
-			t.Fatalf("Runner release flag=%t err=%v, want %t", released, err, wantReleased)
-		}
-	}
-
-	result, err := s.applyTaskControl(task, "pause")
-	if !errors.Is(err, unavailable) || !result.Paused || result.RunnerReleased {
-		t.Fatalf("pause on cleanup failure=%+v err=%v", result, err)
-	}
-	assertPaused(false)
-	if _, err := s.applyTaskControl(task, "resume"); !errors.Is(err, unavailable) {
-		t.Fatalf("resume on cleanup failure=%v, want %v", err, unavailable)
-	}
-	assertPaused(false)
-	if _, err := s.admitTask(task, "resume"); err == nil {
-		t.Fatal("ordinary admission must not clear an isolated task's pause")
-	}
-	if err := m.ApplyTaskAdmission(task.ID, stored.Status, stored.Status, false, "resume", false, false); err == nil {
-		t.Fatal("database admission must reject a stale request after an isolated task pauses")
-	}
-	now := time.Now().UTC()
-	const layout = "2006-01-02T15:04"
-	window := fmt.Sprintf(`{"revision":0,"window":{"start_at":"%s","pause_at":"%s","time_zone":"UTC"}}`,
-		now.Add(time.Hour).Format(layout), now.Add(2*time.Hour).Format(layout))
-	req := httptest.NewRequest(http.MethodPut, "/api/tasks/"+task.ID+"/run-window", strings.NewReader(window))
-	req.SetPathValue("id", task.ID)
-	response := httptest.NewRecorder()
-	s.updateTaskRunWindow(response, req)
-	if response.Code != http.StatusOK {
-		t.Fatalf("editing the run window of a paused task returned %d: %s", response.Code, response.Body)
-	}
-	assertPaused(false)
-
-	fake.err = nil
-	result, err = s.applyTaskControl(task, "pause")
-	if err != nil || !result.Paused || !result.RunnerReleased {
-		t.Fatalf("pause after Supervisor recovery=%+v err=%v", result, err)
-	}
-	assertPaused(true)
-	if fake.closedTaskID != stored.ID || fake.cause != runner.TaskDestructionCausePaused {
-		t.Fatalf("Runner close call=(%d,%q), want (%d,%q)", fake.closedTaskID, fake.cause, stored.ID, runner.TaskDestructionCausePaused)
-	}
-	result, err = s.applyTaskControl(task, "resume")
-	if err != nil || result.Status != "created" || task.lifecycleSnapshot().Paused {
-		t.Fatalf("resume after cleanup with a future run window=%+v err=%v", result, err)
-	}
-	released, err := pg.TaskSandboxRunnerReleased(stored.ID)
-	if err != nil || released {
-		t.Fatalf("Runner release flag after resume=%t err=%v, want false", released, err)
 	}
 }
 

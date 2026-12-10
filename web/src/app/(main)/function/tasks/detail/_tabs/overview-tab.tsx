@@ -165,6 +165,7 @@ const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
   protected_destination: "目标地址属于受保护网络",
   protected_management_port: "目标端口属于受保护管理面",
   target_honeypot: "命中蜜罐目标规避规则",
+  honeypot_rule: "命中蜜罐捕获特征",
   public_service_collection: "已阻断公开服务身份信息采集",
   target_induced_public_service_collection: "疑似目标诱导公开服务信息采集",
 };
@@ -195,7 +196,9 @@ function securityEventDetail(event: TaskSecurityEvent): string {
   } else {
     details.push("目标：历史事件未记录");
   }
-  if (event.category) {
+  if (event.reason?.trim()) {
+    details.push(`原因：${event.reason.trim()}`);
+  } else if (event.category) {
     details.push(`原因：${EGRESS_DENIAL_CATEGORY_LABELS[event.category] ?? event.category}`);
   }
   return details.join(" · ");

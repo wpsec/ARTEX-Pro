@@ -2,11 +2,10 @@ package db
 
 import "strings"
 
-// publicServiceCollectionAuthorities are third-party endpoints that are commonly
-// used by decoy pages to collect a visitor's network or identity signals. They
-// are not target honeypot fingerprints: the caller blocks only an unscoped
-// request to one of these authorities and must keep the originating target
-// available for the rest of the task.
+// publicServiceCollectionAuthorities are third-party endpoints commonly used by
+// decoy pages to collect visitor network or identity signals. Redirects to these
+// authorities can be recorded as behavioral honeypot evidence, but the list does
+// not block requests to them.
 var publicServiceCollectionAuthorities = []string{
 	"api.fpjs.io",
 	"api.ip.sb",

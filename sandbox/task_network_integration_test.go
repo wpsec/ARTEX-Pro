@@ -85,11 +85,11 @@ func TestTaskNetworkRealDockerIsolation(t *testing.T) {
 	}
 	serve := []string{"python", "-B", "-m", "http.server", "8000", "--directory", "/tmp"}
 	supervisor := start(seed, "supervisor", 0, serve...)
+	egress := start(seed, "egress", 0, serve...)
 	controlIP, err := netip.ParseAddr(run(ctx, "container", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", supervisor))
 	if err != nil {
 		t.Fatalf("invalid control network fixture address: %v", err)
 	}
-	egress := start(seed, "egress", 0, serve...)
 	manager, err := newTaskNetworkManager(docker, fakeEgressAdmin{}, instance, pool, supervisor, egress)
 	if err != nil {
 		t.Fatal(err)

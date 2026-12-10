@@ -1337,9 +1337,9 @@ func (m *Manager) applyTaskPause(ctx context.Context, id string, allowAlreadyPau
 	var mode string
 	err = m.pg.QueryRowContext(ctx, `UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL
-			WHERE id=$1 AND deleted_at IS NULL AND ($2 OR NOT paused)
+		WHERE id=$1 AND deleted_at IS NULL AND ($2 OR NOT paused)
 		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
-			RETURNING COALESCE(queue_mode,'')`, n, allowAlreadyPaused).Scan(&mode)
+		RETURNING COALESCE(queue_mode,'')`, n, allowAlreadyPaused).Scan(&mode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for pause", id)
 	}

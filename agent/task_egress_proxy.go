@@ -117,13 +117,6 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 			(normalizeServiceHost(host) != verifierEndpoint.Host || port != verifierEndpoint.Port || strings.ToLower(scheme) != verifierEndpoint.Scheme) {
 			return errors.New("honeypot verification is restricted to its exact service endpoint")
 		}
-		explicitTarget, _, err := assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, host)
-		if err != nil {
-			return errors.New("task authorization could not be checked")
-		}
-		if !explicitTarget && db.PublicServiceCollectionDestination(host) {
-			return errors.New("疑似目标诱导的公开服务信息采集已阻断；原目标和其他测试继续执行")
-		}
 		globalBlock, err := assets.ListAssetInterceptRules()
 		if err != nil {
 			return errors.New("asset interception rules could not be loaded")
@@ -153,13 +146,6 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 		host = normalizeServiceHost(host)
 		if host == "" || port < 1 || port > 65535 || (scheme != "http" && scheme != "https") {
 			return nil
-		}
-		if db.PublicServiceCollectionDestination(host) {
-			_, err := assets.AppendTaskSecurityEvent(db.TaskSecurityEventInput{
-				TaskID: taskID, Source: "task_egress", EventType: "sandbox_egress_denied", Severity: "warning",
-				Detail: "category=target_induced_public_service_collection/host=" + host + "/port=" + strconv.Itoa(port),
-			})
-			return err
 		}
 		reason := fmt.Sprintf("测试期间的请求被资产拦截规则或端点验证限制阻断，需人工复核。拦截原因：%s", denial.Error())
 		if len([]rune(reason)) > 1000 {

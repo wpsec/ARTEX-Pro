@@ -36,6 +36,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/honeypotrules"
 	"github.com/wpsec/ARTEX-local/runner"
 	_ "modernc.org/sqlite"
 )
@@ -183,6 +184,8 @@ type Traffic struct {
 	// sandboxHoneypotTokens ties intercepted Sandbox connections to their short-lived
 	// egress capability so detections can be reported without exposing target data.
 	sandboxHoneypotTokens sync.Map // client connection ID -> signed egress capability
+	// sandboxEgressRuleTokens authorizes fixed-rule denial reports for sandbox flows.
+	sandboxEgressRuleTokens sync.Map // client connection ID -> signed egress capability
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -508,15 +511,32 @@ func (s *sink) Requestheaders(flow *mproxy.Flow) {
 	if flow == nil || flow.Request == nil {
 		return
 	}
-	if flow.ConnContext != nil && flow.ConnContext.ClientConn != nil && strings.EqualFold(flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"), "enabled") {
+	if flow.ConnContext != nil && flow.ConnContext.ClientConn != nil {
+		connectionID := flow.ConnContext.ClientConn.Id.String()
 		if token, marked := trafficSandboxProxyToken(flow.Request.Header.Get("Proxy-Authorization")); marked && token != "" {
-			s.t.sandboxHoneypotTokens.Store(flow.ConnContext.ClientConn.Id.String(), token)
+			if strings.EqualFold(flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"), "enabled") {
+				s.t.sandboxHoneypotTokens.Store(connectionID, token)
+			}
+			if strings.EqualFold(flow.Request.Header.Get(honeypotrules.ProxyRuleBlockingHeader), "enabled") {
+				s.t.sandboxEgressRuleTokens.Store(connectionID, token)
+			}
 		}
 	}
 	flow.Request.Header = flow.Request.Header.Clone()
 	flow.Request.Header.Del("Proxy-Authorization")
 	flow.Request.Header.Del("Proxy-Connection")
 	flow.Request.Header.Del("X-Sandbox-Honeypot-Detection")
+	flow.Request.Header.Del(honeypotrules.ProxyRuleBlockingHeader)
+	if token := s.sandboxEgressRuleToken(flow); token != "" && flow.Request.URL != nil {
+		if rule, matched := honeypotrules.MatchURL(flow.Request.URL.String()); matched {
+			if err := s.t.reportSandboxEgressRuleDeny(token, rule.ID); err != nil {
+				log.Printf("[traffic] Sandbox honeypot rule denial report failed: %v", err)
+			}
+			header := make(http.Header)
+			header.Set("Content-Type", "text/plain; charset=utf-8")
+			flow.Response = &mproxy.Response{StatusCode: http.StatusUnavailableForLegalReasons, Header: header, Body: []byte(rule.Reason)}
+		}
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -559,7 +579,17 @@ func shouldContainHoneypotResponse(signals []runner.HoneypotSignal) bool {
 func (s *sink) ClientDisconnected(client *mproxy.ClientConn) {
 	if client != nil {
 		s.t.sandboxHoneypotTokens.Delete(client.Id.String())
+		s.t.sandboxEgressRuleTokens.Delete(client.Id.String())
 	}
+}
+
+func (s *sink) sandboxEgressRuleToken(flow *mproxy.Flow) string {
+	if s == nil || s.t == nil || flow == nil || flow.ConnContext == nil || flow.ConnContext.ClientConn == nil {
+		return ""
+	}
+	token, _ := s.t.sandboxEgressRuleTokens.Load(flow.ConnContext.ClientConn.Id.String())
+	value, _ := token.(string)
+	return value
 }
 
 func (s *sink) sandboxHoneypotToken(flow *mproxy.Flow) string {
@@ -607,6 +637,45 @@ func (t *Traffic) reportSandboxHoneypot(token string, signal *runner.HoneypotSig
 	if response.StatusCode != http.StatusNoContent {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		return fmt.Errorf("sandbox honeypot report request: status %d", response.StatusCode)
+	}
+	return nil
+}
+
+func (t *Traffic) reportSandboxEgressRuleDeny(token, ruleID string) error {
+	if t == nil || strings.TrimSpace(token) == "" {
+		return errors.New("sandbox egress rule report context is unavailable")
+	}
+	body, err := json.Marshal(struct {
+		RuleID string `json:"rule_id"`
+	}{RuleID: ruleID})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://sandbox-honeypot.invalid/v1/deny-rule", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Proxy-Authorization", trafficSandboxProxyAuthorization(token))
+	req.Header.Set("Content-Type", "application/json")
+	transport := &http.Transport{Proxy: t.upstreamProxyForRequest}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("sandbox egress rule report redirects are not allowed")
+		},
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("sandbox egress rule report request: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return fmt.Errorf("sandbox egress rule report request: status %d", response.StatusCode)
 	}
 	return nil
 }

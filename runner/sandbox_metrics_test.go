@@ -3,7 +3,7 @@ package runner
 import "testing"
 
 func TestNormalizeTaskDestructionCauseAllowsOnlyFixedLabels(t *testing.T) {
-	for _, cause := range []string{"", TaskDestructionCauseClosed, TaskDestructionCauseDeleted, TaskDestructionCauseHoneypotDetected, TaskDestructionCauseTimeout, TaskDestructionCauseCompleted, TaskDestructionCauseStoppedByUser, TaskDestructionCausePaused, TaskDestructionCauseScheduledPause, TaskDestructionCauseSupervisorShutdown} {
+	for _, cause := range []string{"", TaskDestructionCauseClosed, TaskDestructionCauseDeleted, TaskDestructionCauseHoneypotDetected, TaskDestructionCauseTimeout, TaskDestructionCauseCompleted, TaskDestructionCauseStoppedByUser, TaskDestructionCauseScheduledPause, TaskDestructionCauseSupervisorShutdown} {
 		if _, err := NormalizeTaskDestructionCause(cause); err != nil {
 			t.Fatalf("cause %q: %v", cause, err)
 		}

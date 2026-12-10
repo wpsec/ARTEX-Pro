@@ -76,6 +76,7 @@ export interface TaskSecurityEvent {
   category?: string;
   target_host?: string;
   target_port?: number;
+  reason?: string;
   created_at: string;
 }
 

@@ -598,6 +598,11 @@ func (e *Engine) IsPaused(taskID string) bool {
 	return false
 }
 
+func (e *Engine) integrityPausePending(taskID string) bool {
+	_, pending := e.pendingIntegrityPause.Load(taskID)
+	return pending
+}
+
 // Started reports whether the engine loops are running for a task.
 func (e *Engine) Started(taskID string) bool {
 	_, ok := e.started.Load(taskID)

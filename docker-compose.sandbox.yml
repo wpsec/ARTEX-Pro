@@ -11,6 +11,11 @@ services:
 
   artex:
     image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+    # 控制网络已有固定地址，容器重启后即使 Docker DNS 尚未恢复也能连接；保留原服务名用于 TLS 校验。
+    extra_hosts:
+      postgres: ${ARTEX_SANDBOX_CONTROL_POSTGRES_IP:?请设置 ARTEX_SANDBOX_CONTROL_POSTGRES_IP}
+      sandbox-supervisor: ${ARTEX_SANDBOX_SUPERVISOR_IP:?请设置 ARTEX_SANDBOX_SUPERVISOR_IP}
+      sandbox-egress: ${ARTEX_SANDBOX_EGRESS_CONTROL_IP:?请设置 ARTEX_SANDBOX_EGRESS_CONTROL_IP}
     command:
       - -addr
       - :8787
@@ -55,6 +60,8 @@ services:
 
   sandbox-egress:
     image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+    extra_hosts:
+      artex: ${ARTEX_SANDBOX_CONTROL_ARTEX_IP:?请设置 ARTEX_SANDBOX_CONTROL_ARTEX_IP}
     container_name: ${ARTEX_SANDBOX_EGRESS_CONTAINER:-artex-sandbox-egress}
     labels:
       io.artex.component: sandbox-egress
@@ -132,6 +139,8 @@ services:
 
   sandbox-supervisor:
     image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
+    extra_hosts:
+      sandbox-egress: ${ARTEX_SANDBOX_EGRESS_CONTROL_IP:?请设置 ARTEX_SANDBOX_EGRESS_CONTROL_IP}
     labels:
       io.artex.component: sandbox-supervisor
       io.artex.supervisor: ${ARTEX_SANDBOX_INSTANCE:-artex-supervisor}

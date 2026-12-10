@@ -62,7 +62,7 @@ func socksTestConnect(t *testing.T, conn net.Conn, host string, command byte) by
 	return reply[1]
 }
 
-func TestSOCKSConnectPinsDestinationAndRevokesTunnel(t *testing.T) {
+func TestSOCKSConnectPinsDestinationAndKeepsEstablishedTunnelAfterRevocation(t *testing.T) {
 	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}
 	proxy := newTestEgressProxy(t, policy)
 	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "test"}
@@ -99,8 +99,11 @@ func TestSOCKSConnectPinsDestinationAndRevokesTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy.removeTask(42, "test")
-	if _, err := client.Read(response[:]); err == nil {
-		t.Fatal("revoked TCP tunnel remained open")
+	if _, err := client.Write([]byte("probe")); err != nil {
+		t.Fatalf("revocation closed an established TCP tunnel: %v", err)
+	}
+	if _, err := io.ReadFull(client, response[:]); err != nil || string(response[:]) != "probe" {
+		t.Fatalf("post-revocation TCP response=%q err=%v", response, err)
 	}
 }
 

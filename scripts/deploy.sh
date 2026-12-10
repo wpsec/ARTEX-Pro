@@ -7,26 +7,27 @@ sandbox_env="$root_dir/.env.sandbox"
 
 usage() {
   cat <<'EOF'
-用法: scripts/deploy.sh [up|config|doctor] [--local]
+用法: scripts/deploy.sh [up|config|doctor|recover] [--local]
 
 up       启动完整沙箱部署（默认）
 config   校验部署配置
 doctor   查看服务状态并验证沙箱的实际就绪状态
+recover  沙箱未就绪时恢复服务，有活动 Runner 时停止
 
---local  诊断时使用本地开发镜像的 Compose 覆盖配置
+--local  使用本地开发镜像的 Compose 覆盖配置
 支持 Linux amd64/arm64 Docker daemon；Docker Desktop 使用其 Linux daemon 自动选择匹配镜像。
 EOF
 }
 
 action="${1:-up}"
 case "$action" in
-  up|config|doctor) ;;
+  up|config|doctor|recover) ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
 
 use_local=0
-if [[ ${2:-} == --local && $action == doctor ]]; then
+if [[ ${2:-} == --local ]]; then
   use_local=1
 elif [[ $# -gt 1 ]]; then
   usage >&2
@@ -78,6 +79,7 @@ compose=(
   -f "$root_dir/docker-compose.yml"
   -f "$root_dir/docker-compose.sandbox.yml"
 )
+pinned_compose=("${compose[@]}")
 if [[ $use_local == 1 ]]; then
   compose+=(-f "$root_dir/docker-compose.local.yml")
 fi
@@ -85,7 +87,11 @@ fi
 # config --quiet 会验证必填变量和 Compose 结构，但不把凭据写到终端。
 "${compose[@]}" config --quiet
 
-images=$("${compose[@]}" config --images)
+image_compose=("${compose[@]}")
+if [[ $use_local == 1 ]]; then
+  image_compose=("${pinned_compose[@]}")
+fi
+images=$("${image_compose[@]}" config --images)
 if ! grep -Eq '@sha256:[[:xdigit:]]{64}$' <<<"$images"; then
   echo "ARTEX_SANDBOX_IMAGE 必须是带 sha256 Digest 的发布镜像，不能使用占位符或标签。" >&2
   exit 1
@@ -121,6 +127,58 @@ report_status() {
   "${compose[@]}" ps -a --format '{{printf "%-20s %-12s %s" .Service .State .Health}}' postgres artex sandbox-egress sandbox-supervisor
 }
 
+require_no_active_runners() {
+  local runners
+  if ! runners=$(docker ps --filter label=io.artex.sandbox=worker-runner --format '{{.ID}}'); then
+    echo '无法确认是否存在活动 Runner，请恢复 Docker 后重试。' >&2
+    return 1
+  fi
+  if [[ -n "$runners" ]]; then
+    echo '检测到活动 Runner。请等任务结束或由管理员暂停任务后再执行恢复。' >&2
+    return 1
+  fi
+}
+
+recover_sandbox() {
+  local attempt
+  if sandbox_ready; then
+    echo '沙箱已就绪，无需恢复。'
+    return 0
+  fi
+  require_no_active_runners || return 1
+  echo '恢复 PostgreSQL 服务并等待就绪。'
+  "${compose[@]}" up -d --no-recreate --no-build --wait --wait-timeout 90 postgres
+  require_no_active_runners || return 1
+  echo '暂停 ARTEX 准入，关闭检查与重建之间启动新 Runner 的窗口。'
+  "${compose[@]}" stop artex
+  if ! require_no_active_runners; then
+    echo '暂停准入后仍检测到活动 Runner，恢复 ARTEX 并中止重建。' >&2
+    if ! "${compose[@]}" start artex; then
+      report_status
+      echo 'ARTEX 未能恢复启动，请检查 Docker 服务状态。' >&2
+    fi
+    return 1
+  fi
+  echo '按现有配置重建 ARTEX、egress 和 Supervisor，重新挂载证书。'
+  if ! "${compose[@]}" up -d --no-deps --no-build --force-recreate --wait --wait-timeout 120 artex sandbox-egress sandbox-supervisor; then
+    report_status
+    echo '沙箱服务启动失败，请根据上方 Docker 错误排查。' >&2
+    return 1
+  fi
+  for ((attempt = 1; attempt <= 5; attempt++)); do
+    if sandbox_ready; then
+      echo '沙箱服务已恢复，mTLS 就绪检查通过。'
+      return 0
+    fi
+    if (( attempt < 5 )); then
+      sleep 2
+    fi
+  done
+  report_status
+  echo '沙箱仍未就绪，请根据检查结果修复依赖后重试。' >&2
+  return 1
+}
+
 case "$action" in
   up) exec "${compose[@]}" up -d --wait --wait-timeout 180 ;;
   config) echo '沙箱部署配置校验通过。' ;;
@@ -129,4 +187,5 @@ case "$action" in
     sandbox_ready
     echo '沙箱 mTLS 就绪检查通过。'
     ;;
+  recover) recover_sandbox ;;
 esac

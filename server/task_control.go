@@ -119,7 +119,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if isTerminalStatus(lifecycle.Status) || db.IsTaskStopState(lifecycle.Status) {
 			return out, fmt.Errorf("任务已结束或正在停止，无法暂停")
 		}
-		if lifecycle.Paused && !t.AntiHoneypotEnabled {
+		if lifecycle.Paused {
 			return out, fmt.Errorf("任务已经暂停")
 		}
 		if !lifecycle.Paused {
@@ -142,13 +142,6 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			s.goBackground(s.reconcileConcurrency)
 		}
 		out.Paused, out.Status = true, "paused"
-		if t.AntiHoneypotEnabled {
-			if err := s.releasePausedTaskRunner(t.ID); err != nil {
-				return out, fmt.Errorf("任务已暂停，但沙箱释放未确认，可重试暂停: %w", err)
-			}
-			s.engine.pendingIntegrityPause.Delete(t.ID)
-			out.RunnerReleased = true
-		}
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
