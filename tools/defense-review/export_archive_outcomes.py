@@ -18,6 +18,18 @@ REVIEW_STATUS = {
 }
 
 
+def load_candidate(path, archive_digest, snapshot_id, *, events_digest=None):
+    candidate, digest, metadata = load_case_bundle(
+        path, {1: CANDIDATE_FIELDS}, metadata_fields=("snapshot_id", "inputs_sha256", "counts"),
+    )
+    hashes = metadata["inputs_sha256"]
+    if metadata["snapshot_id"] != snapshot_id or not isinstance(hashes, dict) or hashes.get("archive") != archive_digest:
+        raise ValueError("候选报告与归档快照摘要不匹配")
+    if events_digest is not None and hashes.get("events") != events_digest:
+        raise ValueError("候选报告与控制面记录摘要不匹配")
+    return candidate, digest
+
+
 def export_outcomes(candidate, reviewed_cases):
     if candidate.keys() != {row["id"] for row in reviewed_cases}:
         raise ValueError("候选报告的端点清单与归档快照不一致")
@@ -60,12 +72,7 @@ def main():
     args = parser.parse_args()
     try:
         archive, digest, snapshot_id = load_archive(args.archive)
-        candidate, _, metadata = load_case_bundle(
-            args.candidate, {1: CANDIDATE_FIELDS}, metadata_fields=("snapshot_id", "inputs_sha256", "counts"),
-        )
-        hashes = metadata["inputs_sha256"]
-        if metadata["snapshot_id"] != snapshot_id or not isinstance(hashes, dict) or hashes.get("archive") != digest:
-            raise ValueError("候选报告与归档快照摘要不匹配")
+        candidate, _ = load_candidate(args.candidate, digest, snapshot_id)
         reviews, _ = load_reviews(args.reviews, digest)
         report = export_outcomes(candidate, reconcile(archive, reviews)["cases"])
     except (OSError, ValueError) as err:

@@ -84,3 +84,18 @@ python3 -B tools/defense-review/evaluate.py labels.json outcomes.json \
 生成候选报告后，记录输入摘要、候选报告摘要和程序版本，再提交候选引用供评审。使用与归档匹配的 `reviews.json` 导出评测输入，独立真值文件 `labels.json` 只在计分时使用。评审人员应核对真值的独立来源，避免把提供给候选版的控制面状态原样用作真值。保留原始候选报告和复核文件，便于复算。
 
 导出器校验归档摘要、端点清单、观察状态和引用归属，保留候选判定。只有候选版与评审均确认，且评审认可候选给出的至少一个引用时，才计入带证据确认。评审补充的其他引用留在原复核档案里。导出的处置字段均为 `none`。
+
+### 核对同批留出材料的两版候选
+
+两版都能生成 `recognize_archive.py` 格式的候选报告时，可以直接读取原始候选报告计分。加 `--development-labels` 可与另存的开发集检查来源组和端点重叠。
+
+```bash
+python3 -B tools/defense-review/compare_archive_candidates.py \
+  archive.json controller-events.json baseline-candidate.json candidate.json \
+  reviews.json labels.json \
+  --baseline-version before --current-version after
+```
+
+命令要求两版报告都引用同一归档和控制面文件的 SHA-256，用同一份证据复核和留出真值计算指标。报告记录六份文件的摘要、两版声明的版本编号，以及各端点前后的判定、原因和引用。版本编号由评审在冻结程序和配置时记录。文件摘要用于验证本次计分的材料一致性。
+
+退出码 `0` 表示达到确认召回与误报门槛且确认召回较基线提升。`1` 表示计算完成但未通过验收，具体原因在 JSON 报告中。`2` 表示输入无效。
