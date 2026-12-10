@@ -212,6 +212,43 @@ class EvaluateTest(unittest.TestCase):
             "id": "case-0", "group": "group_0", "truth": "honeypot", "before": "reviewed", "after": "evidence_linked",
         })
 
+    def test_improvement_requires_a_comparable_baseline_and_strictly_higher_recall(self):
+        labels = {
+            f"case-{index}": label(f"case-{index}", "honeypot" if index < 20 else "normal", f"group_{index % 2}", "holdout")
+            for index in range(40)
+        }
+
+        def recorded_outcomes(confirmed, false_positives=0):
+            rows = {}
+            for index, key in enumerate(labels):
+                if index < confirmed:
+                    rows[key] = outcome(
+                        key, observed=True, decision="confirmed", review="confirmed", review_evidence_refs=[f"ref-{index}"],
+                    )
+                else:
+                    decision = "suspected" if 20 <= index < 20 + false_positives else "unmarked"
+                    rows[key] = outcome(key, observed=True, decision=decision, review_evidence_refs=[])
+            return rows
+
+        baseline = recorded_outcomes(15)
+        baseline["case-19"]["observed"] = False
+        legacy = {key: {field: value for field, value in row.items() if field != "review_evidence_refs"}
+                  for key, row in baseline.items()}
+        incomplete = {key: row for key, row in baseline.items() if key != "case-19"}
+        for prior, current, expected in (
+            (baseline, recorded_outcomes(16, 1), []),
+            (recorded_outcomes(16), recorded_outcomes(16), ["confirmation_recall_not_improved"]),
+            (recorded_outcomes(17), recorded_outcomes(16), ["confirmation_recall_not_improved"]),
+            (recorded_outcomes(14), recorded_outcomes(15), ["current_confirmation_thresholds_not_met"]),
+            (baseline, recorded_outcomes(16, 2), ["current_confirmation_thresholds_not_met"]),
+            (legacy, recorded_outcomes(16), ["baseline_missing_review_evidence_fields"]),
+            (incomplete, recorded_outcomes(16), ["baseline_missing_outcomes"]),
+        ):
+            with self.subTest(expected=expected, baseline_rows=len(prior)):
+                comparison = compare(evaluate(labels, prior, "holdout"), evaluate(labels, current, "holdout"))
+                self.assertEqual(comparison["recognition_improvement_blockers"], expected)
+                self.assertEqual(comparison["recognition_improvement_met"], not expected)
+
     def test_loads_legacy_and_evidence_linked_outcomes(self):
         schemas = {1: OUTCOME_FIELDS, 2: EVIDENCED_OUTCOME_FIELDS}
         legacy = outcome("endpoint-a", observed=True)

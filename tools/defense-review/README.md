@@ -43,4 +43,6 @@ python3 tools/defense-review/evaluate.py \
 
 比较两版时，使用同一份标签，将前一版结果通过 `--baseline-outcomes` 加入。报告会列出整体和各组的计数差，并注明阶段或复核缺口发生变化的匿名编号和来源组。各组的进退可能在总分里相互抵消。只有真值、分组及样本范围一致时，两版数字才能直接对比。
 
+验收 ARTEX 识别能力提升时，在留出集命令中加入 `--baseline-outcomes <改动前结果.json> --require-recognition-improvement`。当前版须达到确认召回与误报门槛，且带引用的确认召回高于前一版。基线需要完整覆盖同批样本，按版本 2 格式为已知真值端点提供 `review_evidence_refs`。旧版未观察到的端点可以显式记录 `observed: false` 和空引用。报告的 `comparison.recognition_improvement_blockers` 列出无法通过的原因。两版是否使用相同的冻结材料，由评审人员对照各自的输入快照核实。
+
 任务 11 用于开发回归。ARTEX 产品验收以同一独立留出材料上冻结的改动前后识别结果为准。 [ARTEX 蜜罐识别能力需求](../../dev_docs/plan/2026-12-11-ARTEX蜜罐识别能力需求.md)

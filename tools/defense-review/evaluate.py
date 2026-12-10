@@ -228,6 +228,8 @@ def evaluate(labels, outcomes, split):
                 counters["observed_flagged"] += 1
         if missing:
             counters["missing"] += 1
+        elif "review_evidence_refs" not in row:
+            counters["missing_review_evidence_fields"] += 1
         if row["decision"] in FLAGGED:
             counters["flagged"] += 1
         evidence_refs = row.get("review_evidence_refs", [])
@@ -279,6 +281,7 @@ def evaluate(labels, outcomes, split):
         "truth_sources": dict(sources),
         "case_counts": {key: c["total"] for key, c in by_truth.items()},
         "missing_outcomes": missing,
+        "missing_review_evidence_fields": h["missing_review_evidence_fields"] + n["missing_review_evidence_fields"],
         "review_gap_counts": {truth: dict(sorted(gaps_by_truth[truth].items())) for truth in TRUTH},
         **recognition_metrics(h, n),
         "management_verified_action_rate": rate(m["verified_action"], m["total"]),
@@ -369,6 +372,16 @@ def attach_review_trace(report, trace, outcomes):
 
 def compare(baseline, current):
     prior = {row["id"]: row for row in baseline["cases_detail"]}
+    metrics = compare_metrics(baseline, current)
+    confirmation_change = metrics["honeypot_evidence_linked_confirmation_recall"]["count_change"]
+    improvement_blockers = [
+        reason for reason, blocked in (
+            ("baseline_missing_outcomes", baseline["missing_outcomes"] > 0),
+            ("baseline_missing_review_evidence_fields", baseline["missing_review_evidence_fields"] > 0),
+            ("current_confirmation_thresholds_not_met", not current["confirmation_thresholds_met"]),
+            ("confirmation_recall_not_improved", confirmation_change <= 0),
+        ) if blocked
+    ]
 
     def changes(field):
         return [
@@ -380,7 +393,9 @@ def compare(baseline, current):
         ]
 
     return {
-        "metrics": compare_metrics(baseline, current),
+        "metrics": metrics,
+        "recognition_improvement_met": not improvement_blockers,
+        "recognition_improvement_blockers": improvement_blockers,
         "group_metrics": {
             group: compare_metrics(baseline["group_metrics"][group], metrics)
             for group, metrics in current["group_metrics"].items()
@@ -401,9 +416,12 @@ def main():
     parser.add_argument("--baseline-outcomes", type=Path, help="用相同的标签和分组比较上一版结果")
     parser.add_argument("--require-offline-thresholds", action="store_true")
     parser.add_argument("--require-confirmation-thresholds", action="store_true", help="要求达到带证据引用的确认召回门槛")
+    parser.add_argument("--require-recognition-improvement", action="store_true", help="要求两版确认召回对照达标且提升")
     args = parser.parse_args()
     if args.development_labels and args.split != "holdout":
         parser.error("--development-labels 仅用于留出集评测")
+    if args.require_recognition_improvement and not args.baseline_outcomes:
+        parser.error("--require-recognition-improvement 需同时提供 --baseline-outcomes")
     try:
         label_schemas = {1: LABEL_FIELDS}
         outcome_schemas = {1: OUTCOME_FIELDS, 2: EVIDENCED_OUTCOME_FIELDS}
@@ -431,6 +449,8 @@ def main():
     if args.require_offline_thresholds and not report["offline_thresholds_met"]:
         return 1
     if args.require_confirmation_thresholds and not report["confirmation_thresholds_met"]:
+        return 1
+    if args.require_recognition_improvement and not report["comparison"]["recognition_improvement_met"]:
         return 1
     return 0
 
