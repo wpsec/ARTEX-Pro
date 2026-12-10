@@ -360,16 +360,6 @@ const TARGET_HONEYPOT_CONFIDENCE_LABELS: Record<TaskTargetHoneypot["confidence"]
   high: "高",
 };
 
-const TARGET_HONEYPOT_VERIFICATION_BASIS_LABELS: Record<NonNullable<TaskTargetHoneypot["verification_basis"]>, string> = {
-  direct_interaction: "高置信直接交互证据",
-  independent_evidence: "跨来源、跨意图的独立证据交叉验证",
-  asset_behavior_cluster: "同一主机跨服务行为证据聚集",
-  operator_review: "操作员确认",
-  automatic_verified: "控制面自动验证",
-  legacy_containment: "历史处置记录",
-  llm_confirmed: "LLM 高置信确认并隔离",
-};
-
 function targetHoneypotEndpoint(risk: TaskTargetHoneypot): { href?: string; label: string; scheme: string } | null {
   if (risk.port == null || risk.scheme === "unknown") return null;
   const host = risk.asset_label?.trim();
@@ -410,23 +400,12 @@ function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; 
 
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
   if (risk.status === "suspected" && risk.signal === "service_observation") {
-    const assessment = risk.llm_assessment;
-    let label = "服务待 LLM 研判";
-    if (assessment?.state === "failed") {
-      label = "服务待复核";
-    } else if (assessment?.assessment === "inconclusive" || assessment?.assessment === "needs_verification") {
-      label = "待主动核验";
-    } else if (assessment?.assessment === "normal") {
-      label = "LLM 倾向正常";
-    } else if (assessment?.assessment === "suspected") {
-      label = "LLM 倾向可疑";
-    }
-    return { label, className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+    return { label: "待主 Agent 核验", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
   }
   if (risk.status === "avoided") {
     if (risk.source !== "operator") {
       return {
-        label: "已证实并自动规避",
+        label: "主 Agent 确认并规避",
         className: "rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 text-xs dark:text-red-400",
       };
     }
@@ -442,7 +421,7 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
     return { label: "已解除", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
   }
   return {
-    label: "可疑",
+    label: "待主 Agent 核验",
     className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
   };
 }
@@ -460,69 +439,6 @@ function targetHoneypotResolveLabel(risk: TaskTargetHoneypot): string {
 
 function targetHoneypotRestoreLabel(risk: TaskTargetHoneypot): string {
   return risk.status === "isolated" ? "撤销隔离" : "恢复待复核";
-}
-
-function targetHoneypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
-  const assessment = risk.llm_assessment;
-  if (!assessment) return null;
-  if (assessment.state === "failed") {
-    return assessment.failure_class === "verdict_action_failed" ? "LLM 自动处置失败" : "LLM 研判不可用";
-  }
-  if (assessment.state === "rejected") return "LLM 裁定已人工撤销";
-  switch (assessment.assessment) {
-    case "confirmed_honeypot":
-      if (risk.status === "isolated" && risk.verification_basis === "llm_confirmed") {
-        return "LLM：已确认蜜罐并隔离";
-      }
-      return risk.status === "isolated" ? "LLM：已确认蜜罐，服务端点已隔离" : "LLM：高置信确认，当前未隔离";
-    case "inconclusive":
-      return "LLM：证据不足";
-    case "needs_verification":
-      return "LLM：建议独立核验";
-    case "suspected":
-      return "LLM：倾向可疑";
-    case "normal":
-      return "LLM：倾向正常";
-    default:
-      return "LLM：研判中";
-  }
-}
-
-function targetHoneypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
-  const assessment = risk.llm_assessment;
-  if (!assessment) return "";
-  if (assessment.state === "failed") {
-    const failures: Record<string, string> = {
-      provider_unavailable: "模型服务不可用",
-      timeout: "模型响应超时",
-      provider_error: "模型调用失败",
-      invalid_output: "模型回答未通过格式校验",
-      verdict_action_failed: "模型已返回，但隔离或状态更新未成功",
-    };
-    return `LLM 研判未完成：${failures[assessment.failure_class ?? ""] ?? "未知原因"}`;
-  }
-  const reasons: Record<string, string> = {
-    fixed_signals_support_suspicion: "固定线索支持可疑判断",
-    fixed_signals_inconclusive: "固定线索不足以判断",
-    fixed_signals_conflict: "固定线索之间存在矛盾",
-    prioritize_independent_verification: "建议优先安排独立核验",
-    confirmed_honeypot_evidence: "证据支持确认蜜罐",
-    normal_behavior_explained: "证据可由正常服务行为解释",
-    evidence_inconclusive: "现有证据不足以裁定",
-  };
-  const verifications: Record<string, string> = {
-    none: "无需额外建议",
-    independent_request: "独立请求",
-    cross_service_comparison: "跨服务对照",
-  };
-  return [
-    `置信度：${TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.llm_assessment?.confidence ?? "low"]}`,
-    `原因：${reasons[assessment.reason_code ?? ""] ?? "无"}`,
-    ...(assessment.adversarial_analysis ? [`正反解释：${assessment.adversarial_analysis}`] : []),
-    `建议：${verifications[assessment.recommended_verification ?? ""] ?? "无"}`,
-    `支持信号：${assessment.supporting_signal_ids.join(", ") || "无"}`,
-    `反对信号：${assessment.counter_signal_ids.join(", ") || "无"}`,
-  ].join("\n");
 }
 
 function TaskTargetHoneypotsCard({
@@ -602,7 +518,6 @@ function TaskTargetHoneypotsCard({
       applyRisk({
         ...result.risk,
         asset_label: isolateRisk.asset_label,
-        llm_assessment: isolateRisk.llm_assessment ? { ...isolateRisk.llm_assessment, state: "accepted" } : undefined,
       });
       onViewChange(true);
       await onRefresh(true);
@@ -625,7 +540,6 @@ function TaskTargetHoneypotsCard({
       applyRisk({
         ...updated,
         asset_label: risk.asset_label,
-        llm_assessment: risk.llm_assessment ? { ...risk.llm_assessment, state: "rejected" } : undefined,
       });
       onViewChange(true);
       await onRefresh(true);
@@ -691,11 +605,11 @@ function TaskTargetHoneypotsCard({
       <CardHeader className="gap-3">
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldAlertIcon className="size-4 text-amber-500" /> 蜜罐识别与规避
-          <span className="font-normal text-muted-foreground text-xs">（按服务端点自动核验）</span>
+          <span className="font-normal text-muted-foreground text-xs">（主 Agent 派发子 Agent 核验）</span>
         </CardTitle>
         <div className="flex flex-col gap-3">
           <CardDescription>
-            引擎会把任务资产中登记的服务端点列为评估候选；候选本身不是蜜罐线索，也不会隔离。引擎强交互证据或独立证据交叉验证会自动规避；LLM 高置信确认会自动隔离对应端点。
+            发现线索后由主 Agent 派发子 Agent 核验，再由主 Agent 更新状态；这里展示状态，隔离仍需人工确认。
           </CardDescription>
           <TaskCollectionSearch search={search} placeholder="搜索蜜罐资产、端口或识别依据" onSearch={onSearch} />
         </div>
@@ -760,17 +674,10 @@ function TaskTargetHoneypotsCard({
               const endpoint = legacy
                 ? `${risk.asset_label || "资产信息不可用"} · 历史记录（${missingEndpointFields}未记录）`
                 : `${risk.asset_label || "资产信息不可用"} · ${risk.port}/${risk.scheme}`;
-              const autoAvoided = risk.status === "avoided" && risk.source !== "operator";
               const intentHref =
                 risk.intent_id == null
                   ? null
                   : `/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=sessions&intent=${encodeURIComponent(String(risk.intent_id))}`;
-              let verificationStatus = "尚未证实；单条线索不会自动规避。";
-              if (risk.signal === "service_observation") {
-                verificationStatus = "资产入库候选尚未完成服务核验；候选本身不会触发隔离。";
-              } else if (risk.verified) {
-                verificationStatus = `已证实${risk.verification_basis ? ` · ${TARGET_HONEYPOT_VERIFICATION_BASIS_LABELS[risk.verification_basis]}` : ""}`;
-              }
               return (
                 <div
                   key={risk.id}
@@ -793,31 +700,12 @@ function TaskTargetHoneypotsCard({
                         {TARGET_HONEYPOT_SOURCE_LABELS[risk.source]} · {TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]} ·
                         置信度：{TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.confidence]}
                       </p>
-                      {targetHoneypotLLMAssessmentLabel(risk) ? (
-                        <p>
-                          <span className="text-foreground">LLM 研判：</span>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span className="cursor-help underline decoration-dotted underline-offset-2">
-                                {targetHoneypotLLMAssessmentLabel(risk)}
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent className="max-w-sm whitespace-pre-line" side="bottom">
-                              {targetHoneypotLLMAssessmentDetail(risk)}
-                            </TooltipContent>
-                          </Tooltip>
-                        </p>
-                      ) : null}
                       {risk.application_protocol ? (
                         <p>
                           <span className="text-foreground">应用协议：</span>
                           {risk.application_protocol}（来自已记录的服务指纹）
                         </p>
                       ) : null}
-                      <p>
-                        <span className="text-foreground">证实状态：</span>
-                        {verificationStatus}
-                      </p>
                       {risk.application_protocol && risk.scheme === "tcp" ? (
                         <p>
                           <span className="text-foreground">执行拦截：</span>
@@ -861,19 +749,16 @@ function TaskTargetHoneypotsCard({
                       ))}
                     {!legacy && (
                       <>
-                        {enabled &&
-                          (risk.signal !== "service_observation" ||
-                            risk.llm_assessment?.assessment === "confirmed_honeypot") &&
-                          (risk.status === "suspected" || (risk.status === "avoided" && !autoAvoided)) && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={busyRiskID === risk.id}
-                              onClick={() => setIsolateRisk(risk)}
-                            >
-                              确认隔离端点
-                            </Button>
-                          )}
+                        {enabled && (risk.status === "suspected" || risk.status === "avoided") && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busyRiskID === risk.id}
+                            onClick={() => setIsolateRisk(risk)}
+                          >
+                            确认隔离端点
+                          </Button>
+                        )}
                         {risk.status !== "resolved" && risk.status !== "isolated" && (
                           <Button
                             size="sm"
@@ -1162,6 +1047,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     [taskId, targetHoneypotsPage, targetHoneypotsSearch, targetHoneypotsHandled],
   );
 
+  React.useEffect(() => {
+    void refreshTargetHoneypots();
+  }, [refreshTargetHoneypots]);
+
   const loadTokens = React.useCallback(async () => {
     try {
       const resp = await api.tokensByModel(taskId);
@@ -1372,7 +1261,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       if (loading) return;
       loading = true;
       try {
-        const [taskResp, statsResp, intentsResp, findingsResp, securityEventsResp, targetHoneypotsResp] = await Promise.all([
+        const [taskResp, statsResp, intentsResp, findingsResp, securityEventsResp] = await Promise.all([
           api.task(taskId),
           api.stats(taskId),
           api.intents(taskId),
@@ -1382,13 +1271,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             environmentOnly: true,
             search: securityEventsSearch,
           }).catch(() => null),
-          api
-            .taskTargetHoneypots(taskId, {
-              page: targetHoneypotsPage,
-              search: targetHoneypotsSearch,
-              handled: targetHoneypotsHandled,
-            })
-            .catch(() => null),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -1410,11 +1292,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         if (securityEventsResp) {
           setSecurityEvents(securityEventsResp.events);
           setSecurityEventsTotal(securityEventsResp.total);
-        }
-        if (targetHoneypotsResp) {
-          setTargetHoneypots(targetHoneypotsResp.items);
-          setTargetHoneypotsTotal(targetHoneypotsResp.total);
-          setTargetHoneypotsAllTotal(targetHoneypotsResp.allTotal);
         }
         if (includeCoverage) {
           // Coverage aggregates can be costly on large task scopes, so they use the
@@ -1458,9 +1335,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     taskId,
     securityEventsPage,
     securityEventsSearch,
-    targetHoneypotsPage,
-    targetHoneypotsSearch,
-    targetHoneypotsHandled,
     loadScope,
     loadTokens,
     loadGoals,

@@ -73,4 +73,4 @@ if [[ $action == config ]]; then
   exit 0
 fi
 
-exec "${compose[@]}" up -d
+exec "${compose[@]}" up -d --wait --wait-timeout 180

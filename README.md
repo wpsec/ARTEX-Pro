@@ -25,6 +25,8 @@ chmod 600 .env
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 ```
 
+此本地开发组合不启动 Sandbox。需要测试反蜜罐沙箱时，按下方 Sandbox 配置说明运行 `scripts/deploy.sh`；不要用本地开发组合替代完整隔离部署，否则 Supervisor 与 egress 会被 Compose 视为孤儿服务。
+
 `ARTEX_DATA_DIR` 是实例的文件数据根目录，默认是项目下的 `data/`，保存流量、任务与聊天文件、认证和加密材料。不同 ARTEX 实例必须配置不同目录；PostgreSQL 则由 Compose 项目名隔离在 `pgdata` 命名卷中。如果从同一 checkout 启动多个实例，还要给每个实例设置唯一的 `COMPOSE_PROJECT_NAME`，否则它们会共用 PostgreSQL 卷。启用 Sandbox 的多实例还需为每个实例配置独立容器名、宿主机状态目录和不重叠网络。迁移或完整备份时要同时保存该目录和对应的 PostgreSQL 卷。只重建 PostgreSQL 卷不会清除流量、工作区或任务文件。使用 Sandbox 时，`.env.sandbox` 的 `ARTEX_SANDBOX_DATA_HOST_DIR` 必须指向同一个绝对目录。
 
 ## 生产部署

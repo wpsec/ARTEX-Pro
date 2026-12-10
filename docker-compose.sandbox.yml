@@ -118,10 +118,17 @@ services:
       - ${ARTEX_SANDBOX_HOST_DIR}/shared/runner.pub:/run/artex/sandbox/runner.pub:ro
     depends_on:
       artex:
-        condition: service_started
+        condition: service_healthy
+        restart: true
     networks:
       artex_control:
         ipv4_address: ${ARTEX_SANDBOX_EGRESS_CONTROL_IP:?请设置 ARTEX_SANDBOX_EGRESS_CONTROL_IP}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8792 && nc -z 127.0.0.1 8796"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
 
   sandbox-supervisor:
     image: ${ARTEX_SANDBOX_IMAGE:?请设置带 digest 的 ARTEX_SANDBOX_IMAGE}
@@ -207,10 +214,17 @@ services:
       - ${ARTEX_SANDBOX_HOST_DIR}/secrets/egress-admin.token:/run/artex/sandbox/egress-admin.token:ro
     depends_on:
       sandbox-egress:
-        condition: service_started
+        condition: service_healthy
+        restart: true
     networks:
       artex_control:
         ipv4_address: ${ARTEX_SANDBOX_SUPERVISOR_IP:?请设置 ARTEX_SANDBOX_SUPERVISOR_IP}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z ${ARTEX_SANDBOX_SUPERVISOR_IP} 8791"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
 
 networks:
   artex_control:

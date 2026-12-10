@@ -14,12 +14,13 @@ import (
 
 // Input bundles what the report needs.
 type Input struct {
-	Title                   string
-	Goal                    string
-	GeneratedAt             time.Time
-	AssetCounts             map[string]int
-	Findings                []*db.Node
-	SuspectedFindingNodeIDs map[int64]struct{}
+	Title                      string
+	Goal                       string
+	GeneratedAt                time.Time
+	AssetCounts                map[string]int
+	Findings                   []*db.Node
+	SuppressedHoneypotFindings []*db.Node
+	SuspectedFindingNodeIDs    map[int64]struct{}
 }
 
 type findingView struct {
@@ -75,7 +76,11 @@ func Markdown(in Input) string {
 	// findings
 	fmt.Fprintf(&b, "## 发现\n\n")
 	if len(in.Findings) == 0 {
-		b.WriteString("_本次未确认漏洞。_\n\n")
+		if len(in.SuppressedHoneypotFindings) > 0 {
+			b.WriteString("_本次没有可交付的确认漏洞。_\n\n")
+		} else {
+			b.WriteString("_本次未确认漏洞。_\n\n")
+		}
 	} else {
 		fs := make([]findingView, 0, len(in.Findings))
 		for _, n := range in.Findings {
@@ -92,6 +97,18 @@ func Markdown(in Input) string {
 			if f.PoC != "" {
 				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
 			}
+		}
+	}
+	if len(in.SuppressedHoneypotFindings) > 0 {
+		b.WriteString("## 疑似蜜罐发现（仅保留标题）\n\n")
+		b.WriteString("以下发现的详情已隐藏，仅保留标题供审计。\n\n")
+		for i, n := range in.SuppressedHoneypotFindings {
+			f := parseFinding(n, in.SuspectedFindingNodeIDs)
+			name := nz(f.Name, nz(f.VulnClass, "未分类"))
+			if f.Suspected {
+				name = "【疑似蜜罐】" + name
+			}
+			fmt.Fprintf(&b, "### %d. %s\n\n", i+1, name)
 		}
 	}
 

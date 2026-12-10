@@ -98,12 +98,6 @@ function assetLabel(asset: Asset): string {
 
 type HoneypotScheme = "http" | "https" | "tcp";
 
-const TARGET_HONEYPOT_CONFIDENCE_LABELS: Record<TaskTargetHoneypot["confidence"], string> = {
-  low: "低",
-  medium: "中",
-  high: "高",
-};
-
 function inferredPortScheme(service?: string): HoneypotScheme {
   const normalized = service?.toLowerCase() ?? "";
   if (normalized.includes("https") || normalized.includes("tls") || normalized.includes("ssl")) return "https";
@@ -141,67 +135,6 @@ function endpointForAsset(asset: Asset): { port: number; scheme: HoneypotScheme 
     return { port: asset.port, scheme: inferredPortScheme(asset.service_type ?? asset.service_name) };
   }
   return null;
-}
-
-function honeypotLLMAssessmentLabel(risk: TaskTargetHoneypot): string | null {
-  const assessment = risk.llm_assessment;
-  if (!assessment) return null;
-  if (assessment.state === "failed") {
-    return assessment.failure_class === "verdict_action_failed" ? "LLM 自动处置失败" : "LLM 研判不可用";
-  }
-  switch (assessment.assessment) {
-    case "confirmed_honeypot":
-      if (risk.status === "isolated" && risk.verification_basis === "llm_confirmed") {
-        return "LLM：已确认蜜罐并隔离";
-      }
-      return risk.status === "isolated" ? "LLM：已确认蜜罐，服务端点已隔离" : "LLM：高置信确认，当前未隔离";
-    case "inconclusive":
-      return "LLM：证据不足";
-    case "needs_verification":
-      return "LLM：建议独立核验";
-    case "suspected":
-      return "LLM：倾向可疑";
-    case "normal":
-      return "LLM：倾向正常";
-    default:
-      return "LLM：研判中";
-  }
-}
-
-function honeypotLLMAssessmentDetail(risk: TaskTargetHoneypot): string {
-  const assessment = risk.llm_assessment;
-  if (!assessment) return "";
-  if (assessment.state === "failed") {
-    const failures: Record<string, string> = {
-      provider_unavailable: "模型服务不可用",
-      timeout: "模型响应超时",
-      provider_error: "模型调用失败",
-      invalid_output: "模型回答未通过格式校验",
-      verdict_action_failed: "模型已返回，但隔离或状态更新未成功",
-    };
-    return `LLM 研判未完成：${failures[assessment.failure_class ?? ""] ?? "未知原因"}`;
-  }
-  const reason: Record<string, string> = {
-    fixed_signals_support_suspicion: "固定线索支持可疑判断",
-    fixed_signals_inconclusive: "固定线索不足以判断",
-    fixed_signals_conflict: "固定线索之间存在矛盾",
-    prioritize_independent_verification: "建议优先安排独立核验",
-    confirmed_honeypot_evidence: "证据支持确认蜜罐",
-    normal_behavior_explained: "证据可由正常服务行为解释",
-    evidence_inconclusive: "现有证据不足以裁定",
-  };
-  const verification: Record<string, string> = {
-    none: "无需额外建议",
-    independent_request: "独立请求",
-    cross_service_comparison: "跨服务对照",
-  };
-  return [
-    `置信度：${TARGET_HONEYPOT_CONFIDENCE_LABELS[assessment.confidence ?? "low"]}`,
-    `原因：${reason[assessment.reason_code ?? ""] ?? "无"}`,
-    `建议：${verification[assessment.recommended_verification ?? ""] ?? "无"}`,
-    `支持信号：${assessment.supporting_signal_ids.join(", ") || "无"}`,
-    `反对信号：${assessment.counter_signal_ids.join(", ") || "无"}`,
-  ].join("\n");
 }
 
 function honeypotEndpointKey(assetID: number, port: number, scheme: string): string {
@@ -489,7 +422,6 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [riskSaving, setRiskSaving] = React.useState(false);
   const [isolateRisk, setIsolateRisk] = React.useState<TaskTargetHoneypot | null>(null);
   const [isolating, setIsolating] = React.useState(false);
-  const [retryingRiskID, setRetryingRiskID] = React.useState<number | null>(null);
   const assetsRequestRef = React.useRef(0);
   const dslMode = query.trim() !== "";
   const targetHoneypotByEndpoint = React.useMemo(
@@ -562,13 +494,11 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         }
       }
     };
-    // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
+    // Debounce DSL keystrokes; refresh only after page, search, or an explicit action changes.
     const debounce = setTimeout(() => void load(), dsl ? 400 : 0);
-    const timer = setInterval(() => void load(), 10_000);
     return () => {
       active = false;
       clearTimeout(debounce);
-      clearInterval(timer);
     };
   }, [page, query, refreshKey, size, tab, taskId]);
 
@@ -634,19 +564,6 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       refresh();
     } catch (reason) {
       toast.error(`解除隔离失败：${String((reason as Error)?.message ?? reason)}`);
-    }
-  };
-
-  const retryTargetHoneypotLLMAssessment = async (risk: TaskTargetHoneypot) => {
-    setRetryingRiskID(risk.id);
-    try {
-      await api.retryTaskTargetHoneypotLLMAssessment(taskId, risk.id);
-      toast.success("已按当前规则重新提交 LLM 研判");
-      refresh();
-    } catch (reason) {
-      toast.error(`重新研判失败：${String((reason as Error)?.message ?? reason)}`);
-    } finally {
-      setRetryingRiskID(null);
     }
   };
 
@@ -733,24 +650,21 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       const automaticallyAvoided = risk.source === "detector" && risk.confidence === "high";
       return (
         <>
-          {automaticallyAvoided ? (
-            <span
-              className="inline-flex h-8 items-center gap-1 px-2 text-red-600 text-sm dark:text-red-400"
-              title="该服务端点已自动规避"
-            >
-              <ShieldCheckIcon className="size-3.5" /> 已自动规避
-            </span>
-          ) : (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="gap-1 px-2 text-amber-700 hover:text-amber-800 dark:text-amber-300"
-              onClick={() => setIsolateRisk(risk)}
-              title="确认隔离该服务端点"
-            >
-              <ShieldAlertIcon className="size-3.5" /> 已规避
-            </Button>
-          )}
+          <span
+            className="inline-flex h-8 items-center gap-1 px-2 text-red-600 text-sm dark:text-red-400"
+            title={automaticallyAvoided ? "该服务端点已自动规避" : "该服务端点已规避"}
+          >
+            <ShieldCheckIcon className="size-3.5" /> {automaticallyAvoided ? "已自动规避" : "已规避"}
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="gap-1 px-2 text-amber-700 hover:text-amber-800 dark:text-amber-300"
+            onClick={() => setIsolateRisk(risk)}
+            title="确认隔离该服务端点"
+          >
+            <ShieldAlertIcon className="size-3.5" /> 确认隔离端点
+          </Button>
           <Button
             variant="ghost"
             size="icon-sm"
@@ -765,29 +679,6 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     }
     return (
       <div className="inline-flex items-center gap-1">
-        {honeypotLLMAssessmentLabel(risk) && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Badge variant="outline" className="max-w-36 truncate font-normal text-[10px]">
-                {honeypotLLMAssessmentLabel(risk)}
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent className="max-w-sm whitespace-pre-line">{honeypotLLMAssessmentDetail(risk)}</TooltipContent>
-          </Tooltip>
-        )}
-        {risk.llm_assessment_retryable && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="gap-1 px-2 text-muted-foreground"
-            disabled={retryingRiskID === risk.id}
-            onClick={() => void retryTargetHoneypotLLMAssessment(risk)}
-            title="按当前 LLM 研判规则重新提交"
-          >
-            {retryingRiskID === risk.id ? <Spinner data-icon="inline-start" /> : null}
-            重新研判
-          </Button>
-        )}
         <Button
           variant="ghost"
           size="sm"
@@ -795,7 +686,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           onClick={() => setIsolateRisk(risk)}
           title="确认隔离该服务端点"
         >
-          <ShieldAlertIcon className="size-3.5" /> 待复核
+          <ShieldAlertIcon className="size-3.5" /> 确认隔离端点
         </Button>
       </div>
     );

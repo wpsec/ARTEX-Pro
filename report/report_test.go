@@ -21,3 +21,23 @@ func TestMarkdownMarksSuspectedHoneypotFinding(t *testing.T) {
 		t.Fatalf("report title omitted suspected honeypot warning: %s", got)
 	}
 }
+
+func TestMarkdownListsSuppressedHoneypotTitleWithoutDetails(t *testing.T) {
+	const title = "synthetic avoided vulnerability"
+	const summary = "suppressed vulnerability summary must stay hidden"
+	const evidence = "suppressed proof must stay hidden"
+	got := Markdown(Input{
+		GeneratedAt: time.Date(2026, time.December, 6, 0, 0, 0, 0, time.UTC),
+		SuppressedHoneypotFindings: []*db.Node{{
+			ID:      8,
+			Payload: []byte(`{"name":"` + title + `","severity":"high","summary":"` + summary + `","evidence":{"poc":"` + evidence + `"}}`),
+		}},
+		SuspectedFindingNodeIDs: map[int64]struct{}{8: {}},
+	})
+	if !strings.Contains(got, "【疑似蜜罐】"+title) {
+		t.Fatalf("report omits suppressed honeypot title: %s", got)
+	}
+	if strings.Contains(got, summary) || strings.Contains(got, evidence) {
+		t.Fatalf("report exposes suppressed honeypot details: %s", got)
+	}
+}

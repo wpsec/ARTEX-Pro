@@ -31,9 +31,7 @@ type taskTargetHoneypotReq struct {
 
 type taskTargetHoneypotDTO struct {
 	*db.TaskTargetHoneypot
-	AssetLabel             string                              `json:"asset_label"`
-	LLMAssessment          *db.TaskTargetHoneypotLLMAssessment `json:"llm_assessment,omitempty"`
-	LLMAssessmentRetryable bool                                `json:"llm_assessment_retryable"`
+	AssetLabel string `json:"asset_label"`
 }
 
 func targetHoneypotLLMAssessmentRetryable(enabled bool, risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) bool {
@@ -72,13 +70,16 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			if signal.TaskID != taskID || signal.IntentID <= 0 || signal.AssetID <= 0 {
 				return agent.TargetHoneypotReportResult{}, errors.New("服务评估候选上下文无效")
 			}
-			risk, _, err := s.m.pg.RecordTaskTargetHoneypotCandidate(db.TaskTargetHoneypotInput{
+			risk, created, err := s.m.pg.RecordTaskTargetHoneypotCandidate(db.TaskTargetHoneypotInput{
 				TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
 				Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
 				Source: source, Signal: signal.Signal, Confidence: "low",
 			})
 			if err != nil {
 				return agent.TargetHoneypotReportResult{}, err
+			}
+			if created {
+				task.Notify()
 			}
 			return agent.TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
 		}
@@ -150,13 +151,7 @@ func (s *Server) targetHoneypotFactReporter(task *Task) agent.TargetHoneypotFact
 	if s == nil || task == nil || !task.AntiHoneypotEnabled || s.m == nil || s.m.pg == nil {
 		return nil
 	}
-	return func(facts []agent.TargetHoneypotFact) error {
-		taskID, err := parseTaskID(task.ID)
-		if err != nil || taskID <= 0 {
-			return errors.New("蜜罐事实重评估缺少有效任务")
-		}
-		return s.reassessTargetHoneypotsAfterFacts(task, taskID, facts)
-	}
+	return func([]agent.TargetHoneypotFact) error { return nil }
 }
 
 func (s *Server) targetHoneypotPlannerAnalysisReporter(task *Task) agent.TargetHoneypotPlannerAnalysisReporter {
@@ -168,7 +163,131 @@ func (s *Server) targetHoneypotPlannerAnalysisReporter(task *Task) agent.TargetH
 		if err != nil || taskID <= 0 {
 			return errors.New("蜜罐 Planner 分析交接缺少有效任务")
 		}
-		return s.reassessTargetHoneypotsAfterPlannerAnalysis(task, taskID, analysis)
+		return s.ensureTargetHoneypotCandidatesAfterPlannerIntents(task, taskID, analysis.IntentIDs)
+	}
+}
+
+func (s *Server) ensureTargetHoneypotCandidatesAfterPlannerIntents(task *Task, taskID int64, intentIDs []int64) error {
+	if s == nil || task == nil || !task.AntiHoneypotEnabled || task.Store == nil || s.m == nil || taskID <= 0 {
+		return errors.New("蜜罐线索发现交接上下文不可用")
+	}
+	seen := make(map[int64]struct{}, len(intentIDs))
+	var firstErr error
+	for _, intentID := range intentIDs {
+		if intentID <= 0 {
+			continue
+		}
+		if _, exists := seen[intentID]; exists {
+			continue
+		}
+		seen[intentID] = struct{}{}
+		node, err := task.Store.GetNode(intentID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("读取线索发现意图 %d 失败: %w", intentID, err)
+			}
+			continue
+		}
+		if node == nil || node.Kind != db.KindIntent || !targetHoneypotIntentCompleted(node.State) {
+			continue
+		}
+		created, err := s.m.Assets().EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("为已完成意图 %d 登记待核验端点失败: %w", intentID, err)
+			}
+			continue
+		}
+		if created > 0 {
+			task.Notify()
+		}
+	}
+	return firstErr
+}
+
+func (s *Server) targetHoneypotReviewReporter(task *Task) agent.TargetHoneypotReviewReporter {
+	if s == nil || task == nil || !task.AntiHoneypotEnabled || task.Store == nil || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	taskID, err := parseTaskID(task.ID)
+	if err != nil || taskID <= 0 {
+		log.Printf("[target-honeypot] 无法为任务 %q 配置主 Agent 裁定: %v", task.ID, err)
+		return nil
+	}
+	return func(review agent.TargetHoneypotReview) (agent.TargetHoneypotReportResult, error) {
+		if review.RiskID <= 0 || review.VerificationIntentID <= 0 {
+			return agent.TargetHoneypotReportResult{}, errors.New("蜜罐裁定缺少线索或核验意图")
+		}
+		risk, err := s.m.pg.TaskTargetHoneypotByID(taskID, review.RiskID)
+		if err != nil {
+			return agent.TargetHoneypotReportResult{}, err
+		}
+		if risk.Status != db.TaskTargetHoneypotStatusSuspected {
+			return agent.TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
+		}
+		node, err := task.Store.GetNode(review.VerificationIntentID)
+		if err != nil {
+			return agent.TargetHoneypotReportResult{}, fmt.Errorf("读取蜜罐核验子意图失败: %w", err)
+		}
+		if node == nil || node.Kind != db.KindIntent || node.Origin != "planner" || node.State != "done" {
+			return agent.TargetHoneypotReportResult{}, errors.New("蜜罐核验子意图必须已正常完成")
+		}
+		var payload struct {
+			RiskID   int64   `json:"target_honeypot_risk_id"`
+			AssetIDs []int64 `json:"asset_ids"`
+		}
+		if err := json.Unmarshal(node.Payload, &payload); err != nil || payload.RiskID != risk.ID || len(payload.AssetIDs) != 1 || payload.AssetIDs[0] != risk.AssetID {
+			return agent.TargetHoneypotReportResult{}, errors.New("核验子意图与线索端点不匹配")
+		}
+		allowed, err := task.Store.TargetHoneypotVerificationAllowed(risk.ID, risk.AssetID)
+		if err != nil {
+			return agent.TargetHoneypotReportResult{}, fmt.Errorf("校验蜜罐核验范围失败: %w", err)
+		}
+		if !allowed || risk.Port == nil || (*risk.Port < 1 || *risk.Port > 65535) {
+			return agent.TargetHoneypotReportResult{}, errors.New("蜜罐线索缺少可核验的精确端点")
+		}
+		candidates, err := task.Store.ListSuspectedTargetHoneypots(1000)
+		if err != nil {
+			return agent.TargetHoneypotReportResult{}, fmt.Errorf("校验核验意图关联关系失败: %w", err)
+		}
+		linkedIntent := false
+		for _, candidate := range candidates {
+			if candidate.RiskID == risk.ID && candidate.VerificationIntentID != nil && *candidate.VerificationIntentID == node.ID {
+				linkedIntent = true
+				break
+			}
+		}
+		if !linkedIntent {
+			return agent.TargetHoneypotReportResult{}, errors.New("该意图不是线索当前关联的核验子意图")
+		}
+		factIDs, err := task.Store.FactsYielded(node.ID)
+		if err != nil {
+			return agent.TargetHoneypotReportResult{}, fmt.Errorf("读取蜜罐核验子意图事实失败: %w", err)
+		}
+		if len(factIDs) == 0 {
+			return agent.TargetHoneypotReportResult{}, errors.New("蜜罐核验子意图尚未提交核验事实")
+		}
+
+		switch review.Verdict {
+		case "confirmed":
+			result, err := s.m.pg.AvoidTaskTargetHoneypotAfterPlannerReview(taskID, risk.ID)
+			if err != nil {
+				return agent.TargetHoneypotReportResult{}, err
+			}
+			task.Notify()
+			return targetHoneypotReportResult(result), nil
+		case "false_positive":
+			updated, err := s.m.pg.ResolveTaskTargetHoneypot(taskID, risk.ID)
+			if err != nil {
+				return agent.TargetHoneypotReportResult{}, err
+			}
+			task.Notify()
+			return agent.TargetHoneypotReportResult{RiskID: updated.ID, Status: updated.Status}, nil
+		case "inconclusive":
+			return agent.TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
+		default:
+			return agent.TargetHoneypotReportResult{}, errors.New("蜜罐裁定类型无效")
+		}
 	}
 }
 
@@ -535,32 +654,13 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
 		Source: source, Signal: signal.Signal, Confidence: confidence,
 	}
-	if agent.AutomaticTargetHoneypotAvoidanceApplies(input.Signal, input.Confidence) {
-		result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_direct_interaction_evidence")
-		if avoidErr != nil {
-			return agent.TargetHoneypotReportResult{}, avoidErr
-		}
-		return targetHoneypotReportResult(result), avoidErr
-	}
 	decision, recordErr := s.m.pg.RecordTaskTargetHoneypotWithDecision(input)
 	if recordErr != nil {
 		return agent.TargetHoneypotReportResult{}, recordErr
 	}
-	if decision.EndpointCorroborated {
-		input = corroboratedTargetHoneypotInput(input)
-		result, avoidErr := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "automatic_corroborated_independent_evidence")
-		return targetHoneypotReportResult(result), avoidErr
+	if decision.Changed {
+		task.Notify()
 	}
-	if decision.AssetClusterCorroborated {
-		_, applied, avoidErr := s.avoidTaskTargetHoneypotAssetBehaviorCluster(task, taskID, s.m.pg, input)
-		if avoidErr != nil {
-			return agent.TargetHoneypotReportResult{}, avoidErr
-		}
-		if applied {
-			return agent.TargetHoneypotReportResult{Status: db.TaskTargetHoneypotStatusAvoided, AutomaticAvoidanceApplied: true}, nil
-		}
-	}
-	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, evidence)
 	return agent.TargetHoneypotReportResult{RiskID: decision.Risk.ID, Status: db.TaskTargetHoneypotStatusSuspected}, nil
 }
 
@@ -1670,23 +1770,11 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	for _, asset := range assets {
 		assetLabels[asset.ID] = taskTargetHoneypotAssetLabel(asset)
 	}
-	riskIDs := make([]int64, 0, len(risks))
-	for _, risk := range risks {
-		riskIDs = append(riskIDs, risk.ID)
-	}
-	assessments, err := pg.LatestTaskTargetHoneypotLLMAssessments(taskID, riskIDs)
-	if err != nil {
-		writeTaskTargetHoneypotError(w, err)
-		return
-	}
 	items := make([]taskTargetHoneypotDTO, 0, len(risks))
 	for _, risk := range risks {
-		assessment := assessments[risk.ID]
 		items = append(items, taskTargetHoneypotDTO{
-			TaskTargetHoneypot:     risk,
-			AssetLabel:             assetLabels[risk.AssetID],
-			LLMAssessment:          assessment,
-			LLMAssessmentRetryable: targetHoneypotLLMAssessmentRetryable(task.AntiHoneypotEnabled, risk, assessment),
+			TaskTargetHoneypot: risk,
+			AssetLabel:         assetLabels[risk.AssetID],
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1799,15 +1887,16 @@ func (s *Server) reportTaskTargetHoneypot(w http.ResponseWriter, r *http.Request
 		Confidence: req.Confidence,
 	}
 	if input.Signal != "operator_review" {
-		risk, err := pg.RecordTaskTargetHoneypot(input)
+		decision, err := pg.RecordTaskTargetHoneypotWithDecision(input)
 		if err != nil {
 			writeTaskTargetHoneypotError(w, err)
 			return
 		}
-		s.queueTargetHoneypotLLMAssessment(task, risk)
-		task.Notify()
+		if decision.Changed {
+			task.Notify()
+		}
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"risk":             risk,
+			"risk":             decision.Risk,
 			"blocked_intents":  []int64{},
 			"stopping_intents": []int64{},
 		})

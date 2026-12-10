@@ -4,7 +4,40 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
+
+type testSandboxReconciler struct {
+	remainingFailures int
+	calls             int
+}
+
+func (r *testSandboxReconciler) Reconcile(context.Context) error {
+	r.calls++
+	if r.remainingFailures > 0 {
+		r.remainingFailures--
+		return errors.New("egress is unavailable")
+	}
+	return nil
+}
+
+func TestRetrySandboxSupervisorReconcileWaitsForDependencies(t *testing.T) {
+	reconciler := &testSandboxReconciler{remainingFailures: 2}
+	err := retrySandboxSupervisorReconcile(context.Background(), reconciler.Reconcile, time.Millisecond)
+	if err != nil || reconciler.calls != 3 {
+		t.Fatalf("reconcile retry: calls=%d err=%v", reconciler.calls, err)
+	}
+}
+
+func TestRetrySandboxSupervisorReconcileStopsWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reconciler := &testSandboxReconciler{}
+	err := retrySandboxSupervisorReconcile(ctx, reconciler.Reconcile, time.Millisecond)
+	if !errors.Is(err, context.Canceled) || reconciler.calls != 0 {
+		t.Fatalf("canceled reconcile: calls=%d err=%v", reconciler.calls, err)
+	}
+}
 
 type testSandboxHTTPShutdown struct {
 	shutdownErr error

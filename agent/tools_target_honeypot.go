@@ -75,16 +75,16 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 		"confidence": map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}, "description": "线索置信度"},
 	}
 	required := []string{"asset_id", "port", "scheme", "signal", "confidence"}
-	description := "登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。单一线索先记录为 suspected；仅 high 的交互陷阱/恶意文件投递，或控制面完成独立证据交叉验证后，才会规避精确端点。status 为 avoided 或 isolated 时停止访问该端点。同一资产其他未规避服务继续测试，回包以控制面的实际裁决为准。"
+	description := "登记一个具体服务端点的疑似蜜罐行为线索。仅在观察到交互陷阱、协议语义矛盾、跨请求状态矛盾或明确反制行为时调用；单一产品名、横幅、WAF、限流和普通错误页不足以确认蜜罐。必须填写实际观察到线索的授权资产、端口和协议，不得猜测。所有新线索先记录为 suspected，由 Planner 派发专用核验子意图并在检查结果后更新状态。Worker 不得自行规避、标记误报或重复核验端点。"
 	if t.worker == "planner" {
 		properties["intent_id"] = idp("实际观察该线索的已完成 Worker 意图 id；该意图必须锚定 asset_id")
 		properties["analysis_summary"] = map[string]any{
 			"type": "string", "maxLength": 2048,
 			"description": "规划摘要：归纳已完成 Worker 事实与跨服务比较，列出最强蜜罐解释、最强正常解释及待核实点；不是原始证据，不得包含内部推理或超出任务范围的要求",
 		}
-		properties["confidence"] = map[string]any{"type": "string", "enum": []string{"low", "medium"}, "description": "Planner 结论只能作为低/中置信线索，最终由蜜罐 LLM 裁定"}
+		properties["confidence"] = map[string]any{"type": "string", "enum": []string{"low", "medium"}, "description": "Planner 的线索置信度；后续由主 Agent 根据核验子意图结果裁定状态"}
 		required = append(required, "intent_id", "analysis_summary")
-		description = "将已完成 Worker 轨迹中的具体蜜罐判断交给目标蜜罐 LLM 裁定。必须填写产生观察的 intent_id、该意图锚定的 asset_id、实际端口、协议和 analysis_summary。摘要不超过 2048 字，说明已完成事实、最强蜜罐解释、最强正常解释及待核实点；它只是待核实假设，不能替代事实或直接响应。只提交固定分类与 low/medium 置信度；不能仅凭产品名/横幅上报，也不能直接隔离。suspected 回包表示需由 Runner 对精确端点做只读核验，HTTP/TCP/TLS 证据随后送入蜜罐 LLM。"
+		description = "登记主 Agent 从已完成 Worker 轨迹中整理的具体蜜罐线索。必须填写产生观察的 intent_id、该意图锚定的 asset_id、实际端口、协议和 analysis_summary。摘要不超过 2048 字，归纳事实、最强蜜罐解释、最强正常解释和待核实点；它只是线索，不能替代子 Agent 核验。只提交固定分类与 low/medium 置信度；不能仅凭产品名/横幅上报，也不能直接更新状态。后续由主 Agent 派发精确端点核验并调用 review_target_honeypot 更新状态。"
 	}
 	return t.writeExpTool(
 		"report_target_honeypot_signal",
@@ -137,10 +137,50 @@ func (t *ToolSet) reportTargetHoneypotSignal() actool.CoreTool {
 	)
 }
 
+func (t *ToolSet) reviewTargetHoneypot() actool.CoreTool {
+	return t.writeExpTool(
+		"review_target_honeypot",
+		"主 Agent 在蜜罐核验子意图完成后，结合子意图事实作出唯一状态裁定。必须引用该线索派发的核验意图；确认蜜罐用 confirmed，明确正常解释成立用 false_positive，证据不足或核验受阻用 inconclusive。此工具不能扩大目标范围。",
+		obj(map[string]any{
+			"risk_id":                idp("蜜罐线索记录 id"),
+			"verification_intent_id": idp("该线索对应的已完成核验子意图 id"),
+			"verdict": map[string]any{
+				"type": "string", "enum": []string{"confirmed", "false_positive", "inconclusive"},
+				"description": "主 Agent 对子意图结果的裁定",
+			},
+		}, "risk_id", "verification_intent_id", "verdict"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.worker != "planner" || t.taskID <= 0 || t.targetHoneypotReviewReporter == nil {
+				return actool.Errorf("蜜罐线索状态裁定仅由主 Agent 执行"), nil
+			}
+			var request struct {
+				RiskID               int64  `json:"risk_id"`
+				VerificationIntentID int64  `json:"verification_intent_id"`
+				Verdict              string `json:"verdict"`
+			}
+			if err := json.Unmarshal(in, &request); err != nil || request.RiskID <= 0 || request.VerificationIntentID <= 0 {
+				return actool.Errorf("risk_id 和 verification_intent_id 必须为正整数"), nil
+			}
+			switch request.Verdict {
+			case "confirmed", "false_positive", "inconclusive":
+			default:
+				return actool.Errorf("verdict 必须是 confirmed、false_positive 或 inconclusive"), nil
+			}
+			result, err := t.targetHoneypotReviewReporter(TargetHoneypotReview{
+				RiskID: request.RiskID, VerificationIntentID: request.VerificationIntentID, Verdict: request.Verdict,
+			})
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{"risk_id": request.RiskID, "verdict": request.Verdict, "status": result.Status})
+		},
+	)
+}
+
 func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 	return writeTool(
 		"probe_target_honeypot_services",
-		"主动核验当前意图已锚定的蜜罐服务候选。无参数时返回默认 URL 的直接响应；传 risk_id 不带 paths 时读取该服务已采集的响应，不重复请求；传 risk_id 和 1-4 个基于页面链接、资源或行为线索选出的只读路径时才发起补充探测，同一服务最多探测 8 个不同路径。请求仅使用 GET，并由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机、端口、查询参数或片段。所有 HTTP 响应都会进入对应端点的 LLM 裁定。",
+		"专用蜜罐核验子意图只核验自己绑定的单条线索。无参数时返回默认 URL 的直接响应；传 risk_id 不带 paths 时读取该服务已采集的响应，不重复请求；服务探测最多尝试两次；传 risk_id 和 1-4 个基于页面链接、资源或行为线索选出的只读路径时才发起补充探测，同一服务最多探测 8 个不同路径，每条路径最多尝试两次。请求仅使用 GET，并由服务端从当前任务资产绑定主机和端口，经专用 Runner 与任务出口发送；不能提交 URL、主机、端口、查询参数或片段。探测结果作为子 Agent 的核验事实交回主 Agent；不启动单独的 LLM 评估。",
 		obj(map[string]any{
 			"risk_id": intp("当前意图已锚定服务候选的 risk_id；省略 paths 时只读取已采集响应"),
 			"paths": map[string]any{
@@ -231,8 +271,17 @@ func (t *ToolSet) runTargetHoneypotServicePathProbes(ctx context.Context, target
 		if t.targetHoneypotAttemptedPaths == nil {
 			t.targetHoneypotAttemptedPaths = make(map[string]struct{})
 		}
+		if t.targetHoneypotPathAttempts == nil {
+			t.targetHoneypotPathAttempts = make(map[string]int)
+		}
 		if _, exists := t.targetHoneypotProbedPaths[key]; exists {
 			t.targetHoneypotProbeMu.Unlock()
+			continue
+		}
+		if t.targetHoneypotPathAttempts[key] >= maxTargetHoneypotPathAttempts {
+			t.targetHoneypotProbeMu.Unlock()
+			results = append(results, map[string]any{"path": probePath, "error": "该路径已达到重试上限"})
+			failed++
 			continue
 		}
 		if _, previouslyAttempted := t.targetHoneypotAttemptedPaths[key]; !previouslyAttempted {
@@ -251,6 +300,7 @@ func (t *ToolSet) runTargetHoneypotServicePathProbes(ctx context.Context, target
 			}
 			t.targetHoneypotAttemptedPaths[key] = struct{}{}
 		}
+		t.targetHoneypotPathAttempts[key]++
 		t.targetHoneypotProbedPaths[key] = struct{}{}
 		t.targetHoneypotProbeMu.Unlock()
 
@@ -274,8 +324,10 @@ func (t *ToolSet) runTargetHoneypotServicePathProbes(ctx context.Context, target
 }
 
 const (
-	maxTargetHoneypotProbeResults = 24
-	maxTargetHoneypotProbeBody    = 1024
+	maxTargetHoneypotProbeResults    = 24
+	maxTargetHoneypotProbeBody       = 1024
+	maxTargetHoneypotServiceAttempts = 2
+	maxTargetHoneypotPathAttempts    = 2
 )
 
 func (t *ToolSet) cachedTargetHoneypotServiceProbeResults(targets []db.TaskTargetHoneypotProbeTarget) ([]map[string]any, int) {
@@ -337,16 +389,43 @@ func compactTargetHoneypotProbeText(text string) (string, bool) {
 }
 
 func (t *ToolSet) listTargetHoneypotServiceTargets(limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
+	var targets []db.TaskTargetHoneypotProbeTarget
+	var err error
 	if t.targetHoneypotServiceTargets != nil {
-		return t.targetHoneypotServiceTargets(t.taskID, t.ownerNode, limit)
+		targets, err = t.targetHoneypotServiceTargets(t.taskID, t.ownerNode, limit)
+	} else {
+		if t.as == nil {
+			return nil, fmt.Errorf("任务资产库不可用")
+		}
+		if _, err := t.as.EnsureTaskTargetHoneypotProbeCandidates(t.taskID, t.ownerNode); err != nil {
+			return nil, fmt.Errorf("补齐当前意图的服务候选失败: %w", err)
+		}
+		targets, err = t.as.ListTaskTargetHoneypotProbeTargets(t.taskID, t.ownerNode, limit)
 	}
-	if t.as == nil {
-		return nil, fmt.Errorf("任务资产库不可用")
+	if err != nil || t.targetHoneypotVerificationRiskID <= 0 {
+		return targets, err
 	}
-	if _, err := t.as.EnsureTaskTargetHoneypotProbeCandidates(t.taskID, t.ownerNode); err != nil {
-		return nil, fmt.Errorf("补齐当前意图的服务候选失败: %w", err)
+	for _, target := range targets {
+		if target.RiskID == t.targetHoneypotVerificationRiskID {
+			return []db.TaskTargetHoneypotProbeTarget{target}, nil
+		}
 	}
-	return t.as.ListTaskTargetHoneypotProbeTargets(t.taskID, t.ownerNode, limit)
+	return nil, fmt.Errorf("风险记录 %d 不属于当前核验意图", t.targetHoneypotVerificationRiskID)
+}
+
+func (t *ToolSet) preflightTargetHoneypotService(ctx context.Context, riskID int64) (int, int, error) {
+	if t.as == nil || t.taskID <= 0 || t.ownerNode <= 0 || t.targetHoneypotServiceProbe == nil {
+		return 0, 0, fmt.Errorf("服务探测需要任务资产、当前意图和专用 Runner")
+	}
+	if riskID <= 0 || riskID != t.targetHoneypotVerificationRiskID {
+		return 0, 0, fmt.Errorf("核验意图未绑定唯一蜜罐线索")
+	}
+	targets, err := t.listTargetHoneypotServiceTargets(64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("读取当前意图的服务候选失败: %w", err)
+	}
+	_, completed, failed := t.runTargetHoneypotServiceProbes(ctx, targets)
+	return completed, failed, nil
 }
 
 func (t *ToolSet) preflightTargetHoneypotServices(ctx context.Context) (int, int, error) {
@@ -373,10 +452,19 @@ func (t *ToolSet) runTargetHoneypotServiceProbes(ctx context.Context, targets []
 		if t.targetHoneypotProbed == nil {
 			t.targetHoneypotProbed = make(map[int64]struct{})
 		}
+		if t.targetHoneypotProbeAttempts == nil {
+			t.targetHoneypotProbeAttempts = make(map[int64]int)
+		}
 		if _, done := t.targetHoneypotProbed[target.RiskID]; done {
 			t.targetHoneypotProbeMu.Unlock()
 			continue
 		}
+		if t.targetHoneypotProbeAttempts[target.RiskID] >= maxTargetHoneypotServiceAttempts {
+			t.targetHoneypotProbeMu.Unlock()
+			jobs = append(jobs, probeJob{target: target, err: fmt.Errorf("服务探测已达到重试上限")})
+			continue
+		}
+		t.targetHoneypotProbeAttempts[target.RiskID]++
 		t.targetHoneypotProbed[target.RiskID] = struct{}{}
 		t.targetHoneypotProbeMu.Unlock()
 		jobs = append(jobs, probeJob{target: target})
@@ -384,6 +472,9 @@ func (t *ToolSet) runTargetHoneypotServiceProbes(ctx context.Context, targets []
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for i := range jobs {
+		if jobs[i].err != nil {
+			continue
+		}
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()

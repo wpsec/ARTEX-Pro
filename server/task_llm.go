@@ -642,6 +642,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetRequireFindingEndpoint(t.AntiHoneypotEnabled)
 	if t.AntiHoneypotEnabled {
 		pl.SetTargetHoneypotReporter(s.targetHoneypotSignalReporterWithSource(t, "planner", false))
+		pl.SetTargetHoneypotReviewReporter(s.targetHoneypotReviewReporter(t))
 		pl.SetTargetHoneypotFactReporter(s.targetHoneypotFactReporter(t))
 		pl.SetTargetHoneypotPlannerAnalysisReporter(s.targetHoneypotPlannerAnalysisReporter(t))
 	}

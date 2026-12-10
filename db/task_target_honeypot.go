@@ -83,6 +83,7 @@ type TaskTargetHoneypotIsolation struct {
 type TaskTargetHoneypotSignalDecision struct {
 	EndpointCorroborated     bool
 	AssetClusterCorroborated bool
+	Changed                  bool
 	Risk                     *TaskTargetHoneypot
 }
 
@@ -213,6 +214,22 @@ func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHon
 const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, verified_at, verification_basis, avoided_at, isolated_at, resolved_at, target_port, target_scheme, application_protocol`
 
 const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.verified_at, risk.verification_basis, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port, risk.target_scheme, risk.application_protocol`
+
+func (d *DB) TaskTargetHoneypotByID(taskID, riskID int64) (*TaskTargetHoneypot, error) {
+	if taskID <= 0 || riskID <= 0 {
+		return nil, fmt.Errorf("%w: task and risk ids must be positive", ErrTaskTargetHoneypotInvalid)
+	}
+	risk, err := scanTaskTargetHoneypot(d.QueryRow(`
+		SELECT `+taskTargetHoneypotRiskCols+`
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+		WHERE risk.task_id=$1 AND risk.id=$2`, taskID, riskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: risk does not exist", ErrTaskTargetHoneypotNotFound)
+	}
+	return risk, err
+}
 
 // ListTaskTargetHoneypots returns task-local risk assessments. Shared assets are
 // intentionally not queried outside the task because an assessment is contextual.
@@ -476,6 +493,7 @@ func (d *DB) RecordTaskTargetHoneypotWithDecision(input TaskTargetHoneypotInput)
 		return TaskTargetHoneypotSignalDecision{}, err
 	}
 	decision.Risk = risk
+	decision.Changed = taskTargetHoneypotSignalChanged(previous, risk)
 	decision.AssetClusterCorroborated, err = taskTargetHoneypotAssetClusterCorroborated(tx, input.TaskID, hostKey)
 	if err != nil {
 		return TaskTargetHoneypotSignalDecision{}, err
@@ -484,6 +502,22 @@ func (d *DB) RecordTaskTargetHoneypotWithDecision(input TaskTargetHoneypotInput)
 		return TaskTargetHoneypotSignalDecision{}, err
 	}
 	return decision, nil
+}
+
+func taskTargetHoneypotSignalChanged(previous, current *TaskTargetHoneypot) bool {
+	if previous == nil || current == nil {
+		return previous != current
+	}
+	return previous.Status != current.Status || !sameTaskTargetHoneypotIntent(previous.IntentID, current.IntentID) ||
+		previous.Source != current.Source || previous.Signal != current.Signal || previous.Confidence != current.Confidence ||
+		previous.ApplicationProtocol != current.ApplicationProtocol
+}
+
+func sameTaskTargetHoneypotIntent(left, right *int64) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
 }
 
 func lockTaskTargetHoneypotHost(tx *sql.Tx, taskID int64, hostKey string) error {
@@ -658,10 +692,28 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 	    verification_basis=CASE WHEN task_target_honeypots.status='resolved' THEN '' ELSE task_target_honeypots.verification_basis END,
 	    avoided_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.avoided_at END,
 	    resolved_at=CASE WHEN task_target_honeypots.status='resolved' THEN NULL ELSE task_target_honeypots.resolved_at END
+		WHERE task_target_honeypots.status='resolved'
+		   OR (task_target_honeypots.status NOT IN ('avoided','isolated') AND (
+		      task_target_honeypots.intent_id IS DISTINCT FROM COALESCE(EXCLUDED.intent_id, task_target_honeypots.intent_id)
+		      OR task_target_honeypots.source IS DISTINCT FROM EXCLUDED.source
+		      OR task_target_honeypots.signal IS DISTINCT FROM EXCLUDED.signal
+		      OR task_target_honeypots.confidence IS DISTINCT FROM EXCLUDED.confidence
+		      OR task_target_honeypots.application_protocol IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.application_protocol,''), task_target_honeypots.application_protocol)
+		   ))
 	RETURNING `+taskTargetHoneypotCols,
 		input.TaskID, input.AssetID, input.IntentID, input.Source, input.Signal, input.Confidence, input.Port, input.Scheme, applicationProtocol))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: task or task asset does not exist", ErrTaskTargetHoneypotNotFound)
+		risk, lookupErr := scanTaskTargetHoneypot(queryer.QueryRow(`
+				SELECT `+taskTargetHoneypotCols+`
+				FROM task_target_honeypots risk
+				JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
+				JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+				WHERE risk.task_id=$1 AND risk.asset_id=$2 AND risk.target_port=$3 AND risk.target_scheme=$4`,
+			input.TaskID, input.AssetID, input.Port, input.Scheme))
+		if errors.Is(lookupErr, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: task or task asset does not exist", ErrTaskTargetHoneypotNotFound)
+		}
+		return risk, lookupErr
 	}
 	return risk, err
 }
@@ -783,6 +835,13 @@ func targetHoneypotContainmentNote(mode targetHoneypotContainment, applicationPr
 // avoidance; neither action restarts work implicitly.
 func (d *DB) AvoidTaskTargetHoneypot(taskID, riskID int64) (*TaskTargetHoneypotIsolation, error) {
 	return d.containTaskTargetHoneypot(taskID, riskID, automaticTargetHoneypotAvoidance)
+}
+
+func (d *DB) AvoidTaskTargetHoneypotAfterPlannerReview(taskID, riskID int64) (*TaskTargetHoneypotIsolation, error) {
+	mode := automaticTargetHoneypotAvoidance
+	mode.blockNote = "蜜罐识别与规避：主 Agent 核验后规避服务端点"
+	mode.verificationBasis = "independent_evidence"
+	return d.containTaskTargetHoneypot(taskID, riskID, mode)
 }
 
 // AvoidTaskTargetHoneypotAssetBehaviorCluster applies exact endpoint rules after
@@ -1065,6 +1124,7 @@ func (d *DB) RecordTaskTargetHoneypotCandidate(input TaskTargetHoneypotInput) (*
 				SET intent_id=COALESCE(intent_id,$3),
 				    application_protocol=COALESCE(NULLIF($4,''),application_protocol)
 				WHERE id=$1 AND task_id=$2 AND status='suspected'
+				  AND (intent_id IS NULL OR application_protocol IS DISTINCT FROM COALESCE(NULLIF($4,''),application_protocol))
 				RETURNING `+taskTargetHoneypotCols,
 				existing.ID, input.TaskID, input.IntentID, applicationProtocol))
 			if updateErr == nil {

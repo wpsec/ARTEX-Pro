@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/sandbox"
 )
@@ -213,32 +212,13 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		TaskID: report.TaskID, IntentID: report.IntentID, AssetID: assetID, Port: report.Port, Scheme: report.Scheme, Source: "detector",
 		Signal: report.Signal, Confidence: report.Confidence,
 	}
-	if agent.AutomaticTargetHoneypotAvoidanceApplies(input.Signal, input.Confidence) {
-		if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "automatic_direct_interaction_evidence"); err != nil {
-			writeErr(w, http.StatusServiceUnavailable, "高置信直接蜜罐证据规避失败")
-			return
-		}
-	} else {
-		decision, err := s.m.PG().RecordTaskTargetHoneypotWithDecision(input)
-		if err != nil {
-			writeTaskTargetHoneypotError(w, err)
-			return
-		}
-		if decision.EndpointCorroborated {
-			input = corroboratedTargetHoneypotInput(input)
-			if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "automatic_corroborated_independent_evidence"); err != nil {
-				writeErr(w, http.StatusServiceUnavailable, "独立蜜罐证据规避失败")
-				return
-			}
-		} else if decision.AssetClusterCorroborated {
-			if _, _, err := s.avoidTaskTargetHoneypotAssetBehaviorCluster(task, report.TaskID, s.m.PG(), input); err != nil {
-				writeErr(w, http.StatusServiceUnavailable, "跨服务蜜罐证据规避失败")
-				return
-			}
-		} else {
-			s.queueTargetHoneypotLLMAssessment(task, decision.Risk)
-			task.Notify()
-		}
+	decision, err := s.m.PG().RecordTaskTargetHoneypotWithDecision(input)
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
+	if decision.Changed {
+		task.Notify()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

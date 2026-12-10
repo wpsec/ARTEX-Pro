@@ -155,7 +155,7 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargets(taskID, intentID int64, 
 		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
 		JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 		WHERE task.id=$1 AND task.deleted_at IS NULL
-		  AND task.anti_honeypot_enabled AND risk.status='suspected' AND risk.signal='service_observation'
+		  AND task.anti_honeypot_enabled AND risk.status='suspected'
 		  AND risk.target_port BETWEEN 1 AND 65535
 		  AND (intent.payload->>'target_honeypot_risk_id' IS NULL
 		       OR intent.payload->>'target_honeypot_risk_id'=risk.id::text)

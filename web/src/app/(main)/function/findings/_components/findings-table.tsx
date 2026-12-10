@@ -207,10 +207,14 @@ export function FindingsTable({
                         className="truncate font-medium hover:text-primary hover:underline"
                         title="查看发现详情"
                       >
+                        {f.honeypot_suspected && <span className="mr-1 text-amber-500">【疑似蜜罐】</span>}
                         {f.name || f.vulnclass || "未分类"}
                       </Link>
                     ) : (
-                      <span className="truncate font-medium">{f.name || f.vulnclass || "未分类"}</span>
+                      <span className="truncate font-medium">
+                        {f.honeypot_suspected && <span className="mr-1 text-amber-500">【疑似蜜罐】</span>}
+                        {f.name || f.vulnclass || "未分类"}
+                      </span>
                     )}
                     <span className="truncate text-xs text-muted-foreground">{f.summary}</span>
                     <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>

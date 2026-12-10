@@ -50,6 +50,26 @@ func TestNormalizeTaskTargetHoneypotInput(t *testing.T) {
 	}
 }
 
+func TestTaskTargetHoneypotSignalChanged(t *testing.T) {
+	t.Parallel()
+	intentID := int64(9)
+	risk := &TaskTargetHoneypot{
+		IntentID: &intentID, Source: "detector", Signal: "interaction_trap", Confidence: "medium",
+		Status: TaskTargetHoneypotStatusSuspected, ApplicationProtocol: "http",
+	}
+	if !taskTargetHoneypotSignalChanged(nil, risk) {
+		t.Fatal("new clue must wake the parent Agent")
+	}
+	duplicate := *risk
+	if taskTargetHoneypotSignalChanged(risk, &duplicate) {
+		t.Fatal("duplicate clue must not wake the parent Agent")
+	}
+	duplicate.Confidence = "high"
+	if !taskTargetHoneypotSignalChanged(risk, &duplicate) {
+		t.Fatal("changed clue evidence must wake the parent Agent")
+	}
+}
+
 func TestTargetHoneypotExactRule(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -307,8 +327,7 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 	}
 	foundInconclusive := false
 	for _, candidate := range candidates {
-		if candidate.RiskID == inconclusiveRisk.ID && candidate.LLMAssessment == "inconclusive" &&
-			candidate.RecommendedVerification == "independent_request" {
+		if candidate.RiskID == inconclusiveRisk.ID && candidate.NeedsDirectProbe {
 			foundInconclusive = true
 			break
 		}
@@ -326,7 +345,7 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 	}
 }
 
-func TestUnassessedServiceCandidateReachesBoundedVerification(t *testing.T) {
+func TestSuspectedTargetHoneypotsReachBoundedVerification(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() {
 		if err := d.Close(); err != nil {
@@ -369,30 +388,39 @@ func TestUnassessedServiceCandidateReachesBoundedVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantRiskIDs[manualRisk.ID] = 18200
+	verifierID, err := exploration.AddIntent(map[string]any{
+		"summary":                 "只核验人工登记的疑似服务",
+		"target_honeypot_risk_id": manualRisk.ID,
+	}, 9, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeTargets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, verifierID, 64)
+	if err != nil || len(probeTargets) != 1 || probeTargets[0].RiskID != manualRisk.ID || probeTargets[0].Port != 18200 {
+		t.Fatalf("bound verifier targets=%+v err=%v, want only risk %d on port 18200", probeTargets, err, manualRisk.ID)
+	}
 
 	candidates, err := exploration.ListSuspectedTargetHoneypots(30)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(candidates) != 18 {
-		t.Fatalf("unassessed service candidates exposed=%d, want all 18", len(candidates))
+	if len(candidates) != 19 {
+		t.Fatalf("suspected endpoint candidates exposed=%d, want all 19", len(candidates))
 	}
 	for _, candidate := range candidates {
 		port, exists := wantRiskIDs[candidate.RiskID]
-		if !exists || !candidate.NeedsDirectProbe || candidate.LLMAssessment != "" || candidate.RecommendedVerification != "" {
-			t.Fatalf("unassessed service candidate was not exposed for direct verification: %+v", candidate)
+		if !exists || !candidate.NeedsDirectProbe {
+			t.Fatalf("suspected endpoint was not exposed for direct verification: %+v", candidate)
 		}
 		allowed, err := exploration.TargetHoneypotVerificationAllowed(candidate.RiskID, assetID)
 		if err != nil || !allowed {
-			t.Fatalf("unassessed service candidate on port %d verification allowed=%v err=%v", port, allowed, err)
+			t.Fatalf("suspected endpoint on port %d verification allowed=%v err=%v", port, allowed, err)
 		}
 		endpoint, err := assets.TargetHoneypotVerificationEndpoint(task.ID, candidate.RiskID)
 		if err != nil || endpoint.Host != "192.0.2.10" || endpoint.Port != port || endpoint.Scheme != "http" {
 			t.Fatalf("candidate on port %d was not bound to its exact endpoint: %+v err=%v", port, endpoint, err)
 		}
-	}
-	if allowed, err := exploration.TargetHoneypotVerificationAllowed(manualRisk.ID, assetID); err != nil || allowed {
-		t.Fatalf("unassessed manual report must not enter the service-probe path: allowed=%v err=%v", allowed, err)
 	}
 }
 
@@ -552,6 +580,9 @@ func TestRecordTaskTargetHoneypotCandidateIsIdempotentAndNotCorroboratingEvidenc
 	second, created, err := d.RecordTaskTargetHoneypotCandidate(input)
 	if err != nil || created || second == nil || second.ID != first.ID {
 		t.Fatalf("duplicate candidate=(%+v, created=%v), first=%+v, err=%v", second, created, first, err)
+	}
+	if !second.UpdatedAt.Equal(first.UpdatedAt) {
+		t.Fatalf("duplicate observation refreshed candidate timestamp: first=%s second=%s", first.UpdatedAt, second.UpdatedAt)
 	}
 	if _, err := d.ResolveTaskTargetHoneypot(task.ID, first.ID); err != nil {
 		t.Fatal(err)

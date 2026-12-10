@@ -19,6 +19,9 @@ import (
 // Runner protocol gateway. It must be deployed separately from the control
 // plane; only this process may receive Docker access.
 func runSandboxSupervisor(addr string, cfg sandbox.Config, tlsConfig *tls.Config) int {
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	resolver, err := sandbox.NewDockerSupervisor(cfg)
 	if err != nil {
 		log.Printf("[sandbox] 启动失败: %v", err)
@@ -29,7 +32,10 @@ func runSandboxSupervisor(addr string, cfg sandbox.Config, tlsConfig *tls.Config
 		log.Printf("[sandbox] 初始化网关失败: %v", err)
 		return 1
 	}
-	if err := resolver.Reconcile(context.Background()); err != nil {
+	if err := retrySandboxSupervisorReconcile(sigCtx, resolver.Reconcile, 5*time.Second); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return 0
+		}
 		log.Printf("[sandbox] 回收遗留任务容器失败: %v", err)
 		return 1
 	}
@@ -42,8 +48,6 @@ func runSandboxSupervisor(addr string, cfg sandbox.Config, tlsConfig *tls.Config
 	if tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
 	}
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	retryDone := make(chan struct{})
 	go func() {
 		defer close(retryDone)
@@ -86,6 +90,40 @@ func runSandboxSupervisor(addr string, cfg sandbox.Config, tlsConfig *tls.Config
 		return 1
 	}
 	return 0
+}
+
+func retrySandboxSupervisorReconcile(ctx context.Context, reconcile func(context.Context) error, retryInterval time.Duration) error {
+	if ctx == nil {
+		return errors.New("sandbox startup context is required")
+	}
+	if reconcile == nil {
+		return errors.New("sandbox reconcile function is required")
+	}
+	if retryInterval <= 0 {
+		retryInterval = 5 * time.Second
+	}
+	ticker := time.NewTicker(retryInterval)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, 15*time.Second)
+		err := reconcile(attemptCtx)
+		cancelAttempt()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("[sandbox] 依赖尚未就绪，等待后重试启动清理: %v", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 type sandboxHTTPShutdown interface {

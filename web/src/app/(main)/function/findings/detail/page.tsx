@@ -169,7 +169,11 @@ function FindingDetailInner() {
             </Link>
           </Button>
           <ShieldAlertIcon className="size-4 text-muted-foreground" />
-          <h1 className="max-w-md truncate text-sm font-semibold" title={title}>
+          <h1
+            className="max-w-md truncate text-sm font-semibold"
+            title={`${finding.honeypot_suspected ? "【疑似蜜罐】" : ""}${title}`}
+          >
+            {finding.honeypot_suspected && <span className="mr-1 text-amber-500">【疑似蜜罐】</span>}
             {title}
           </h1>
           <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">#{finding.id}</code>

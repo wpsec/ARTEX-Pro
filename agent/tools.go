@@ -53,23 +53,31 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
-	findingRecorder                FindingRecorder
-	targetHoneypotReporter         TargetHoneypotReporter
-	targetHoneypotFactReporter     TargetHoneypotFactReporter
-	targetHoneypotServiceProbe     func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)
-	targetHoneypotServicePathProbe func(context.Context, db.TaskTargetHoneypotProbeTarget, string) (map[string]any, error)
-	targetHoneypotServiceTargets   func(int64, int64, int) ([]db.TaskTargetHoneypotProbeTarget, error)
-	targetHoneypotProbeMu          sync.Mutex
-	targetHoneypotProbed           map[int64]struct{}
-	targetHoneypotProbedPaths      map[string]struct{}
-	targetHoneypotAttemptedPaths   map[string]struct{}
-	targetHoneypotProbeResults     map[int64]map[string]any
-	requireFindingEndpoint         bool
-	as                             *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs                             *db.CompanyStore // company store (optional)
-	ts                             *db.ExplorationStore
-	worker                         string
-	taskID                         int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	findingRecorder                          FindingRecorder
+	targetHoneypotReporter                   TargetHoneypotReporter
+	targetHoneypotReviewReporter             TargetHoneypotReviewReporter
+	targetHoneypotFactReporter               TargetHoneypotFactReporter
+	targetHoneypotServiceProbe               func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)
+	targetHoneypotServicePathProbe           func(context.Context, db.TaskTargetHoneypotProbeTarget, string) (map[string]any, error)
+	targetHoneypotServiceTargets             func(int64, int64, int) ([]db.TaskTargetHoneypotProbeTarget, error)
+	targetHoneypotVerificationRiskID         int64
+	targetHoneypotVerificationAssetID        int64
+	targetHoneypotVerificationFactMu         sync.Mutex
+	targetHoneypotVerificationFactInProgress bool
+	targetHoneypotVerificationFactRecorded   bool
+	targetHoneypotProbeMu                    sync.Mutex
+	targetHoneypotProbed                     map[int64]struct{}
+	targetHoneypotProbeAttempts              map[int64]int
+	targetHoneypotProbedPaths                map[string]struct{}
+	targetHoneypotAttemptedPaths             map[string]struct{}
+	targetHoneypotPathAttempts               map[string]int
+	targetHoneypotProbeResults               map[int64]map[string]any
+	requireFindingEndpoint                   bool
+	as                                       *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs                                       *db.CompanyStore // company store (optional)
+	ts                                       *db.ExplorationStore
+	worker                                   string
+	taskID                                   int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -147,6 +155,10 @@ func (t *ToolSet) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	t.targetHoneypotReporter = fn
 }
 
+func (t *ToolSet) SetTargetHoneypotReviewReporter(fn TargetHoneypotReviewReporter) {
+	t.targetHoneypotReviewReporter = fn
+}
+
 func (t *ToolSet) SetTargetHoneypotFactReporter(fn TargetHoneypotFactReporter) {
 	t.targetHoneypotFactReporter = fn
 }
@@ -154,13 +166,46 @@ func (t *ToolSet) SetTargetHoneypotFactReporter(fn TargetHoneypotFactReporter) {
 func (t *ToolSet) SetTargetHoneypotServiceProbe(fn func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error)) {
 	t.targetHoneypotServiceProbe = fn
 	t.targetHoneypotProbed = make(map[int64]struct{})
+	t.targetHoneypotProbeAttempts = make(map[int64]int)
 	t.targetHoneypotProbeResults = make(map[int64]map[string]any)
+}
+
+func (t *ToolSet) SetTargetHoneypotVerificationRiskID(riskID int64) {
+	t.targetHoneypotVerificationRiskID = riskID
+}
+
+func (t *ToolSet) SetTargetHoneypotVerificationAssetID(assetID int64) {
+	t.targetHoneypotVerificationAssetID = assetID
+}
+
+func (t *ToolSet) beginTargetHoneypotVerificationFact() bool {
+	if t.targetHoneypotVerificationRiskID <= 0 {
+		return true
+	}
+	t.targetHoneypotVerificationFactMu.Lock()
+	defer t.targetHoneypotVerificationFactMu.Unlock()
+	if t.targetHoneypotVerificationFactInProgress || t.targetHoneypotVerificationFactRecorded {
+		return false
+	}
+	t.targetHoneypotVerificationFactInProgress = true
+	return true
+}
+
+func (t *ToolSet) finishTargetHoneypotVerificationFact(recorded bool) {
+	if t.targetHoneypotVerificationRiskID <= 0 {
+		return
+	}
+	t.targetHoneypotVerificationFactMu.Lock()
+	t.targetHoneypotVerificationFactInProgress = false
+	t.targetHoneypotVerificationFactRecorded = t.targetHoneypotVerificationFactRecorded || recorded
+	t.targetHoneypotVerificationFactMu.Unlock()
 }
 
 func (t *ToolSet) setTargetHoneypotServicePathProbe(fn func(context.Context, db.TaskTargetHoneypotProbeTarget, string) (map[string]any, error)) {
 	t.targetHoneypotServicePathProbe = fn
 	t.targetHoneypotProbedPaths = make(map[string]struct{})
 	t.targetHoneypotAttemptedPaths = make(map[string]struct{})
+	t.targetHoneypotPathAttempts = make(map[string]int)
 }
 
 // SetRequireFindingEndpoint enables service-level provenance for a task whose
@@ -1539,6 +1584,28 @@ type factItem struct {
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
 }
 
+func (t *ToolSet) bindTargetHoneypotVerificationFact(item factItem) (factItem, error) {
+	if t.ownerNode <= 0 || t.targetHoneypotVerificationAssetID <= 0 {
+		return factItem{}, fmt.Errorf("核验子意图缺少绑定事实和资产")
+	}
+	if suppliedIntentID := pid(item.IntentID); suppliedIntentID > 0 && suppliedIntentID != t.ownerNode {
+		return factItem{}, fmt.Errorf("核验事实必须关联当前子意图")
+	}
+	assetIDs := pidList(item.AssetIDs)
+	if len(assetIDs) > 0 && (len(assetIDs) != 1 || assetIDs[0] != t.targetHoneypotVerificationAssetID) {
+		return factItem{}, fmt.Errorf("核验事实只能关联线索对应资产")
+	}
+	item.IntentID = json.RawMessage(strconv.FormatInt(t.ownerNode, 10))
+	if len(assetIDs) == 0 {
+		assetIDs = []int64{t.targetHoneypotVerificationAssetID}
+	}
+	item.AssetIDs = make([]json.RawMessage, 0, len(assetIDs))
+	for _, assetID := range assetIDs {
+		item.AssetIDs = append(item.AssetIDs, json.RawMessage(strconv.FormatInt(assetID, 10)))
+	}
+	return item, nil
+}
+
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
 // 批量时的默认意图（本条未给 intent_id 时用）。
 func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
@@ -1607,6 +1674,22 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			if !batch {
 				items = []factItem{a.factItem}
 			}
+			verificationFact := t.targetHoneypotVerificationRiskID > 0
+			if verificationFact && len(items) != 1 {
+				return actool.Errorf("核验子意图只能提交一条汇总事实"), nil
+			}
+			if verificationFact {
+				item, err := t.bindTargetHoneypotVerificationFact(items[0])
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				items[0] = item
+			}
+			if !t.beginTargetHoneypotVerificationFact() {
+				return actool.Errorf("核验子意图已提交事实，不能重复记录"), nil
+			}
+			factRecorded := false
+			defer func() { t.finishTargetHoneypotVerificationFact(factRecorded) }()
 			defaultIntent := pid(a.factItem.IntentID) // 顶层 intent_id = 批量默认
 
 			ids := make([]int64, len(items))
@@ -1634,6 +1717,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 					continue
 				}
 				ids[i] = id
+				if verificationFact && id > 0 {
+					factRecorded = true
+				}
 				assetIDs := pidList(it.AssetIDs)
 				if intentID > 0 {
 					reportedFacts = append(reportedFacts, TargetHoneypotFact{
@@ -2309,6 +2395,9 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	}
 	if t.targetHoneypotReporter != nil {
 		tools = append(tools, t.reportTargetHoneypotSignal())
+	}
+	if t.targetHoneypotReviewReporter != nil {
+		tools = append(tools, t.reviewTargetHoneypot())
 	}
 	return tools
 }

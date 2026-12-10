@@ -26,8 +26,9 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion          = "target-honeypot-rules-v1"
-	targetHoneypotLLMPromptVersion        = "target-honeypot-assessment-v23"
+	targetHoneypotLLMPromptVersion        = "target-honeypot-assessment-v25"
 	targetHoneypotLLMTimeout              = 20 * time.Second
+	targetHoneypotLLMMaxOutputTokens      = 2048
 	targetHoneypotLLMMaxInputBytes        = 256 << 10
 	targetHoneypotLLMRequestBodyLimit     = 64 << 10
 	targetHoneypotLLMResponseBodyLimit    = 64 << 10
@@ -1377,7 +1378,7 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 		s.engine.BeginLLMCall(strconv.FormatInt(record.TaskID, 10))
 		defer s.engine.EndLLMCall(strconv.FormatInt(record.TaskID, 10))
 	}
-	maxTokens := 512
+	maxTokens := targetHoneypotLLMMaxOutputTokens
 	if cfg.MaxTokens > 0 {
 		maxTokens = min(maxTokens, cfg.MaxTokens)
 	}
@@ -1423,6 +1424,26 @@ func targetHoneypotLLMAssessmentFailureClass(ctx context.Context, err error) str
 	return "provider_error"
 }
 
+func targetHoneypotLLMFormatRetryFeedback(err error) llm.Message {
+	reason := "JSON 结构、字段或约束不符合要求"
+	if err != nil {
+		message := err.Error()
+		switch {
+		case strings.Contains(message, "信号"):
+			reason = "信号 ID 必须来自输入、不得重复，也不能同时列为支持和反对"
+		case strings.Contains(message, "建议") || strings.Contains(message, "原因码"):
+			reason = "裁定、原因码和核验建议必须相互一致"
+		case strings.Contains(message, "对抗性分析"):
+			reason = "adversarial_analysis 必须为 1 至 1000 个字符的非空文本"
+		case strings.Contains(message, "枚举"):
+			reason = "枚举值必须严格使用 system 中给出的值"
+		case strings.Contains(message, "字段"):
+			reason = "必须包含全部规定字段，且字段类型必须正确"
+		}
+	}
+	return llm.UserText("上一轮输出未通过格式校验：" + reason + "。请只输出修正后的完整 JSON 对象，不要解释。")
+}
+
 func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, payload []byte, summary targetHoneypotLLMSummary, maxTokens int) (targetHoneypotLLMOutput, int, error) {
 	started := time.Now()
 	temp := 0.0
@@ -1454,6 +1475,7 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 			return output, int(time.Since(started).Milliseconds()), nil
 		}
 		request.System = append(request.System, targetHoneypotLLMTextFormatRetrySystem)
+		request.Messages = append(request.Messages, targetHoneypotLLMFormatRetryFeedback(parseErr))
 		message, _, _, err = provider.Complete(ctx, request)
 		if err != nil {
 			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), err
@@ -1471,6 +1493,7 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 
 	request.Tools = nil
 	request.System[len(request.System)-1] = targetHoneypotLLMTextFormatRetrySystem
+	request.Messages = append(request.Messages, targetHoneypotLLMFormatRetryFeedback(parseErr))
 	message, _, _, retryErr := provider.Complete(ctx, request)
 	if retryErr != nil {
 		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), retryErr

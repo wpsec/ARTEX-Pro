@@ -27,6 +27,7 @@ import (
 type Planner struct {
 	findingRecorder                FindingRecorder
 	targetHoneypotReporter         TargetHoneypotReporter
+	targetHoneypotReviewReporter   TargetHoneypotReviewReporter
 	targetHoneypotFactReporter     TargetHoneypotFactReporter
 	targetHoneypotAnalysisReporter TargetHoneypotPlannerAnalysisReporter
 	requireFindingEndpoint         bool
@@ -72,6 +73,10 @@ func (p *Planner) SetRequireFindingEndpoint(required bool) {
 
 func (p *Planner) SetTargetHoneypotReporter(fn TargetHoneypotReporter) {
 	p.targetHoneypotReporter = fn
+}
+
+func (p *Planner) SetTargetHoneypotReviewReporter(fn TargetHoneypotReviewReporter) {
+	p.targetHoneypotReviewReporter = fn
 }
 
 func (p *Planner) SetTargetHoneypotFactReporter(fn TargetHoneypotFactReporter) {
@@ -243,7 +248,7 @@ func ensureTargetHoneypotDirectVerificationIntent(taskID int64, assets *db.Asset
 	if taskID <= 0 || assets == nil || exploration == nil {
 		return 0, false, fmt.Errorf("蜜罐候选核验需要任务资产库和探索图")
 	}
-	candidates, err := exploration.ListSuspectedTargetHoneypots(100)
+	candidates, err := exploration.ListSuspectedTargetHoneypots(1000)
 	if err != nil {
 		return 0, false, fmt.Errorf("读取待核验蜜罐服务候选失败: %w", err)
 	}
@@ -280,7 +285,7 @@ func ensureTargetHoneypotDirectVerificationIntent(taskID int64, assets *db.Asset
 			continue
 		}
 		intentID, err := exploration.AddIntent(map[string]any{
-			"summary":                 fmt.Sprintf("对疑似蜜罐风险记录 #%d 的 %s://%s 服务执行限定只读核验，并将响应交由 LLM 对照正常服务解释评估", candidate.RiskID, endpoint.Scheme, net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port))),
+			"summary":                 fmt.Sprintf("只读核验疑似蜜罐线索 #%d：仅检查 %s://%s 的协议行为，记录支持与反对蜜罐判断的事实后交回主 Agent", candidate.RiskID, endpoint.Scheme, net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port))),
 			"target_honeypot_risk_id": candidate.RiskID,
 			"asset_ids":               []int64{candidate.AssetID},
 		}, 9, []int64{candidate.AssetID}, "planner")
@@ -546,6 +551,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
 	tsx.SetTargetHoneypotReporter(p.targetHoneypotReporter)
+	tsx.SetTargetHoneypotReviewReporter(p.targetHoneypotReviewReporter)
 	tsx.SetTargetHoneypotFactReporter(p.targetHoneypotFactReporter)
 	tsx.SetRequireFindingEndpoint(p.requireFindingEndpoint)
 	if as != nil {
@@ -558,17 +564,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
-	if p.targetHoneypotReporter != nil && as != nil {
-		if intentID, pending, err := ensureTargetHoneypotServiceAuditIntent(taskID, as, ts); err != nil {
-			return false, "", err
-		} else if pending {
-			log.Printf("[target-honeypot] task %d 服务清单核验意图 #%d 尚未完成，本轮延后目标裁定", taskID, intentID)
-			return false, "", nil
-		}
+	if p.targetHoneypotReviewReporter != nil && as != nil {
 		if intentID, created, err := ensureTargetHoneypotDirectVerificationIntent(taskID, as, ts); err != nil {
 			return false, "", err
 		} else if created {
-			log.Printf("[target-honeypot] task %d 为未评估服务候选创建限定核验意图 #%d", taskID, intentID)
+			log.Printf("[target-honeypot] task %d 为待核验线索创建子意图 #%d", taskID, intentID)
 			return false, "", nil
 		}
 	}

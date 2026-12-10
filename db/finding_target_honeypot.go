@@ -76,7 +76,7 @@ const findingTargetHoneypotSuspectedSQL = `EXISTS (
 	FROM task_target_honeypots risk
 	JOIN exploration_nodes node ON node.id=f.node_id
 	WHERE risk.task_id=f.task_id
-	  AND risk.status='suspected'
+	  AND risk.status IN ('suspected','avoided','isolated')
 	  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
 	  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
 	  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
@@ -119,7 +119,7 @@ func findingTargetEndpointSuspected(queryer findingTargetHoneypotQueryer, taskID
 		SELECT 1
 		FROM task_target_honeypots
 		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
-		  AND status='suspected'
+		  AND status IN ('suspected','avoided','isolated')
 	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&suspected)
 	return suspected, err
 }
@@ -215,7 +215,7 @@ func (d *DB) FindingTargetHoneypotSuppressed(findingID int64) (bool, error) {
 }
 
 // FindingTargetHoneypotSuspected reports whether this finding's exact endpoint
-// has an unresolved low-confidence honeypot assessment.
+// is suspected, avoided, or isolated as a honeypot.
 func (d *DB) FindingTargetHoneypotSuspected(findingID int64) (bool, error) {
 	if findingID <= 0 {
 		return false, fmt.Errorf("%w: finding_id 必须为正整数", ErrFindingTargetEndpointInvalid)
@@ -239,8 +239,8 @@ func (d *DB) TaskTargetHoneypotReportSuppressed(taskID int64) (bool, error) {
 	return suppressed, err
 }
 
-// SuspectedFindingNodeIDs returns exact-endpoint findings that remain
-// deliverable but require a visible suspected-honeypot warning.
+// SuspectedFindingNodeIDs returns exact-endpoint findings that require a visible
+// suspected-honeypot warning, including findings hidden after avoidance/isolation.
 func (d *DB) SuspectedFindingNodeIDs(taskID int64) (map[int64]struct{}, error) {
 	result := map[int64]struct{}{}
 	if taskID <= 0 {

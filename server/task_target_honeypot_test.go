@@ -1,13 +1,11 @@
 package server
 
 import (
-	"encoding/json"
 	"sync"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/notify"
 )
 
 func TestCorroboratesTargetHoneypotSignal(t *testing.T) {
@@ -140,7 +138,7 @@ func TestTargetHoneypotTCPHTTPFallbackMustMatchAnchoredEndpoint(t *testing.T) {
 	}
 }
 
-func TestTargetHoneypotReporterAvoidsMediumConfidenceEndpoint(t *testing.T) {
+func TestTargetHoneypotReporterKeepsClueSuspectedUntilParentReview(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("PostgreSQL unavailable: %v", err)
@@ -201,35 +199,92 @@ func TestTargetHoneypotReporterAvoidsMediumConfidenceEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Status != db.TaskTargetHoneypotStatusAvoided || !second.AutomaticAvoidanceApplied {
-		t.Fatalf("medium-confidence result=%+v", second)
+	if second.Status != db.TaskTargetHoneypotStatusSuspected || second.AutomaticAvoidanceApplied {
+		t.Fatalf("corroborating clue must remain suspected until parent review: %+v", second)
 	}
 	risks, err = m.pg.ListTaskTargetHoneypots(taskID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var avoided *db.TaskTargetHoneypot
-	for _, risk := range risks {
-		if risk.Status == db.TaskTargetHoneypotStatusAvoided {
-			avoided = risk
-			break
-		}
+	if len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusSuspected || risks[0].Verified || risks[0].BlockRuleID != nil {
+		t.Fatalf("corroborating clues changed status before parent review: %+v", risks)
 	}
-	if avoided == nil || avoided.Source != "aggregator" || avoided.Signal != "corroborated_behavior" || avoided.Confidence != "medium" ||
-		!avoided.Verified || avoided.VerificationBasis != "independent_evidence" {
-		t.Fatalf("independent evidence did not verify and avoid endpoint: risks=%+v", risks)
+}
+
+func TestTargetHoneypotReviewRequiresFactFromCompletedChild(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("PostgreSQL unavailable: %v", err)
 	}
-	var raw []byte
-	if err := m.pg.QueryRow(`SELECT snapshot FROM notification_events WHERE kind=$1 AND snapshot->>'task_id'=$2 ORDER BY id DESC LIMIT 1`,
-		notify.EventTaskHoneypotDetected, task.ID).Scan(&raw); err != nil {
-		t.Fatalf("读取蜜罐通知快照失败: %v", err)
+	defer m.Close()
+
+	task, err := m.CreateTask("蜜罐子任务交接", "核验事实必须先交回主 Agent", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var snapshot notify.Snapshot
-	if err := json.Unmarshal(raw, &snapshot); err != nil {
-		t.Fatalf("解析蜜罐通知快照失败: %v", err)
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(snapshot.HoneypotEndpoints) != 1 || snapshot.HoneypotEndpoints[0] != "https://127.0.0.1:9445" {
-		t.Fatalf("蜜罐通知必须保存精确服务地址，得到 %v", snapshot.HoneypotEndpoints)
+	if _, err := m.pg.Exec(`UPDATE tasks SET anti_honeypot_enabled=true WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	task.AntiHoneypotEnabled = true
+	assetID, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://127.0.0.1:9449", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk, err := m.pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: assetID, Port: 9449, Scheme: "https",
+		Source: "worker", Signal: "inconsistent_service", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID, err := task.Store.AddIntent(map[string]any{
+		"summary":                 "只读核验疑似蜜罐线索",
+		"target_honeypot_risk_id": risk.ID,
+		"asset_ids":               []int64{assetID},
+	}, 9, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(childID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	server := &Server{m: m}
+	reporter := server.targetHoneypotReviewReporter(task)
+	if reporter == nil {
+		t.Fatal("主 Agent 蜜罐裁定 reporter 不可用")
+	}
+	review := agent.TargetHoneypotReview{RiskID: risk.ID, VerificationIntentID: childID, Verdict: "confirmed"}
+	if _, err := reporter(review); err == nil {
+		t.Fatal("没有子 Agent 事实时主 Agent 不应更新线索状态")
+	}
+	unchanged, err := m.pg.TaskTargetHoneypotByID(taskID, risk.ID)
+	if err != nil || unchanged.Status != db.TaskTargetHoneypotStatusSuspected {
+		t.Fatalf("无核验事实时线索状态变化: risk=%+v err=%v", unchanged, err)
+	}
+
+	factID, err := task.Store.AddNode(db.KindFact, map[string]any{
+		"summary":  "精确端点预检观察支持蜜罐判断",
+		"evidence": "只读预检返回与服务声明矛盾的协议响应",
+	}, 5, "confirmed", "worker", []int64{assetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.Link(childID, db.RelYields, factID); err != nil {
+		t.Fatal(err)
+	}
+	result, err := reporter(review)
+	if err != nil {
+		t.Fatalf("子 Agent 提交事实后主 Agent 裁定失败: %v", err)
+	}
+	updated, err := m.pg.TaskTargetHoneypotByID(taskID, risk.ID)
+	if err != nil || result.Status != db.TaskTargetHoneypotStatusAvoided || updated.Status != db.TaskTargetHoneypotStatusAvoided || !updated.Verified {
+		t.Fatalf("主 Agent 裁定后状态未更新: result=%+v risk=%+v err=%v", result, updated, err)
 	}
 }
 
@@ -311,29 +366,14 @@ func TestPlannerHoneypotSignalRequiresCompletedAnchoredIntent(t *testing.T) {
 		risks[0].IntentID == nil || *risks[0].IntentID != intentID {
 		t.Fatalf("Planner signal was not stored with its bounded provenance: risks=%+v err=%v", risks, err)
 	}
-	var assessmentID int64
-	if err := m.pg.QueryRow(`SELECT id FROM task_target_honeypot_llm_assessments WHERE risk_id=$1 ORDER BY id DESC LIMIT 1`, result.RiskID).Scan(&assessmentID); err != nil {
-		t.Fatalf("读取 Planner 交接的蜜罐 LLM 评估失败: %v", err)
+	var assessmentCount int
+	if err := m.pg.QueryRow(`SELECT count(*) FROM task_target_honeypot_llm_assessments WHERE task_id=$1 AND risk_id=$2`, taskID, result.RiskID).Scan(&assessmentCount); err != nil {
+		t.Fatalf("检查是否启动独立 LLM 研判失败: %v", err)
 	}
-	payload, err := m.pg.TaskTargetHoneypotLLMAssessmentInput(taskID, assessmentID)
-	if err != nil {
-		t.Fatal(err)
+	if assessmentCount != 0 {
+		t.Fatalf("线索上报启动了独立 LLM 研判 %d 次", assessmentCount)
 	}
-	var summary targetHoneypotLLMSummary
-	if err := json.Unmarshal(payload, &summary); err != nil {
-		t.Fatal(err)
-	}
-	if len(summary.RelatedFacts) != 1 || summary.RelatedFacts[0].FactID != factID ||
-		summary.RelatedFacts[0].IntentID != intentID || summary.RelatedFacts[0].IntentState != "done" ||
-		summary.RelatedFacts[0].Detail == "" || summary.RelatedFacts[0].Evidence == "" {
-		t.Fatalf("Planner 完成的资产事实没有随线索进入 LLM 输入: %+v", summary.RelatedFacts)
-	}
-	if summary.PlannerAnalysisSummary != signal.AnalysisSummary {
-		t.Fatalf("Planner 分析摘要没有进入 LLM 输入: got %q want %q", summary.PlannerAnalysisSummary, signal.AnalysisSummary)
-	}
-	if summary.RelatedFacts[0].FactID == pendingFactID {
-		t.Fatal("尚未完成 Worker 意图的事实不能进入蜜罐裁定")
-	}
+	_ = pendingFactID
 }
 
 func TestTargetHoneypotReporterAvoidsConcurrentCorroboratedEndpoint(t *testing.T) {
@@ -410,7 +450,7 @@ func TestTargetHoneypotReporterAvoidsConcurrentCorroboratedEndpoint(t *testing.T
 	}
 
 	risks, err := m.pg.ListTaskTargetHoneypots(taskID)
-	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusAvoided || risks[0].Source != "aggregator" {
-		t.Fatalf("independent evidence must avoid the endpoint: risks=%+v err=%v", risks, err)
+	if err != nil || len(risks) != 1 || risks[0].Status != db.TaskTargetHoneypotStatusSuspected || risks[0].BlockRuleID != nil {
+		t.Fatalf("concurrent clues must remain suspected until parent review: risks=%+v err=%v", risks, err)
 	}
 }

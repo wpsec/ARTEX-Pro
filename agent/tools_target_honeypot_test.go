@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -129,18 +131,65 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 		"不把产品名列表作为结论",
 		"单个产品标识",
 		"不足以确认蜜罐",
-		"单一线索一律先记录为 suspected",
-		"交叉验证",
-		"回放自动预检已采集的默认 URL 响应",
-		"不会重复发送请求",
-		"由观察推导的只读路径",
-		"同一服务最多补充 8 个不同路径",
-		"automatic_avoidance_applied",
-		"同一资产其他未规避服务继续测试",
+		"所有线索先保持 suspected",
+		"review_target_honeypot",
 	} {
 		if !strings.Contains(targetHoneypotWorkerGuidance, phrase) {
 			t.Errorf("蜜罐识别提示缺少规则 %q", phrase)
 		}
+	}
+}
+
+func TestTargetHoneypotVerificationGuidanceIsSinglePass(t *testing.T) {
+	for _, phrase := range []string{"一次只读预检", "不再发起网络请求", "一次 record_fact", "立即结束", "不得自行更新蜜罐状态"} {
+		if !strings.Contains(targetHoneypotVerificationWorkerGuidance, phrase) {
+			t.Errorf("核验子任务提示缺少规则 %q", phrase)
+		}
+	}
+
+	tools := NewToolSet(nil, "worker")
+	tools.SetTargetHoneypotReporter(func(TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
+		return TargetHoneypotReportResult{Status: "suspected"}, nil
+	})
+	tools.SetTargetHoneypotServiceProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		return map[string]any{}, nil
+	})
+	names := toolNames(targetHoneypotVerificationTools(tools.WorkerTools()))
+	if len(names) != 1 || names[0] != "record_fact" {
+		t.Fatalf("核验子任务可用工具=%v，期望只有 record_fact", names)
+	}
+}
+
+func TestTargetHoneypotVerificationFactIsBoundAndSingleUse(t *testing.T) {
+	tools := NewToolSet(nil, "worker")
+	tools.SetOwnerNode(34)
+	tools.SetTargetHoneypotVerificationRiskID(8)
+	tools.SetTargetHoneypotVerificationAssetID(99)
+
+	bound, err := tools.bindTargetHoneypotVerificationFact(factItem{Summary: "核验结论"})
+	if err != nil || pid(bound.IntentID) != 34 || !reflect.DeepEqual(pidList(bound.AssetIDs), []int64{99}) {
+		t.Fatalf("unattributed fact was not bound to child intent and clue asset: fact=%+v err=%v", bound, err)
+	}
+	if _, err := tools.bindTargetHoneypotVerificationFact(factItem{Summary: "越权事实", IntentID: json.RawMessage("35")}); err == nil {
+		t.Fatal("verification fact accepted another intent")
+	}
+	if _, err := tools.bindTargetHoneypotVerificationFact(factItem{Summary: "越权资产", AssetIDs: []json.RawMessage{json.RawMessage("100")}}); err == nil {
+		t.Fatal("verification fact accepted another asset")
+	}
+
+	if !tools.beginTargetHoneypotVerificationFact() {
+		t.Fatal("first fact reservation was rejected")
+	}
+	if tools.beginTargetHoneypotVerificationFact() {
+		t.Fatal("concurrent fact submission was accepted")
+	}
+	tools.finishTargetHoneypotVerificationFact(false)
+	if !tools.beginTargetHoneypotVerificationFact() {
+		t.Fatal("failed write did not release the fact reservation")
+	}
+	tools.finishTargetHoneypotVerificationFact(true)
+	if tools.beginTargetHoneypotVerificationFact() {
+		t.Fatal("verification child accepted a second fact")
 	}
 }
 
@@ -188,13 +237,14 @@ func TestPlannerToolsExposeTargetHoneypotReporterOnlyWhenWired(t *testing.T) {
 
 func TestTargetHoneypotPlannerGuidanceRequiresStructuredHandoff(t *testing.T) {
 	for _, phrase := range []string{
-		"report_target_honeypot_signal",
-		"已完成 Worker 意图",
-		"low 或 medium",
+		"每条具有精确资产",
+		"核验子意图",
+		"review_target_honeypot",
+		"confirmed",
+		"false_positive",
+		"inconclusive",
 		"risk_id",
-		"HTTP/TCP/TLS",
-		"正常服务",
-		"analysis_summary",
+		"不能因 inconclusive",
 	} {
 		if !strings.Contains(targetHoneypotPlannerGuidance, phrase) {
 			t.Errorf("Planner 蜜罐提示缺少规则 %q", phrase)
@@ -267,6 +317,68 @@ func TestPreflightTargetHoneypotServicesProbesAllTargetsAndRetriesFailures(t *te
 		if attempts[target.RiskID] != want {
 			t.Errorf("risk %d attempts=%d, want %d", target.RiskID, attempts[target.RiskID], want)
 		}
+	}
+}
+
+func TestPreflightTargetHoneypotServiceProbesOnlyBoundRisk(t *testing.T) {
+	targets := []db.TaskTargetHoneypotProbeTarget{
+		{RiskID: 7, AssetID: 99, Host: "192.0.2.1", Port: 8080, Scheme: "http"},
+		{RiskID: 8, AssetID: 99, Host: "192.0.2.1", Port: 8443, Scheme: "https"},
+		{RiskID: 9, AssetID: 99, Host: "192.0.2.1", Port: 9000, Scheme: "tcp"},
+	}
+	tools := NewToolSet(nil, "worker")
+	tools.SetTaskID(12)
+	tools.SetOwnerNode(34)
+	tools.SetTargetHoneypotVerificationRiskID(8)
+	tools.as = &db.AssetStore{}
+	tools.targetHoneypotServiceTargets = func(taskID, intentID int64, limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
+		if taskID != 12 || intentID != 34 || limit != 64 {
+			return nil, errors.New("candidate lookup escaped the active task or intent")
+		}
+		return targets, nil
+	}
+	var probed []int64
+	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		probed = append(probed, target.RiskID)
+		return map[string]any{"risk_id": target.RiskID}, nil
+	})
+
+	completed, failed, err := tools.preflightTargetHoneypotService(context.Background(), 8)
+	if err != nil || completed != 1 || failed != 0 {
+		t.Fatalf("single-risk preflight=(%d completed, %d failed), err=%v", completed, failed, err)
+	}
+	if len(probed) != 1 || probed[0] != 8 {
+		t.Fatalf("single-risk preflight probed risks %v, want [8]", probed)
+	}
+	if _, _, err := tools.preflightTargetHoneypotService(context.Background(), 7); err == nil {
+		t.Fatal("preflight accepted a risk outside the child intent binding")
+	}
+}
+
+func TestPreflightTargetHoneypotServiceStopsAfterOneRetry(t *testing.T) {
+	target := db.TaskTargetHoneypotProbeTarget{RiskID: 8, AssetID: 99, Host: "192.0.2.1", Port: 8443, Scheme: "https"}
+	tools := NewToolSet(nil, "worker")
+	tools.SetTaskID(12)
+	tools.SetOwnerNode(34)
+	tools.SetTargetHoneypotVerificationRiskID(target.RiskID)
+	tools.as = &db.AssetStore{}
+	tools.targetHoneypotServiceTargets = func(int64, int64, int) ([]db.TaskTargetHoneypotProbeTarget, error) {
+		return []db.TaskTargetHoneypotProbeTarget{target}, nil
+	}
+	probeCalls := 0
+	tools.SetTargetHoneypotServiceProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		probeCalls++
+		return nil, errors.New("runner unavailable")
+	})
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		completed, failed, err := tools.preflightTargetHoneypotService(context.Background(), target.RiskID)
+		if err != nil || completed != 0 || failed != 1 {
+			t.Fatalf("attempt %d=(%d completed, %d failed), err=%v", attempt, completed, failed, err)
+		}
+	}
+	if probeCalls != maxTargetHoneypotServiceAttempts {
+		t.Fatalf("persistent failure triggered %d probes, want at most %d", probeCalls, maxTargetHoneypotServiceAttempts)
 	}
 }
 
@@ -408,6 +520,10 @@ func TestTargetHoneypotServicePathProbesAreBoundedAndRetryable(t *testing.T) {
 	_, completed, failed = failureTools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/failed-0"})
 	if completed != 0 || failed != 1 || failureCalls != 9 {
 		t.Fatalf("retrying a failed path was blocked or skipped: completed=%d failed=%d calls=%d", completed, failed, failureCalls)
+	}
+	_, completed, failed = failureTools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/failed-0"})
+	if completed != 0 || failed != 1 || failureCalls != 9 {
+		t.Fatalf("failed path exceeded one retry: completed=%d failed=%d calls=%d", completed, failed, failureCalls)
 	}
 }
 

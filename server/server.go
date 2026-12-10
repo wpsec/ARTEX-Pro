@@ -896,7 +896,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/security-events", s.taskSecurityEvents)
 	mux.HandleFunc("GET /api/tasks/{id}/target-honeypots", s.taskTargetHoneypots)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots", s.reportTaskTargetHoneypot)
-	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/llm-assessment/retry", s.retryTaskTargetHoneypotLLMAssessment)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/isolate", s.isolateTaskTargetHoneypot)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/resolve", s.resolveTaskTargetHoneypot)
 	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{riskID}/restore", s.restoreTaskTargetHoneypot)
@@ -4563,6 +4562,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	allFindings := findings
 	findings, err = s.reportableTaskFindings(t.ID, findings)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -4578,6 +4578,20 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐风险状态")
 		return
 	}
+	reportableNodeIDs := make(map[int64]struct{}, len(findings))
+	for _, finding := range findings {
+		reportableNodeIDs[finding.ID] = struct{}{}
+	}
+	suppressedHoneypotFindings := make([]*db.Node, 0)
+	for _, finding := range allFindings {
+		if _, isSuspected := suspected[finding.ID]; !isSuspected {
+			continue
+		}
+		if _, isReportable := reportableNodeIDs[finding.ID]; isReportable {
+			continue
+		}
+		suppressedHoneypotFindings = append(suppressedHoneypotFindings, finding)
+	}
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
@@ -4587,7 +4601,8 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings, SuspectedFindingNodeIDs: suspected,
+		AssetCounts: counts, Findings: findings, SuppressedHoneypotFindings: suppressedHoneypotFindings,
+		SuspectedFindingNodeIDs: suspected,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

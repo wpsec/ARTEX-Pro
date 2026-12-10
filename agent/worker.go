@@ -114,6 +114,11 @@ func WorkerSessionID(explorationID, intentID int64) string {
 
 const workerChatMarkerPrefix = "<!-- ARTEX_WORKER_CHAT:"
 
+const (
+	targetHoneypotVerificationMaxTurns = 2
+	targetHoneypotVerificationMaxTime  = 5 * time.Minute
+)
+
 func workerChatMarker(requestID string) string {
 	return workerChatMarkerPrefix + requestID + " -->"
 }
@@ -244,6 +249,15 @@ func toolsExcept(tools []actool.CoreTool, exclude ...string) []actool.CoreTool {
 		}
 	}
 	return out
+}
+
+func targetHoneypotVerificationTools(tools []actool.CoreTool) []actool.CoreTool {
+	for _, tool := range tools {
+		if tool.Name() == "record_fact" {
+			return []actool.CoreTool{tool}
+		}
+	}
+	return nil
 }
 
 func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
@@ -420,6 +434,24 @@ func renderIntentTask(intent *db.Node) string {
 	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
 }
 
+func isTargetHoneypotVerificationIntent(intent *db.Node) bool {
+	_, ok := targetHoneypotVerificationRiskID(intent)
+	return ok
+}
+
+func targetHoneypotVerificationRiskID(intent *db.Node) (int64, bool) {
+	if intent == nil || len(intent.Payload) == 0 {
+		return 0, false
+	}
+	var payload struct {
+		RiskID int64 `json:"target_honeypot_risk_id"`
+	}
+	if err := json.Unmarshal(intent.Payload, &payload); err != nil {
+		return 0, false
+	}
+	return payload.RiskID, payload.RiskID > 0
+}
+
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
 // launch USER message for AWARENESS ONLY. The framing is deliberately strong: the overview
 // must NOT widen the worker's job — it still does only its assigned intent. Its sole
@@ -462,6 +494,7 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 }
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	verificationRiskID, verificationIntent := targetHoneypotVerificationRiskID(intent)
 	runProxyAddr := w.proxyAddr
 	scopedEgress, networkRestricted, err := taskScopedEgressForRun(ctx, w.proxyAddr, as, taskID, intent)
 	if err != nil {
@@ -505,7 +538,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// Run the WAF preflight before the model chooses its first network action. The
 	// result is emitted through the ordinary activity path, so Engine applies the
 	// same low-noise and pause policy as it does for a later tool observation.
-	if !isolationEnabled && tsx.preflightWAFW00F(ctx, intent, emit) && scopedEgress != nil {
+	if !verificationIntent && !isolationEnabled && tsx.preflightWAFW00F(ctx, intent, emit) && scopedEgress != nil {
 		scopedEgress.EnableWAFNoiseReduction()
 	}
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools; Bash is
@@ -517,7 +550,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		TaskID: taskID, IntentID: intent.ID, WorkingDir: runDir, ProxyAddr: runProxyAddr, ProxyCACert: w.proxyCACert,
 		TargetHoneypotDetectionReporter: w.targetHoneypotHTTPReporter,
 	}
-	if w.targetHoneypotReporter != nil {
+	if verificationIntent && w.targetHoneypotReporter != nil {
+		tsx.SetTargetHoneypotVerificationRiskID(verificationRiskID)
+		assetIDs := intentAssetIDs(intent)
+		if len(assetIDs) != 1 || assetIDs[0] <= 0 {
+			return "", WriteCounts{}, fmt.Errorf("蜜罐核验子意图必须绑定唯一资产")
+		}
+		tsx.SetTargetHoneypotVerificationAssetID(assetIDs[0])
 		httpProbe, canProbeHTTP := runner.(TaskHTTPExecutor)
 		tcpProbe, canProbeTCP := runner.(TaskTCPProbeExecutor)
 		if canProbeHTTP || canProbeTCP {
@@ -531,29 +570,48 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	if tsx.targetHoneypotServiceProbe != nil {
-		probed, failed, err := tsx.preflightTargetHoneypotServices(ctx)
+	verificationEvidence := ""
+	if verificationIntent && tsx.targetHoneypotServiceProbe != nil {
+		probed, failed, err := tsx.preflightTargetHoneypotService(ctx, verificationRiskID)
 		if err != nil {
 			log.Printf("[target-honeypot] task %d intent %d preflight failed: %v", taskID, intent.ID, err)
 			return "", WriteCounts{}, fmt.Errorf("蜜罐服务预检失败: %w", err)
-		} else {
-			log.Printf("[target-honeypot] task %d intent %d preflight probed=%d failed=%d", taskID, intent.ID, probed, failed)
 		}
+		log.Printf("[target-honeypot] task %d intent %d preflight probed=%d failed=%d", taskID, intent.ID, probed, failed)
+		results, _ := tsx.cachedTargetHoneypotServiceProbeResults([]db.TaskTargetHoneypotProbeTarget{{RiskID: verificationRiskID}})
+		if len(results) == 0 {
+			verificationEvidence = fmt.Sprintf("risk_id=%d；精确端点只读预检未取得响应（成功 %d 次，失败 %d 次）。当前没有足够证据判断是否为蜜罐。", verificationRiskID, probed, failed)
+		} else if encoded, err := json.Marshal(results[0]); err != nil {
+			return "", WriteCounts{}, fmt.Errorf("编码蜜罐核验证据失败: %w", err)
+		} else {
+			verificationEvidence = fmt.Sprintf("risk_id=%d；精确端点只读预检结果：%s", verificationRiskID, encoded)
+		}
+	} else if verificationIntent {
+		verificationEvidence = fmt.Sprintf("risk_id=%d；专用 Runner 不支持该协议的只读预检，未取得端点响应。当前没有足够证据判断是否为蜜罐。", verificationRiskID)
 	}
 	domainTools := tsx.WorkerTools()
-	if isolationEnabled {
+	if verificationIntent {
+		domainTools = targetHoneypotVerificationTools(domainTools)
+	} else if isolationEnabled {
 		// WAF 预检会直接启动宿主进程；隔离执行时由 Runner 内的 Bash
 		// 按需调用同一工具，避免目标请求和响应穿过控制面。
 		domainTools = toolsExcept(domainTools, "detect_wafw00f")
 	}
-	base := append(domainTools, w.extraTools...)
-	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
-	// 收敛工具面、减少低价值调用。远程模式以 Runner-local 同名工具替代本地文件工具。
-	base = append(base, defaultToolsExcept(workerDefaultToolExclusions(isolationEnabled)...)...)
-	base = append(base, runner.FileTools(commandRun)...)
-	base = append(base, runner.BashTool(commandRun))
+	base := domainTools
+	if !verificationIntent {
+		base = append(base, w.extraTools...)
+		// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
+		// 收敛工具面、减少低价值调用。远程模式以 Runner-local 同名工具替代本地文件工具。
+		base = append(base, defaultToolsExcept(workerDefaultToolExclusions(isolationEnabled)...)...)
+		base = append(base, runner.FileTools(commandRun)...)
+		base = append(base, runner.BashTool(commandRun))
+	}
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
+	if verificationIntent {
+		tools = targetHoneypotVerificationTools(tools)
+		def = DeferredInfo{}
+	}
 
 	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
 	// 原始数据一起放进 system prompt：system 每次 run 都重新拼一遍、绝不会被 compaction 压掉，
@@ -565,10 +623,16 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
+	overview := ""
+	if !verificationIntent {
+		overview = renderWorkerGraphOverview(tsx.graphOverviewData())
+	}
 	sysBody := workerSystem(runProxyAddr, w.proxyCACert, w.workDir, runDir, isolationEnabled)
 	if w.targetHoneypotReporter != nil {
 		sysBody += "\n\n" + targetHoneypotWorkerGuidance
+	}
+	if verificationIntent {
+		sysBody += "\n\n" + targetHoneypotVerificationWorkerGuidance
 	}
 	if networkRestricted {
 		sysBody += "\n\n【红队专项执行约束】使用完整测试工具链完成当前意图。只测试已确认资产；CDN、WAF 与共享入口 IP 仅作关联地址，禁止把它们作为独立 IP 扫描目标。不得绕过任务出口、拦截规则或 WAF 暂停状态。"
@@ -606,6 +670,18 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
+	maxTurns := w.maxTurns
+	if verificationIntent {
+		if maxTurns <= 0 || maxTurns > targetHoneypotVerificationMaxTurns {
+			maxTurns = targetHoneypotVerificationMaxTurns
+		}
+		if maxDur <= 0 || maxDur > targetHoneypotVerificationMaxTime {
+			maxDur = targetHoneypotVerificationMaxTime
+			if tc.DeadlineUnix == 0 || tc.DeadlineUnix-time.Now().Unix() > int64(targetHoneypotVerificationMaxTime.Seconds()) {
+				clamped = false
+			}
+		}
+	}
 	settle := wrapupSettlement("worker", []string{"Bash"})
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
@@ -620,12 +696,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		PermissionMode:  permission.ModeBypass,
 		// WebFetch 在代理失败时会直连回退。隔离 Runner 模式也必须禁用它，
 		// 否则目标响应仍会由控制面进程处理；目标 HTTP 操作改由 Runner Bash 完成。
-		EnableWebFetch: allowsLocalWebFetch(networkRestricted, isolationEnabled),
+		EnableWebFetch: !verificationIntent && allowsLocalWebFetch(networkRestricted, isolationEnabled),
 		WebFetchProxy:  runProxyAddr,
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       w.webSearch.Enabled && !networkRestricted,
+		EnableWebSearch:       !verificationIntent && w.webSearch.Enabled && !networkRestricted,
 		WebSearchBackend:      w.webSearch.Backend,
 		BraveSearchAPIKey:     w.webSearch.BraveKey,
 		TavilySearchAPIKey:    w.webSearch.TavilyKey,
@@ -636,7 +712,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// Bash 的环境由 command runner 提供。蜜罐识别与规避路径不从控制面进程继承环境变量。
 		BashEnv:    runner.BashEnv(commandRun),
 		WorkingDir: runDir,
-		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
+		MaxTurns:   maxTurns,
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
 		// 距 deadline 剩余),让本 run 在任务到点时自然进收尾(见 taskclock.go)。
 		MaxDuration: maxDur,
@@ -655,7 +731,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
 	}
-	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
+	if w.tx != nil && !verificationIntent { // verifier runs are deliberately fresh, bounded handoffs
 		opts.Transcript = w.tx
 		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
 	}
@@ -670,13 +746,18 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 这条启动 user 消息只承载【全局态势 overview】——可降级的了解大局信息，压掉无碍。
 	// overview 罕见地 marshal 失败为空时，回退一句启动词，避免首轮出现空 user 消息。
 	input := overview
+	if verificationIntent {
+		input = verificationEvidence
+	}
 	if strings.TrimSpace(input) == "" {
 		input = "开始执行 system 里领到的意图：只做它、只产生事实、assets、finding、做完即停。"
 	}
 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
-	noaSession := WorkerSessionID(ts.ID(), intent.ID)
-	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
+	if !verificationIntent {
+		noaSession := WorkerSessionID(ts.ID(), intent.ID)
+		enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
+	}
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
@@ -686,7 +767,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// session exists the worker continues from where it left off instead of
 	// restarting from scratch.
 	alreadyRecorded := false
-	if w.tx != nil {
+	if w.tx != nil && !verificationIntent {
 		_ = s.Resume(opts.SessionID)
 		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
 		if len(s.Messages()) > 0 && message == "" {
