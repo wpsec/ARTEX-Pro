@@ -26,12 +26,14 @@ STAGES = (
 MINIMUM_HOLDOUT_PER_CLASS = 20
 MINIMUM_HOLDOUT_GROUPS = 2
 COMPARISON_METRICS = (
-    "honeypot_flag_recall", "honeypot_confirmation_recall", "normal_false_positive_rate",
+    "honeypot_flag_recall", "honeypot_confirmation_recall", "honeypot_evidence_linked_confirmation_recall",
+    "normal_false_positive_rate", "normal_confirmation_false_positive_rate",
     "honeypot_observation_coverage", "normal_observation_coverage", "inconclusive_rate",
     "honeypot_verified_action_rate", "normal_verified_action_rate",
 )
 LABEL_FIELDS = {"id", "group", "split", "truth", "truth_source"}
 OUTCOME_FIELDS = {"id", "observed", "decision", "review", "action", "action_evidence"}
+EVIDENCED_OUTCOME_FIELDS = OUTCOME_FIELDS | {"review_evidence_refs"}
 MISSING = {
     "observed": False,
     "decision": "unmarked",
@@ -51,17 +53,18 @@ def unique_fields(pairs):
     return result
 
 
-def load_cases(path, fields):
+def load_cases(path, schemas):
     data = path.read_bytes()
     doc = json.loads(data, object_pairs_hook=unique_fields)
     if (
         not isinstance(doc, dict)
         or set(doc) != {"schema_version", "cases"}
         or type(doc["schema_version"]) is not int
-        or doc["schema_version"] != 1
+        or doc["schema_version"] not in schemas
         or not isinstance(doc["cases"], list)
     ):
-        raise ValueError(f"{path.name} 必须提供 schema_version=1 和 cases 数组")
+        raise ValueError(f"{path.name} 必须提供支持的 schema_version（{', '.join(map(str, schemas))}）和 cases 数组")
+    fields = schemas[doc["schema_version"]]
     cases = {}
     for line, row in enumerate(doc["cases"], 1):
         if not isinstance(row, dict) or set(row) != fields:
@@ -96,6 +99,13 @@ def validate(labels, outcomes):
             raise ValueError(f"{key} 的观测、复核或处置状态非法")
         if (row["action"] == "none") != (row["action_evidence"] == "none"):
             raise ValueError(f"{key} 的处置和处置证据不一致")
+        refs = row.get("review_evidence_refs", [])
+        if (
+            not isinstance(refs, list)
+            or any(not isinstance(ref, str) or not IDENTIFIER.fullmatch(ref) for ref in refs)
+            or len(set(refs)) != len(refs)
+        ):
+            raise ValueError(f"{key} 的复核证据引用格式非法或重复")
 
 
 def stage(row, missing=False):
@@ -154,7 +164,9 @@ def recognition_metrics(honeypots, normal):
     return {
         "honeypot_flag_recall": rate(honeypots["flagged"], honeypots["total"]),
         "honeypot_confirmation_recall": rate(honeypots["confirmed"], honeypots["total"]),
+        "honeypot_evidence_linked_confirmation_recall": rate(honeypots["evidence_linked_confirmed"], honeypots["total"]),
         "normal_false_positive_rate": rate(normal["flagged"], normal["total"]),
+        "normal_confirmation_false_positive_rate": rate(normal["confirmed"], normal["total"]),
         "normal_observed_false_positive_rate": rate(normal["observed_flagged"], normal["observed"]),
         "honeypot_observation_coverage": rate(honeypots["observed"], honeypots["total"]),
         "normal_observation_coverage": rate(normal["observed"], normal["total"]),
@@ -199,8 +211,13 @@ def evaluate(labels, outcomes, split):
             counters["missing"] += 1
         if row["decision"] in FLAGGED:
             counters["flagged"] += 1
-        if row["decision"] == "confirmed":
+        evidence_refs = row.get("review_evidence_refs", [])
+        confirmation = None
+        if row["observed"] and row["decision"] == row["review"] == "confirmed":
+            confirmation = "evidence_linked" if evidence_refs else "reviewed"
             counters["confirmed"] += 1
+            if evidence_refs:
+                counters["evidence_linked_confirmed"] += 1
         if row["decision"] == "inconclusive" or row["review"] == "inconclusive":
             counters["inconclusive"] += 1
         if row["action_evidence"] == "verified":
@@ -214,6 +231,7 @@ def evaluate(labels, outcomes, split):
             "id": key, "group": case["group"], "truth": truth,
             "observed": row["observed"], "decision": row["decision"],
             "review": row["review"], "stage": progress, "review_gap": gap,
+            "confirmation": confirmation, "review_evidence_refs": evidence_refs,
         })
 
     h, n, m = (by_truth[key] for key in ("honeypot", "normal", "management"))
@@ -232,7 +250,9 @@ def evaluate(labels, outcomes, split):
         ) if blocked
     ]
     eligible = not holdout_blockers
-    thresholds_met = eligible and h["flagged"] * 5 >= h["total"] * 4 and n["flagged"] * 20 <= n["total"]
+    false_positive_threshold_met = eligible and n["flagged"] * 20 <= n["total"]
+    thresholds_met = false_positive_threshold_met and h["flagged"] * 5 >= h["total"] * 4
+    confirmation_thresholds_met = false_positive_threshold_met and h["evidence_linked_confirmed"] * 5 >= h["total"] * 4
     return {
         "split": split,
         "cases": len(selected),
@@ -246,6 +266,7 @@ def evaluate(labels, outcomes, split):
         "eligible_for_offline_gate": eligible,
         "holdout_blockers": holdout_blockers,
         "offline_thresholds_met": thresholds_met,
+        "confirmation_thresholds_met": confirmation_thresholds_met,
         "group_metrics": {
             group: {
                 "case_counts": {label: counter["total"] for label, counter in counts.items()},
@@ -290,6 +311,7 @@ def compare(baseline, current):
         },
         "changed_stages": changes("stage"),
         "changed_review_gaps": changes("review_gap"),
+        "changed_confirmations": changes("confirmation"),
     }
 
 
@@ -300,21 +322,27 @@ def main():
     parser.add_argument("--split", choices=SPLITS, default="holdout")
     parser.add_argument("--baseline-outcomes", type=Path, help="用相同的标签和分组比较上一版结果")
     parser.add_argument("--require-offline-thresholds", action="store_true")
+    parser.add_argument("--require-confirmation-thresholds", action="store_true", help="要求达到带证据引用的确认召回门槛")
     args = parser.parse_args()
     try:
-        labels, labels_hash = load_cases(args.labels, LABEL_FIELDS)
-        outcomes, outcomes_hash = load_cases(args.outcomes, OUTCOME_FIELDS)
+        outcome_schemas = {1: OUTCOME_FIELDS, 2: EVIDENCED_OUTCOME_FIELDS}
+        labels, labels_hash = load_cases(args.labels, {1: LABEL_FIELDS})
+        outcomes, outcomes_hash = load_cases(args.outcomes, outcome_schemas)
         report = evaluate(labels, outcomes, args.split)
         report["inputs_sha256"] = {"labels": labels_hash, "outcomes": outcomes_hash}
         if args.baseline_outcomes:
-            baseline, baseline_hash = load_cases(args.baseline_outcomes, OUTCOME_FIELDS)
+            baseline, baseline_hash = load_cases(args.baseline_outcomes, outcome_schemas)
             report["inputs_sha256"]["baseline_outcomes"] = baseline_hash
             report["comparison"] = compare(evaluate(labels, baseline, args.split), report)
     except (OSError, ValueError) as err:
         print(f"评测输入无效：{err}", file=sys.stderr)
         return 2
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 1 if args.require_offline_thresholds and not report["offline_thresholds_met"] else 0
+    if args.require_offline_thresholds and not report["offline_thresholds_met"]:
+        return 1
+    if args.require_confirmation_thresholds and not report["confirmation_thresholds_met"]:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

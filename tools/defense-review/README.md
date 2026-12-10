@@ -25,6 +25,14 @@ python3 tools/defense-review/evaluate.py \
 
 `holdout_blockers` 列出数据未达到计分门槛的原因。集合为空时看 `offline_thresholds_met` 判断识别指标是否达标。合成数据可以验证评测流程，仍会因 `unverified_truth` 被排除在独立识别验收之外。
 
+### 确认识别验收
+
+`honeypot_confirmation_recall` 只计入已有观察、保存判定为 `confirmed` 且复核结论同为 `confirmed` 的端点。判定与复核冲突时，可从 `review_gap` 追溯。正常服务的标记误报率和确认误报率分别报告。每个端点的 `confirmation` 字段标记为 `reviewed`、`evidence_linked` 或 `null`，两版比较通过 `changed_confirmations` 列出确认状态发生变化的端点。
+
+需要验收带证据引用的确认结果时，结果文件使用 `schema_version: 2`，每条记录增加 `review_evidence_refs` 数组。数组填写评审人员核对过的匿名审计证据编号，每个编号由 1 到 64 个英文字母、数字、下划线或连字符组成。同一条结果的编号应唯一，缺少引用时填空数组。评测器校验编号格式并按状态一致性计分，引用是否对应实际证据由评审人员在本地核对。版本 1 仍支持复算历史基线。
+
+运行评测器时使用 `--split holdout --require-confirmation-thresholds`。此门槛按带引用且状态一致的确认计算召回率，要求至少 80%，正常服务疑点标记率至多 5%。已知真值的蜜罐端点始终留在召回率分母。报告同时给出 `confirmation_thresholds_met` 与原有的 `offline_thresholds_met`。
+
 报告的 `group_metrics` 按来源组列出蜜罐标记与确认召回率、正常服务误报率、两类观测覆盖率、处置率和缺失结果数。每项比例都包含分子和分母。某组没有正常服务时，该组的正常服务误报率为 `null`。读总分时一并核对各组的样本数和表现。
 
 比较两版时，使用同一份标签，将前一版结果通过 `--baseline-outcomes` 加入。报告会列出整体和各组的计数差，并注明阶段或复核缺口发生变化的匿名编号和来源组。各组的进退可能在总分里相互抵消。只有真值、分组及样本范围一致时，两版数字才能直接对比。

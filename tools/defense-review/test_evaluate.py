@@ -1,8 +1,9 @@
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from evaluate import MISSING, compare, evaluate, review_gap
+from evaluate import EVIDENCED_OUTCOME_FIELDS, MISSING, OUTCOME_FIELDS, compare, evaluate, load_cases, review_gap
 
 
 def label(key, truth, group="group_a", split="development", source="operator_verified"):
@@ -28,7 +29,7 @@ class EvaluateTest(unittest.TestCase):
         )}
         outcomes = {
             "a": outcome("a", observed=True, decision="suspected", action="paused", action_evidence="status_only"),
-            "b": outcome("b", observed=True, decision="confirmed", action="blocked", action_evidence="verified"),
+            "b": outcome("b", observed=True, decision="confirmed", review="confirmed", action="blocked", action_evidence="verified"),
             "d": outcome("d", observed=True, decision="suspected"),
         }
         result = evaluate(labels, outcomes, "development")
@@ -157,6 +158,66 @@ class EvaluateTest(unittest.TestCase):
         report = evaluate(labels, outcomes, "holdout")
         self.assertEqual(report["holdout_blockers"], ["unverified_truth"])
         self.assertFalse(report["offline_thresholds_met"])
+
+    def test_confirmation_gate_requires_matching_review_and_evidence_references(self):
+        labels = {}
+        outcomes = {}
+        for index in range(40):
+            key = f"case-{index}"
+            truth = "honeypot" if index < 20 else "normal"
+            labels[key] = label(key, truth, f"group_{index % 2}", "holdout")
+            if index < 16:
+                outcomes[key] = outcome(
+                    key, observed=True, decision="confirmed", review="false_positive", review_evidence_refs=[f"ref-{index}"],
+                )
+            else:
+                outcomes[key] = outcome(key, observed=True, decision="unmarked")
+
+        report = evaluate(labels, outcomes, "holdout")
+        self.assertTrue(report["offline_thresholds_met"])
+        self.assertEqual(report["review_gap_counts"]["honeypot"]["decision_review_mismatch"], 16)
+        self.assertEqual(report["honeypot_confirmation_recall"]["count"], 0)
+        self.assertFalse(report["confirmation_thresholds_met"])
+
+        for index in range(16):
+            key = f"case-{index}"
+            outcomes[key] = outcome(key, observed=True, decision="confirmed", review="confirmed")
+        reviewed = evaluate(labels, outcomes, "holdout")
+        self.assertEqual(reviewed["honeypot_confirmation_recall"]["rate"], 0.8)
+        self.assertEqual(reviewed["honeypot_evidence_linked_confirmation_recall"]["count"], 0)
+        self.assertFalse(reviewed["confirmation_thresholds_met"])
+
+        for index in range(16):
+            outcomes[f"case-{index}"]["review_evidence_refs"] = [f"ref-{index}"]
+        report = evaluate(labels, outcomes, "holdout")
+        self.assertEqual(report["honeypot_evidence_linked_confirmation_recall"]["rate"], 0.8)
+        self.assertTrue(report["confirmation_thresholds_met"])
+        changed = compare(reviewed, report)["changed_confirmations"]
+        self.assertEqual(len(changed), 16)
+        self.assertEqual(changed[0], {
+            "id": "case-0", "group": "group_0", "truth": "honeypot", "before": "reviewed", "after": "evidence_linked",
+        })
+
+    def test_loads_legacy_and_evidence_linked_outcomes(self):
+        schemas = {1: OUTCOME_FIELDS, 2: EVIDENCED_OUTCOME_FIELDS}
+        legacy = outcome("endpoint-a", observed=True)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "outcomes.json"
+            for version, row in ((1, legacy), (2, dict(legacy, review_evidence_refs=["audit-a"]))):
+                with self.subTest(version=version):
+                    path.write_text(json.dumps({"schema_version": version, "cases": [row]}), encoding="utf-8")
+                    self.assertEqual(load_cases(path, schemas)[0], {"endpoint-a": row})
+            path.write_text(json.dumps({"schema_version": 2, "cases": [legacy]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "字段不符合约定"):
+                load_cases(path, schemas)
+
+    def test_rejects_malformed_or_repeated_evidence_references(self):
+        labels = {"a": label("a", "normal")}
+        for refs in ("audit-a", ["../audit-a"], ["audit-a", "audit-a"], [{}]):
+            with self.subTest(refs=refs):
+                outcomes = {"a": outcome("a", observed=True, review_evidence_refs=refs)}
+                with self.assertRaisesRegex(ValueError, "复核证据引用"):
+                    evaluate(labels, outcomes, "development")
 
 
 if __name__ == "__main__":
