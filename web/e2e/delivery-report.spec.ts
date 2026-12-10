@@ -89,7 +89,7 @@ test("task report uses only report-scoped findings", async ({ context, page, bas
       reportFindingsRequests++;
       return route.fulfill({
         json: [
-          finding("1001", "文档预览范围异常"),
+          { ...finding("1001", "文档预览范围异常"), target_endpoint: { asset_id: 12, scheme: "https", port: 9443 } },
           finding("1002", "附件预览范围异常"),
           finding("1003", "目录展示 | 范围异常"),
         ],
@@ -151,6 +151,8 @@ test("task report uses only report-scoped findings", async ({ context, page, bas
   await expect(page.getByText(/详细报告已保存 1 份，未保存 1 份，状态未知 1 份/)).toBeVisible();
   await expect(page.getByText("交付报告未保存，以下为登记摘要。详细报告未保存。")).toBeVisible();
   await expect(page.getByText("交付报告读取失败，以下为登记摘要。")).toBeVisible();
+  await expect(page.getByText("端点归属：资产 #12 · https/9443。", { exact: true })).toBeVisible();
+  await expect(page.getByText("端点归属：缺少可靠的结构化端点记录。", { exact: true })).toHaveCount(2);
   await expect(page.getByRole("link", { name: "查看详细报告" })).toHaveAttribute(
     "href",
     "/function/findings/detail?id=1001&context_task=73#detailed-report",

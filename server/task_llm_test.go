@@ -677,6 +677,20 @@ func TestTaskRuntimeAvailableAntiHoneypotRequiresDedicatedRunner(t *testing.T) {
 	}
 }
 
+func TestValidRunnerIntegritySignalRootFilesystemFailure(t *testing.T) {
+	signal := agent.RunnerIntegritySignal{TaskID: 12, IntentID: 34, EventType: "runner_rootfs_invalid"}
+	for _, detail := range []string{"classification=rootfs_state_unavailable", "classification=rootfs_writable"} {
+		signal.Detail = detail
+		if !validRunnerIntegritySignal(signal) {
+			t.Errorf("Runner filesystem integrity event discarded: %s", detail)
+		}
+	}
+	signal.Detail = "classification=unrecognized"
+	if validRunnerIntegritySignal(signal) {
+		t.Fatal("unrecognized Runner classification was accepted")
+	}
+}
+
 func TestCheckAntiHoneypotRunnerRequiresReadyRemoteEndpoint(t *testing.T) {
 	base := t.TempDir()
 	signer, err := runnerpkg.LoadOrCreateSigner(base+"/control/private.key", base+"/public/runner.pub")

@@ -71,16 +71,10 @@ const findingTargetHoneypotSuppressedSQL = `EXISTS (
 
 const findingTargetHoneypotNotSuppressedSQL = `NOT ` + findingTargetHoneypotSuppressedSQL
 
-const findingTargetHoneypotSuspectedSQL = `EXISTS (
-	SELECT 1
-	FROM task_target_honeypots risk
-	JOIN exploration_nodes node ON node.id=f.node_id
-	WHERE risk.task_id=f.task_id
-	  AND risk.status IN ('suspected','avoided','isolated')
-	  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
-	  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
-	  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
-)`
+// A routine service observation is not a warning unless the endpoint has an
+// explicit containment decision. Both report paths use the same predicate.
+const findingTargetHoneypotWarningSQL = `(risk.status IN ('avoided','isolated')
+	OR (risk.status='suspected' AND risk.signal <> 'service_observation'))`
 
 func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
 	if taskID <= 0 || endpoint == nil {
@@ -117,9 +111,9 @@ func findingTargetEndpointSuspected(queryer findingTargetHoneypotQueryer, taskID
 	var suspected bool
 	err := queryer.QueryRow(`SELECT EXISTS(
 		SELECT 1
-		FROM task_target_honeypots
-		WHERE task_id=$1 AND asset_id=$2 AND target_port=$3 AND target_scheme=$4
-		  AND status IN ('suspected','avoided','isolated')
+		FROM task_target_honeypots risk
+		WHERE risk.task_id=$1 AND risk.asset_id=$2 AND risk.target_port=$3 AND risk.target_scheme=$4
+		  AND `+findingTargetHoneypotWarningSQL+`
 	)`, taskID, endpoint.AssetID, endpoint.Port, endpoint.Scheme).Scan(&suspected)
 	return suspected, err
 }
@@ -239,26 +233,32 @@ func (d *DB) TaskTargetHoneypotReportSuppressed(taskID int64) (bool, error) {
 	return suppressed, err
 }
 
-// SuspectedFindingNodeIDs returns exact-endpoint findings that require a visible
-// suspected-honeypot warning, including findings hidden after avoidance/isolation.
-func (d *DB) SuspectedFindingNodeIDs(taskID int64) (map[int64]struct{}, error) {
-	result := map[int64]struct{}{}
+// FindingHoneypotWarningSignals returns the signal for each finding with an
+// exact-endpoint warning, including findings hidden after avoidance or isolation.
+func (d *DB) FindingHoneypotWarningSignals(taskID int64) (map[int64]string, error) {
+	result := map[int64]string{}
 	if taskID <= 0 {
 		return result, nil
 	}
-	rows, err := d.Query(`SELECT f.node_id
+	rows, err := d.Query(`SELECT f.node_id, risk.signal
 		FROM findings f
-		WHERE f.task_id=$1 AND f.node_id IS NOT NULL AND `+findingTargetHoneypotSuspectedSQL, taskID)
+		JOIN exploration_nodes node ON node.id=f.node_id
+		JOIN task_target_honeypots risk ON risk.task_id=f.task_id
+		  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
+		  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
+		  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
+		WHERE f.task_id=$1 AND `+findingTargetHoneypotWarningSQL, taskID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var nodeID int64
-		if err := rows.Scan(&nodeID); err != nil {
+		var signal string
+		if err := rows.Scan(&nodeID, &signal); err != nil {
 			return nil, err
 		}
-		result[nodeID] = struct{}{}
+		result[nodeID] = signal
 	}
 	return result, rows.Err()
 }

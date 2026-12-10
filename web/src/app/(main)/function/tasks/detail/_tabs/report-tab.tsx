@@ -86,7 +86,7 @@ function withReportStatus(document: ReportDocument): ReportDocument {
   const issues = document.issues?.length ? `草稿待补齐：${document.issues.join("、")}。` : "";
   return {
     ...document,
-    markdown: document.markdown.replace("\n\n", `\n\n> ${status}${issues}\n\n`),
+    markdown: document.markdown.replace("\n\n", `\n\n> ${status}${issues}\n\n> ${document.attribution}\n\n`),
   };
 }
 
@@ -125,15 +125,13 @@ async function loadTaskDeliveryReport(
         const recorded = documents[start + index];
         const detailed = saved.has_detailed_report;
         if (!saved.exists) return { ...recorded, delivery: "missing", detailed };
-        const reportName = finding.honeypot_suspected
-          ? `【疑似蜜罐】${finding.name || finding.vulnclass}`
-          : finding.name;
         const {
           markdown: report,
           severity,
           issues,
         } = prepareDeveloperDeliveryReport(saved.content, {
-          name: reportName,
+          name: finding.name,
+          honeypotSuspected: Boolean(finding.honeypot_suspected),
           category: finding.vulnclass,
           summary: finding.summary,
           findingId: id,
@@ -152,6 +150,7 @@ async function loadTaskDeliveryReport(
           delivery: "saved",
           detailed,
           issues,
+          attribution: recorded.attribution,
           markdown: section,
         };
       }),

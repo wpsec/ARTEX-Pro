@@ -440,6 +440,8 @@ func validRunnerIntegritySignal(signal agent.RunnerIntegritySignal) bool {
 	switch signal.EventType {
 	case "runner_uid_invalid":
 		return signal.Detail == "classification=effective_uid_root"
+	case "runner_rootfs_invalid":
+		return signal.Detail == "classification=rootfs_state_unavailable" || signal.Detail == "classification=rootfs_writable"
 	case "runner_workspace_invalid":
 		return signal.Detail == "classification=workspace_unavailable" || signal.Detail == "classification=workspace_not_directory"
 	case "runner_workspace_symlink":
@@ -2458,7 +2460,7 @@ func (s *Server) taskReportableFindingDTOs(t *Task, limit int) ([]FindingDTO, er
 	if err != nil {
 		log.Printf("[findings] task=%s meta: %v", t.ID, err)
 	}
-	suspected, err := s.m.pg.SuspectedFindingNodeIDs(taskID)
+	warnings, err := s.m.pg.FindingHoneypotWarningSignals(taskID)
 	if err != nil {
 		return nil, fmt.Errorf("load suspected honeypot findings: %w", err)
 	}
@@ -2466,7 +2468,7 @@ func (s *Server) taskReportableFindingDTOs(t *Task, limit int) ([]FindingDTO, er
 	for _, item := range meta {
 		assetIDs = append(assetIDs, item.AssetIDs...)
 	}
-	return findingDTOsForTask(t, findings, meta, s.resolveAssetIDs(assetIDs), suspected), nil
+	return findingDTOsForTask(t, findings, meta, s.resolveAssetIDs(assetIDs), warnings), nil
 }
 
 // normFilter maps the frontend's "all" sentinel (and empty) to "" so the DB layer
@@ -4594,7 +4596,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	suspected, err := s.m.pg.SuspectedFindingNodeIDs(taskID)
+	warnings, err := s.m.pg.FindingHoneypotWarningSignals(taskID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐风险状态")
 		return
@@ -4605,7 +4607,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	suppressedHoneypotFindings := make([]*db.Node, 0)
 	for _, finding := range allFindings {
-		if _, isSuspected := suspected[finding.ID]; !isSuspected {
+		if _, isSuspected := warnings[finding.ID]; !isSuspected {
 			continue
 		}
 		if _, isReportable := reportableNodeIDs[finding.ID]; isReportable {
@@ -4623,7 +4625,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings, SuppressedHoneypotFindings: suppressedHoneypotFindings,
-		SuspectedFindingNodeIDs: suspected,
+		HoneypotWarningSignals: warnings,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

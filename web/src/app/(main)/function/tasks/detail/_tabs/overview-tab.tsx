@@ -45,6 +45,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
+import { TARGET_HONEYPOT_SIGNAL_LABELS } from "@/lib/target-honeypot-labels";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -58,6 +59,8 @@ import type {
   TaskScopeRow,
   TaskSecurityEvent,
   TaskTargetHoneypot,
+  TaskTargetHoneypotSummary,
+  TaskTargetHoneypotTokenUsage,
 } from "@/lib/types";
 
 // 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
@@ -336,16 +339,6 @@ function TaskSecurityEventsCard({
   );
 }
 
-const TARGET_HONEYPOT_SIGNAL_LABELS: Record<TaskTargetHoneypot["signal"], string> = {
-  operator_review: "操作员复核",
-  deception_fingerprint: "诱饵指纹",
-  interaction_trap: "交互陷阱",
-  malicious_file_delivery: "恶意文件投递",
-  inconsistent_service: "服务行为不一致",
-  corroborated_behavior: "独立行为证据已收敛",
-  service_observation: "引擎服务覆盖候选",
-};
-
 const TARGET_HONEYPOT_SOURCE_LABELS: Record<TaskTargetHoneypot["source"], string> = {
   operator: "操作员登记",
   detector: "行为检测器",
@@ -399,6 +392,9 @@ function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; 
 }
 
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
+  if (risk.status === "suspected" && risk.review_audit?.verdict === "inconclusive") {
+    return { label: "已核验 · 证据不足", className: "rounded bg-muted px-1.5 py-0.5 text-xs" };
+  }
   if (risk.status === "suspected" && risk.signal === "service_observation") {
     return { label: "待主 Agent 核验", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
   }
@@ -441,9 +437,18 @@ function targetHoneypotRestoreLabel(risk: TaskTargetHoneypot): string {
   return risk.status === "isolated" ? "撤销隔离" : "恢复待复核";
 }
 
+const HONEYPOT_TOKEN_GROUP_LABELS: Record<TaskTargetHoneypotTokenUsage["group"], string> = {
+  verification: "核验子 Agent",
+  other_intents: "其他执行意图",
+  planner_shared: "共享规划轮次",
+  unattributed: "未归属执行意图",
+};
+
 function TaskTargetHoneypotsCard({
   taskId,
   risks,
+  summary,
+  tokenUsage,
   search,
   enabled,
   page,
@@ -457,6 +462,8 @@ function TaskTargetHoneypotsCard({
 }: {
   taskId: string;
   risks: TaskTargetHoneypot[];
+  summary: TaskTargetHoneypotSummary | null;
+  tokenUsage: TaskTargetHoneypotTokenUsage[];
   enabled: boolean;
   page: number;
   size: number;
@@ -482,20 +489,6 @@ function TaskTargetHoneypotsCard({
   const visibleRisks = showHandled
     ? handledRisks
     : currentRisks.filter((risk) => risk.status !== "resolved" && risk.status !== "isolated");
-  const avoidedCount = visibleRisks.filter((risk) => risk.status === "avoided").length;
-  const candidateCount = visibleRisks.filter(
-    (risk) => risk.status === "suspected" && risk.signal === "service_observation",
-  ).length;
-  const suspectedCount = visibleRisks.filter(
-    (risk) => risk.status === "suspected" && risk.signal !== "service_observation",
-  ).length;
-  const identifiedAssetCount = new Set(
-    visibleRisks
-      .filter((risk) => risk.signal !== "service_observation" || risk.status !== "suspected")
-      .map((risk) => risk.asset_id),
-  ).size;
-  const isolatedCount = handledRisks.filter((risk) => risk.status === "isolated").length;
-  const resolvedCount = handledRisks.filter((risk) => risk.status === "resolved").length;
   let emptyHoneypotMessage = "当前任务未启用蜜罐识别与规避。";
   if (enabled) emptyHoneypotMessage = "当前任务尚无蜜罐识别线索。";
   if (search) emptyHoneypotMessage = "没有匹配的蜜罐资产线索。";
@@ -636,32 +629,45 @@ function TaskTargetHoneypotsCard({
             已处置记录
           </Button>
         </fieldset>
+        {summary && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-muted-foreground">全任务端点</span>
+            <span className="rounded bg-muted px-2 py-1">有记录 {summary.observed}</span>
+            <span className="rounded bg-muted px-2 py-1">普通候选 {summary.candidates}</span>
+            <span className="rounded bg-muted px-2 py-1">待核验 {summary.pending}</span>
+            <span className="rounded bg-muted px-2 py-1">证据不足 {summary.inconclusive}</span>
+            <span className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+              有疑点 {summary.suspicious}
+            </span>
+            <span className="rounded bg-muted px-2 py-1">已确认 {summary.confirmed}</span>
+            <span className="rounded bg-muted px-2 py-1">已规避 {summary.avoided}</span>
+            <span className="rounded bg-muted px-2 py-1">已隔离 {summary.isolated}</span>
+            <span className="rounded bg-muted px-2 py-1">已解除 {summary.resolved}</span>
+            {summary.unmapped_records > 0 && (
+              <span className="rounded bg-muted px-2 py-1">端点归属不明记录 {summary.unmapped_records}</span>
+            )}
+          </div>
+        )}
+        {tokenUsage.length > 0 && (
+          <details className="text-muted-foreground text-xs">
+            <summary className="cursor-pointer">核验与任务 Token 用量</summary>
+            <dl className="mt-2 flex flex-col gap-1">
+              {tokenUsage.map((usage) => (
+                <div key={usage.group} className="flex flex-wrap gap-x-2">
+                  <dt className="text-foreground">{HONEYPOT_TOKEN_GROUP_LABELS[usage.group]}</dt>
+                  <dd>
+                    输入 {usage.input_tokens.toLocaleString()} · 输出 {usage.output_tokens.toLocaleString()} ·
+                    缓存读取 {usage.cache_read_tokens.toLocaleString()} · 缓存写入 {usage.cache_write_tokens.toLocaleString()}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </details>
+        )}
         {visibleRisks.length === 0 ? (
           <p className="text-muted-foreground text-sm">{emptyVisibleMessage}</p>
         ) : (
           <div className="flex flex-col gap-3">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="text-muted-foreground">当前页统计</span>
-              {showHandled ? (
-                <>
-                  <span className="rounded bg-red-500/10 px-2 py-1 text-red-700 dark:text-red-300">已隔离端点 {isolatedCount}</span>
-                  <span className="rounded bg-muted px-2 py-1">已解除或标记非蜜罐 {resolvedCount}</span>
-                </>
-              ) : (
-                <>
-                  <span className="rounded bg-muted px-2 py-1">标记资产 {identifiedAssetCount}</span>
-                  <span className="rounded bg-red-500/10 px-2 py-1 text-red-700 dark:text-red-300">
-                    已规避端点 {avoidedCount}
-                  </span>
-                  <span className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
-                    可疑端点 {suspectedCount}
-                  </span>
-                  <span className="rounded bg-sky-500/10 px-2 py-1 text-sky-700 dark:text-sky-300">
-                    服务评估候选 {candidateCount}
-                  </span>
-                </>
-              )}
-            </div>
             {visibleRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
               const legacy = risk.port == null || risk.scheme === "unknown";
@@ -685,8 +691,8 @@ function TaskTargetHoneypotsCard({
                 >
                   <div className="flex min-w-0 flex-1 flex-col gap-2">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300">
-                        蜜罐线索
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-xs">
+                        {risk.signal === "service_observation" ? "普通服务观察" : "蜜罐线索"}
                       </span>
                       <span className={status.className}>{legacy ? "历史范围" : status.label}</span>
                       {legacy && <span className={status.className}>{status.label}</span>}
@@ -722,6 +728,19 @@ function TaskTargetHoneypotsCard({
                           "未关联执行意图；当前记录没有可追溯的会话证据。"
                         )}
                       </p>
+                      {risk.review_audit && (
+                        <p>
+                          <span className="text-foreground">主 Agent 复核 · </span>
+                          <Link
+                            className="text-primary underline underline-offset-2"
+                            href={`/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=sessions&intent=${risk.review_audit.verification_intent_id}`}
+                          >
+                            核验意图 #{risk.review_audit.verification_intent_id}
+                          </Link>
+                          {" · "}
+                          <time dateTime={risk.review_audit.reviewed_at}>{securityEventTime(risk.review_audit.reviewed_at)}</time>
+                        </p>
+                      )}
                       <time dateTime={risk.updated_at}>状态更新时间：{securityEventTime(risk.updated_at)}</time>
                     </div>
                   </div>
@@ -988,6 +1007,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [targetHoneypotsPage, setTargetHoneypotsPage] = React.useState(0);
   const [targetHoneypotsTotal, setTargetHoneypotsTotal] = React.useState(0);
   const [targetHoneypotsAllTotal, setTargetHoneypotsAllTotal] = React.useState(0);
+  const [targetHoneypotSummary, setTargetHoneypotSummary] = React.useState<TaskTargetHoneypotSummary | null>(null);
+  const [targetHoneypotTokenUsage, setTargetHoneypotTokenUsage] = React.useState<TaskTargetHoneypotTokenUsage[]>([]);
   const [targetHoneypotsHandled, setTargetHoneypotsHandled] = React.useState(false);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
@@ -1039,10 +1060,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           size: TASK_SECURITY_PAGE_SIZE,
           search: targetHoneypotsSearch,
           handled,
+          includeSummary: true,
         });
         setTargetHoneypots(response.items);
         setTargetHoneypotsTotal(response.total);
         setTargetHoneypotsAllTotal(response.allTotal);
+        setTargetHoneypotSummary(response.summary);
+        setTargetHoneypotTokenUsage(response.tokenUsage);
       } catch (reason) {
         toast.error(`蜜罐记录已更新，但列表刷新失败：${String((reason as Error)?.message ?? reason)}`);
       }
@@ -1403,6 +1427,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <TaskTargetHoneypotsCard
           taskId={taskId}
           risks={targetHoneypots}
+          summary={targetHoneypotSummary}
+          tokenUsage={targetHoneypotTokenUsage}
           search={targetHoneypotsSearch}
           enabled={task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled ?? false}
           page={targetHoneypotsPage}

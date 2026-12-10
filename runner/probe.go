@@ -45,12 +45,13 @@ type ProbeTLSInfo struct {
 }
 
 type ProbeResponse struct {
-	Kind      string        `json:"kind"`
-	Data      []byte        `json:"data,omitempty"`
-	Truncated bool          `json:"truncated,omitempty"`
-	TLS       *ProbeTLSInfo `json:"tls,omitempty"`
-	IsError   bool          `json:"is_error"`
-	Error     string        `json:"error,omitempty"`
+	Kind           string          `json:"kind"`
+	Data           []byte          `json:"data,omitempty"`
+	Truncated      bool            `json:"truncated,omitempty"`
+	TLS            *ProbeTLSInfo   `json:"tls,omitempty"`
+	IsError        bool            `json:"is_error"`
+	Error          string          `json:"error,omitempty"`
+	IntegrityEvent *IntegrityEvent `json:"integrity_event,omitempty"`
 }
 
 func normalizeProbeRequest(request ProbeRequest) (ProbeRequest, error) {
@@ -126,6 +127,12 @@ func (s *Server) tcpProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.consume(claim, time.Now()) {
 		httpError(w, "runner capability already used or revoked", http.StatusConflict)
+		return
+	}
+	if event := s.integrityEvent(); event != nil {
+		writeProbeResponse(w, ProbeResponse{
+			Kind: normalized.Kind, IsError: true, Error: "runner integrity check failed", IntegrityEvent: event,
+		})
 		return
 	}
 	requestCtx, cancel := context.WithTimeout(r.Context(), probeTimeout(normalized.TimeoutMS))

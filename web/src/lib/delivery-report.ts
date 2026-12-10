@@ -1,6 +1,7 @@
 import { burpRequestForCopy, burpSourceProtocol } from "./burp-request";
 import { scoreCVSS4Base } from "./cvss-v4";
 import { statusMeta } from "./status";
+import { TARGET_HONEYPOT_SIGNAL_LABELS } from "./target-honeypot-labels";
 import type { Finding } from "./types";
 
 type ReportSection =
@@ -809,9 +810,16 @@ function deliveryReportTitle(...names: string[]) {
   );
 }
 
+const HONEYPOT_TITLE_WARNING = "【疑似蜜罐】";
+
+function currentFindingReportTitle(honeypotSuspected: boolean, ...names: string[]) {
+  const prefix = honeypotSuspected ? HONEYPOT_TITLE_WARNING : "";
+  const title = deliveryReportTitle(...names.map((name) => name.trim().replace(/^(?:【疑似蜜罐】\s*)+/, "")));
+  return prefix + title;
+}
+
 export function formatRecordedFindingReport(findingId: string, finding: Finding) {
-  const prefix = finding.honeypot_suspected ? "【疑似蜜罐】" : "";
-  const title = escapeMarkdownText(prefix + deliveryReportTitle(finding.name ?? "", finding.vulnclass));
+  const title = escapeMarkdownText(currentFindingReportTitle(Boolean(finding.honeypot_suspected), finding.name ?? "", finding.vulnclass));
   const severity = escapeMarkdownText(statusMeta("severity", finding.severity).label);
   const status = escapeMarkdownText(statusMeta("finding", finding.status).label);
   const summary = takeProse(finding.summary.split(/\r?\n/), "description").map(escapeMarkdownText).join("\n\n");
@@ -820,11 +828,23 @@ export function formatRecordedFindingReport(findingId: string, finding: Finding)
     unmatched: "证据引用未能与平台留存记录匹配，相关结论仍需核对。",
     not_assessed: "证据引用尚未核对。",
   }[finding.evidence_check_status ?? "not_assessed"];
+  const endpoint = finding.target_endpoint;
+  const attribution = endpoint && Number.isSafeInteger(endpoint.asset_id) && endpoint.asset_id > 0 &&
+    Number.isInteger(endpoint.port) && endpoint.port > 0 && endpoint.port <= 65535 &&
+    ["http", "https", "tcp"].includes(endpoint.scheme)
+    ? `端点归属：资产 #${endpoint.asset_id} · ${endpoint.scheme}/${endpoint.port}。`
+    : "端点归属：缺少可靠的结构化端点记录。";
+  const warningReason = finding.honeypot_suspected && finding.honeypot_signal
+    ? finding.honeypot_signal === "service_observation"
+      ? "已记录端点处置"
+      : TARGET_HONEYPOT_SIGNAL_LABELS[finding.honeypot_signal]
+    : undefined;
 
   return {
     findingId,
     title,
     severity,
+    attribution: warningReason ? `${attribution} 当前蜜罐标记依据：${warningReason}。` : attribution,
     markdown: [
       `## #${findingId} · ${title}`,
       `登记等级：${severity} · 处置状态：${status}`,
@@ -865,6 +885,7 @@ type DeliveryReportOptions = {
   reportEvidenceVersion?: number;
   currentEvidenceVersion?: number;
   hasDetailedReport?: boolean;
+  honeypotSuspected?: boolean;
   stale?: boolean;
 };
 
@@ -878,13 +899,16 @@ export function prepareDeveloperDeliveryReport(
     reportEvidenceVersion,
     currentEvidenceVersion,
     hasDetailedReport,
+    honeypotSuspected,
     stale,
   }: DeliveryReportOptions = {},
 ) {
   if (!content.trim()) return { markdown: "", severity: "待评估", issues: ["交付报告未保存"] };
 
   const { title, sections, httpExample, nonHTTP, markedSections } = splitDeliveryReport(content);
-  const displayName = deliveryReportTitle(name, title, category);
+  const displayName = honeypotSuspected === undefined
+    ? deliveryReportTitle(name, title, category)
+    : currentFindingReportTitle(honeypotSuspected, name, title, category);
   const score = scoreCVSS4Base(cvssVector);
   const rating = score
     ? `CVSS 4.0：${score.score.toFixed(1)}（${score.severity}）\n\n向量：\`${score.vector}\``

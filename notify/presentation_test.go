@@ -26,7 +26,10 @@ func TestCompactVulnerabilityNotificationFormat(t *testing.T) {
 			t.Errorf("Markdown 缺少 %q：%s", want, markdown)
 		}
 	}
-	for _, unwanted := range []string{"类型", "状态变更", "查看详情", "在平台中查看全部"} {
+	if !strings.Contains(markdown, "查看详情：[打开]("+item.DetailURL+")") {
+		t.Errorf("Markdown 缺少配置的详情回链：%s", markdown)
+	}
+	for _, unwanted := range []string{"类型", "状态变更", "在平台中查看全部"} {
 		if strings.Contains(markdown, unwanted) {
 			t.Errorf("Markdown 不应包含 %q：%s", unwanted, markdown)
 		}

@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 import { authCookieName } from "../src/lib/auth-cookie";
 import { randomUUID } from "node:crypto";
 
-test("new task requires red-team opt-in before selecting cyberspace providers", async ({ context, page, baseURL }) => {
+test("new task clears cyberspace providers when red-team opt-in is withdrawn", async ({ context, page, baseURL }) => {
   if (!baseURL) throw new Error("Playwright baseURL is required");
 
   const token = randomUUID();
@@ -87,12 +87,7 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
 
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText("红队专项", { exact: true })).toBeVisible();
-  await expect(
-    dialog.getByText(
-      "勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。",
-      { exact: true },
-    ),
-  ).toBeVisible();
+  await expect(dialog.getByText(/可能消耗供应商查询额度与 LLM Token/)).toBeVisible();
   await expect(dialog.getByText(/FOFA 还提供 ICP、\s*证书组织及被动服务信息/)).toBeVisible();
   await expect(dialog.getByText(/自动发现：子域名 \/ ICP备案主体 \/ 证书持有者组织 \/ 被动服务标题/)).toBeVisible();
   await expect(dialog.getByText("人工核验：域名产品指纹 / 图标哈希按套餐", { exact: true })).toBeVisible();
@@ -106,21 +101,18 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
   await expect(hunterHow).toBeDisabled();
 
   await dialog.getByLabel("描述").fill("测试对象 example.invalid");
-  await dialog.getByLabel("目标").fill("执行授权范围内的安全测试");
+  await dialog.getByLabel("目标").fill("验证任务授权选项");
   await redTeam.check();
-  await dialog.getByLabel("授权范围").fill("example.invalid");
-  await dialog.getByRole("checkbox", { name: /我确认以上范围已获授权/ }).check();
   await expect(fofa).toBeEnabled();
   await fofa.check();
   await redTeam.uncheck();
   await expect(fofa).not.toBeChecked();
   await expect(fofa).toBeDisabled();
-  await redTeam.check();
-  await fofa.check();
   await dialog.getByRole("button", { name: "创建", exact: true }).click();
 
   await expect(dialog).toBeHidden();
-  expect(createRequest.body?.cyberspace_provider_ids).toEqual(["fofa"]);
+  expect(createRequest.body?.cyberspace_search_enabled).toBe(false);
+  expect(createRequest.body?.cyberspace_provider_ids).toEqual([]);
 });
 
 test("cyberspace configuration tolerates a legacy null capability list", async ({ context, page, baseURL }) => {

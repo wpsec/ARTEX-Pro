@@ -288,7 +288,7 @@ func TestTargetHoneypotRelatedFactsReachLLMWithoutBypassingDirectEvidenceGate(t 
 	}
 }
 
-func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) {
+func TestRecordFactPreservesEvidenceWithoutRequeuingLegacyAssessment(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("PostgreSQL unavailable: %v", err)
@@ -301,7 +301,7 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 	if err := m.PG().SetBool(settingAntiHoneypotEnabled, true); err != nil {
 		t.Fatal(err)
 	}
-	task, err := m.CreateTask("蜜罐事实时序测试", "验证评估先于 Worker 事实时的重评估", nil, 0, 0)
+	task, err := m.CreateTask("蜜罐事实时序测试", "验证已记录证据与旧裁定保留", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,8 +428,8 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 		t.Fatalf("record_fact call failed: %v", err)
 	}
 	after, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{risk.ID})
-	if err != nil || after[risk.ID] == nil || after[risk.ID].ID == previousID {
-		t.Fatalf("new fact did not queue a fresh LLM assessment: previous=%d latest=%v err=%v", previousID, after[risk.ID], err)
+	if err != nil || after[risk.ID] == nil || after[risk.ID].ID != previousID {
+		t.Fatalf("recording a fact must preserve the historical assessment: previous=%d latest=%v err=%v", previousID, after[risk.ID], err)
 	}
 	otherAfter, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{otherRisk.ID})
 	if err != nil || otherAfter[otherRisk.ID] == nil || otherAfter[otherRisk.ID].ID != otherPreviousID {
@@ -447,15 +447,12 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 		updated.ResponseStatus != http.StatusOK || updated.ResponseBody != "original direct response" {
 		t.Fatalf("original direct exchange was not preserved: %+v", updated)
 	}
-	if len(updated.RelatedFacts) != 1 || updated.RelatedFacts[0].IntentID != factIntentID ||
-		updated.RelatedFacts[0].Summary != "8080 的海康路径与服务声明不一致" {
-		t.Fatalf("new fact did not reach the refreshed LLM input: %+v", updated.RelatedFacts)
-	}
-	if len(updated.CurrentFactIntentIDs) != 1 || updated.CurrentFactIntentIDs[0] != factIntentID {
-		t.Fatalf("running fact source was not preserved for LLM validation: %v", updated.CurrentFactIntentIDs)
+	factIDs, err := task.Store.FactsYielded(factIntentID)
+	if err != nil || len(factIDs) != 1 {
+		t.Fatalf("fact must remain attached to its source intent: facts=%v err=%v", factIDs, err)
 	}
 	if err := s.targetHoneypotFactReporter(task)([]agent.TargetHoneypotFact{{
-		FactID: updated.RelatedFacts[0].FactID, IntentID: factIntentID, AssetIDs: []int64{serviceID},
+		FactID: factIDs[0], IntentID: factIntentID, AssetIDs: []int64{serviceID},
 	}}); err != nil {
 		t.Fatalf("duplicate fact notification failed: %v", err)
 	}
@@ -490,8 +487,8 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 		t.Fatalf("Planner analysis handoff failed: %v", err)
 	}
 	plannerUpdated, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{risk.ID})
-	if err != nil || plannerUpdated[risk.ID] == nil || plannerUpdated[risk.ID].ID == after[risk.ID].ID {
-		t.Fatalf("completed Planner analysis did not queue a fresh assessment: previous=%d latest=%v err=%v", after[risk.ID].ID, plannerUpdated[risk.ID], err)
+	if err != nil || plannerUpdated[risk.ID] == nil || plannerUpdated[risk.ID].ID != previousID {
+		t.Fatalf("completed Planner analysis unexpectedly reran the legacy assessment: previous=%d latest=%v err=%v", previousID, plannerUpdated[risk.ID], err)
 	}
 	noExchangeAfter, err := m.PG().LatestTaskTargetHoneypotLLMAssessments(taskID, []int64{noExchangeRisk.ID})
 	if err != nil || noExchangeAfter[noExchangeRisk.ID] == nil || noExchangeAfter[noExchangeRisk.ID].ID != noExchangeAssessmentID {
@@ -524,19 +521,6 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 	default:
 		t.Fatal("new service candidate did not wake the planner for direct verification")
 	}
-	plannerInput, err := m.PG().TaskTargetHoneypotLLMAssessmentInput(taskID, plannerUpdated[risk.ID].ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plannerSummary targetHoneypotLLMSummary
-	if err := json.Unmarshal(plannerInput, &plannerSummary); err != nil {
-		t.Fatal(err)
-	}
-	if plannerSummary.PlannerAnalysisSummary != "8080 的海康服务行为与产品声明不一致；8081 需要独立直接核验；8443 是另一条需要识别的服务。" ||
-		plannerSummary.TargetURL != "http://192.0.2.241:8080/" || plannerSummary.ResponseBody != "original direct response" ||
-		len(plannerSummary.RelatedFacts) != 1 || plannerSummary.RelatedFacts[0].IntentID != factIntentID || plannerSummary.RelatedFacts[0].IntentState != "done" {
-		t.Fatalf("Planner summary, completed facts or original direct exchange missing from LLM input: %+v", plannerSummary)
-	}
 	if err := analysisReporter(agent.TargetHoneypotPlannerAnalysis{
 		Summary:   "端口 80800 有异常，请复核。",
 		IntentIDs: []int64{factIntentID},
@@ -549,7 +533,7 @@ func TestRecordFactRequeuesHoneypotAssessmentWithOriginalExchange(t *testing.T) 
 	}
 }
 
-func TestRecordFactCreatesCandidateForAnchoredServiceWithoutAssetIDs(t *testing.T) {
+func TestRecordFactWithoutAssetIDsPreservesEvidenceWithoutCreatingCandidate(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("PostgreSQL unavailable: %v", err)
@@ -559,7 +543,7 @@ func TestRecordFactCreatesCandidateForAnchoredServiceWithoutAssetIDs(t *testing.
 			t.Errorf("close manager: %v", err)
 		}
 	})
-	task, err := m.CreateTask("无显式资产事实测试", "验证意图锚定服务进入蜜罐评估", nil, 0, 0)
+	task, err := m.CreateTask("无显式资产事实测试", "验证事实归属与候选登记的边界", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,22 +604,12 @@ func TestRecordFactCreatesCandidateForAnchoredServiceWithoutAssetIDs(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(risks) != 1 || risks[0].AssetID != serviceID || risks[0].Port == nil || *risks[0].Port != 8080 || risks[0].IntentID == nil || *risks[0].IntentID != intentID {
-		t.Fatalf("anchored service did not become an exact review candidate: %+v", risks)
+	if len(risks) != 0 {
+		t.Fatalf("a fact without explicit endpoint evidence must not create a candidate: %+v", risks)
 	}
-	if risks[0].Status != db.TaskTargetHoneypotStatusSuspected {
-		t.Fatalf("fact-only candidate unexpectedly changed status: %s", risks[0].Status)
-	}
-	assets, err := m.Assets().GetByIDs([]int64{serviceID})
-	if err != nil || len(assets) != 1 {
-		t.Fatalf("load anchored service: assets=%d err=%v", len(assets), err)
-	}
-	relatedFacts, err := targetHoneypotRelatedFacts(task.Store, assets[0], nil, risks[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(relatedFacts) != 1 || relatedFacts[0].Summary != "服务页面与产品声明不一致" || relatedFacts[0].AssetID != serviceID {
-		t.Fatalf("intent-scoped fact did not reach the endpoint LLM context: %+v", relatedFacts)
+	factIDs, err := task.Store.FactsYielded(intentID)
+	if err != nil || len(factIDs) != 1 {
+		t.Fatalf("fact must remain attached to its source intent: facts=%v err=%v", factIDs, err)
 	}
 }
 

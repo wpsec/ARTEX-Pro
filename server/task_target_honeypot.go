@@ -31,7 +31,8 @@ type taskTargetHoneypotReq struct {
 
 type taskTargetHoneypotDTO struct {
 	*db.TaskTargetHoneypot
-	AssetLabel string `json:"asset_label"`
+	AssetLabel  string                            `json:"asset_label"`
+	ReviewAudit *db.TaskTargetHoneypotReviewAudit `json:"review_audit,omitempty"`
 }
 
 func targetHoneypotLLMAssessmentRetryable(enabled bool, risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) bool {
@@ -1770,12 +1771,32 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	for _, asset := range assets {
 		assetLabels[asset.ID] = taskTargetHoneypotAssetLabel(asset)
 	}
+	var summary *db.TaskTargetHoneypotSummary
+	var reviews map[int64]db.TaskTargetHoneypotReviewAudit
+	var tokenUsage []db.TaskTargetHoneypotTokenUsage
+	if r.URL.Query().Get("include_summary") == "1" {
+		totals, audit, err := pg.TaskTargetHoneypotAudit(taskID)
+		if err != nil {
+			writeTaskTargetHoneypotError(w, err)
+			return
+		}
+		summary, reviews = &totals, audit
+		tokenUsage, err = pg.TaskTargetHoneypotTokenTotals(taskID)
+		if err != nil {
+			writeTaskTargetHoneypotError(w, err)
+			return
+		}
+	}
 	items := make([]taskTargetHoneypotDTO, 0, len(risks))
 	for _, risk := range risks {
-		items = append(items, taskTargetHoneypotDTO{
+		item := taskTargetHoneypotDTO{
 			TaskTargetHoneypot: risk,
 			AssetLabel:         assetLabels[risk.AssetID],
-		})
+		}
+		if audit, ok := reviews[risk.ID]; ok {
+			item.ReviewAudit = &audit
+		}
+		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"honeypot_avoidance_enabled": task.AntiHoneypotEnabled,
@@ -1785,6 +1806,8 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		"size":                       size,
 		"total":                      total,
 		"total_all":                  allTotal,
+		"endpoint_summary":           summary,
+		"token_usage":                tokenUsage,
 	})
 }
 

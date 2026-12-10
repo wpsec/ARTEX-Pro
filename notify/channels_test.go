@@ -73,8 +73,8 @@ func TestDingTalkSendsCompactMarkdownWhenLinkPresent(t *testing.T) {
 			t.Fatalf("单条通知应发 markdown，得到 %v", body["msgtype"])
 		}
 		markdown, _ := body["markdown"].(map[string]any)
-		if strings.Contains(markdown["text"].(string), "查看详情") {
-			t.Errorf("通知不应包含详情按钮文案: %v", markdown["text"])
+		if !strings.Contains(markdown["text"].(string), "查看详情：[打开]("+singleMsg().Items[0].DetailURL+")") {
+			t.Errorf("短 Markdown 应保留配置的详情回链: %v", markdown["text"])
 		}
 	})
 	if _, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, singleMsg()); err != nil {

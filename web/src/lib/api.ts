@@ -296,7 +296,7 @@ export const api = {
   },
   taskTargetHoneypots: (
     id: string,
-    input: { page?: number; size?: number; assetIds?: number[]; search?: string; handled?: boolean } = {},
+    input: { page?: number; size?: number; assetIds?: number[]; search?: string; handled?: boolean; includeSummary?: boolean } = {},
   ) => {
     const page = input.page ?? 0;
     const size = input.size ?? 25;
@@ -307,6 +307,7 @@ export const api = {
     });
     if (input.assetIds && input.assetIds.length > 0) query.set("asset_ids", input.assetIds.join(","));
     if (input.search?.trim()) query.set("q", input.search.trim());
+    if (input.includeSummary) query.set("include_summary", "1");
     return get<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots?${query}`).then((r) => ({
       enabled: Boolean(r.honeypot_avoidance_enabled ?? r.enabled),
       items: arr(r.items),
@@ -314,6 +315,8 @@ export const api = {
       size: r.size ?? size,
       total: r.total ?? 0,
       allTotal: r.total_all ?? r.total ?? 0,
+      summary: r.endpoint_summary ?? null,
+      tokenUsage: arr(r.token_usage),
     }));
   },
   reportTaskTargetHoneypot: (

@@ -206,6 +206,9 @@ func (r *RemoteWorkerCommandRunner) ExecuteHTTP(ctx context.Context, run WorkerC
 	}
 	if response.IntegrityEvent != nil {
 		r.reportIntegrity(run, response.IntegrityEvent)
+		return runner.HTTPResponse{
+			IsError: true, Error: "runner integrity check failed", IntegrityEvent: response.IntegrityEvent,
+		}, nil
 	}
 	signals := response.HoneypotSignals
 	if len(signals) == 0 && response.HoneypotSignal != nil {
@@ -281,7 +284,15 @@ func cloneTargetHoneypotProbeResponse(response *runner.ProbeResponse) *runner.Pr
 }
 
 func (r *RemoteWorkerCommandRunner) ExecuteTCPProbe(ctx context.Context, run WorkerCommandRun, request runner.ProbeRequest) (runner.ProbeResponse, error) {
-	return r.client.TCPProbe(ctx, run.TaskID, run.IntentID, request)
+	response, err := r.client.TCPProbe(ctx, run.TaskID, run.IntentID, request)
+	if err != nil {
+		return runner.ProbeResponse{}, err
+	}
+	if response.IntegrityEvent != nil {
+		r.reportIntegrity(run, response.IntegrityEvent)
+		return runner.ProbeResponse{}, fmt.Errorf("runner integrity check failed")
+	}
+	return response, nil
 }
 
 func (r *RemoteWorkerCommandRunner) CheckDedicatedRunner(ctx context.Context) error {

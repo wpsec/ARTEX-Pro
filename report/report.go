@@ -20,31 +20,41 @@ type Input struct {
 	AssetCounts                map[string]int
 	Findings                   []*db.Node
 	SuppressedHoneypotFindings []*db.Node
-	SuspectedFindingNodeIDs    map[int64]struct{}
+	HoneypotWarningSignals     map[int64]string
 }
 
 type findingView struct {
-	VulnClass string
-	Name      string
-	Severity  string
-	Summary   string
-	PoC       string
-	Suspected bool
+	VulnClass      string
+	Name           string
+	Severity       string
+	Summary        string
+	PoC            string
+	WarningSignal  string
+	TargetEndpoint *db.FindingTargetEndpoint
 }
 
-func parseFinding(n *db.Node, suspected map[int64]struct{}) findingView {
+func parseFinding(n *db.Node, warnings map[int64]string) findingView {
 	var p struct {
-		VulnClass string `json:"vulnclass"`
-		Name      string `json:"name"`
-		Severity  string `json:"severity"`
-		Summary   string `json:"summary"`
-		Evidence  struct {
+		VulnClass      string                    `json:"vulnclass"`
+		Name           string                    `json:"name"`
+		Severity       string                    `json:"severity"`
+		Summary        string                    `json:"summary"`
+		TargetEndpoint *db.FindingTargetEndpoint `json:"target_endpoint"`
+		Evidence       struct {
 			PoC string `json:"poc"`
 		} `json:"evidence"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
-	_, markedSuspected := suspected[n.ID]
-	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC, markedSuspected}
+	return findingView{
+		VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC,
+		WarningSignal: warnings[n.ID], TargetEndpoint: p.TargetEndpoint,
+	}
+}
+
+var honeypotWarningLabels = map[string]string{
+	"operator_review": "操作员复核", "deception_fingerprint": "诱饵指纹", "interaction_trap": "交互陷阱",
+	"malicious_file_delivery": "恶意文件投递", "inconsistent_service": "服务行为不一致",
+	"corroborated_behavior": "独立行为证据", "service_observation": "已记录端点处置",
 }
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
@@ -58,7 +68,7 @@ func Markdown(in Input) string {
 
 	// summary
 	fmt.Fprintf(&b, "## 摘要\n\n")
-	fmt.Fprintf(&b, "- 确认发现：**%d** 个\n", len(in.Findings))
+	fmt.Fprintf(&b, "- 纳入报告的发现：**%d** 个\n", len(in.Findings))
 	fmt.Fprintf(&b, "- 资产：")
 	var types []string
 	for t := range in.AssetCounts {
@@ -84,15 +94,24 @@ func Markdown(in Input) string {
 	} else {
 		fs := make([]findingView, 0, len(in.Findings))
 		for _, n := range in.Findings {
-			fs = append(fs, parseFinding(n, in.SuspectedFindingNodeIDs))
+			fs = append(fs, parseFinding(n, in.HoneypotWarningSignals))
 		}
 		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
 		for i, f := range fs {
 			name := nz(f.Name, nz(f.VulnClass, "未分类"))
-			if f.Suspected {
+			if f.WarningSignal != "" {
 				name = "【疑似蜜罐】" + name
 			}
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), name)
+			if endpoint := f.TargetEndpoint; endpoint != nil && endpoint.AssetID > 0 && endpoint.Port > 0 &&
+				endpoint.Port <= 65535 && (endpoint.Scheme == "http" || endpoint.Scheme == "https" || endpoint.Scheme == "tcp") {
+				fmt.Fprintf(&b, "端点归属：资产 #%d · %s/%d\n\n", endpoint.AssetID, endpoint.Scheme, endpoint.Port)
+			} else {
+				b.WriteString("端点归属：缺少可靠的结构化端点记录。\n\n")
+			}
+			if reason := honeypotWarningLabels[f.WarningSignal]; reason != "" {
+				fmt.Fprintf(&b, "蜜罐标记依据：%s。\n\n", reason)
+			}
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
 			if f.PoC != "" {
 				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
@@ -103,9 +122,9 @@ func Markdown(in Input) string {
 		b.WriteString("## 疑似蜜罐发现（仅保留标题）\n\n")
 		b.WriteString("以下发现的详情已隐藏，仅保留标题供审计。\n\n")
 		for i, n := range in.SuppressedHoneypotFindings {
-			f := parseFinding(n, in.SuspectedFindingNodeIDs)
+			f := parseFinding(n, in.HoneypotWarningSignals)
 			name := nz(f.Name, nz(f.VulnClass, "未分类"))
-			if f.Suspected {
+			if f.WarningSignal != "" {
 				name = "【疑似蜜罐】" + name
 			}
 			fmt.Fprintf(&b, "### %d. %s\n\n", i+1, name)

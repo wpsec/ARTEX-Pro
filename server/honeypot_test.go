@@ -320,6 +320,104 @@ func TestTaskSecurityAndHoneypotCollectionsArePaged(t *testing.T) {
 	}
 }
 
+func TestTaskHoneypotAuditGroupsPathsAndShowsCompletedReview(t *testing.T) {
+	pg := openSandboxIntegrationDB(t)
+	taskRow, err := pg.CreateTaskWithOptions("端点审计测试", "fixture", db.TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(taskRow.ID) })
+	store := pg.Exploration(taskRow.ExplorationID)
+	addRisk := func(path string, port int) *db.TaskTargetHoneypot {
+		t.Helper()
+		assetID, err := pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+			URL: fmt.Sprintf("https://fixture.invalid:%d/%s", port, path), TaskID: taskRow.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		risk, err := pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+			TaskID: taskRow.ID, AssetID: assetID, Port: port, Scheme: "https",
+			Source: "detector", Signal: "service_observation", Confidence: "low",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return risk
+	}
+	addRisk("one", 14443)
+	reviewed := addRisk("two", 14443)
+	other := addRisk("one", 24443)
+
+	verifyID, err := store.AddNode(db.KindIntent, map[string]any{"target_honeypot_risk_id": reviewed.ID},
+		0, "done", "planner", []int64{reviewed.AssetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []db.Activity{
+		{Kind: "tool_use", ToolUseID: "review-1", Detail: fmt.Sprintf(`{"risk_id":%d,"verification_intent_id":%d,"verdict":"inconclusive"}`, reviewed.ID, verifyID)},
+		{Kind: "tool_result", ToolUseID: "review-1", Detail: fmt.Sprintf(`{"risk_id":%d,"status":"suspected","verdict":"inconclusive"}`, reviewed.ID)},
+		{Kind: "tool_result", ToolUseID: "unpaired", Detail: fmt.Sprintf(`{"risk_id":%d,"status":"suspected","verdict":"inconclusive"}`, other.ID)},
+	} {
+		event.Worker, event.Tool = "planner", "review_target_honeypot"
+		if _, err := store.AppendActivity(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, result := range []db.Activity{
+		{Kind: "result", Worker: "work#1", NodeID: &verifyID, InputTokens: new(100), OutputTokens: new(12), CacheReadTokens: new(75)},
+		{Kind: "result", Worker: "planner", InputTokens: new(200), OutputTokens: new(35), CacheWriteTokens: new(20)},
+		{Kind: "usage", Worker: "work#1", NodeID: &verifyID, InputTokens: new(100), OutputTokens: new(12), CacheReadTokens: new(75)},
+	} {
+		if _, err := store.AppendActivity(result); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	task := taskFromPG(taskRow, nil, nil)
+	s := &Server{m: &Manager{pg: pg, assets: pg.Assets(), tasks: map[string]*Task{task.ID: task}}}
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/target-honeypots?size=1&include_summary=1&q=two", nil)
+	req.SetPathValue("id", task.ID)
+	res := httptest.NewRecorder()
+	s.taskTargetHoneypots(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("蜜罐审计 status=%d body=%s", res.Code, res.Body.String())
+	}
+	var result struct {
+		Summary db.TaskTargetHoneypotSummary      `json:"endpoint_summary"`
+		Items   []taskTargetHoneypotDTO           `json:"items"`
+		Usage   []db.TaskTargetHoneypotTokenUsage `json:"token_usage"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	want := db.TaskTargetHoneypotSummary{Observed: 2, Candidates: 2, Pending: 2, Inconclusive: 1}
+	if result.Summary != want {
+		t.Fatalf("端点汇总应跨搜索和分页对同一服务去重：got %+v want %+v", result.Summary, want)
+	}
+	if len(result.Items) != 1 || result.Items[0].ID != reviewed.ID {
+		t.Fatalf("搜索结果应保留原始线索：%+v", result.Items)
+	}
+	if audit := result.Items[0].ReviewAudit; audit == nil || audit.Verdict != "inconclusive" || audit.VerificationIntentID != verifyID {
+		t.Fatalf("缺少已完成复核的意图引用：%+v", audit)
+	}
+	if len(result.Usage) != 2 ||
+		result.Usage[0] != (db.TaskTargetHoneypotTokenUsage{Group: "planner_shared", InputTokens: 200, OutputTokens: 35, CacheWriteTokens: 20}) ||
+		result.Usage[1] != (db.TaskTargetHoneypotTokenUsage{Group: "verification", InputTokens: 100, OutputTokens: 12, CacheReadTokens: 75}) {
+		t.Fatalf("Token 汇总应区分共享规划和核验子意图，忽略累计记录：%+v", result.Usage)
+	}
+	if _, err := pg.ResolveTaskTargetHoneypot(taskRow.ID, reviewed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.RestoreTaskTargetHoneypot(taskRow.ID, reviewed.ID); err != nil {
+		t.Fatal(err)
+	}
+	summary, audits, err := pg.TaskTargetHoneypotAudit(taskRow.ID)
+	if err != nil || summary.Inconclusive != 0 || len(audits) != 0 {
+		t.Fatalf("恢复待核验后不应展示旧复核：summary=%+v audits=%+v err=%v", summary, audits, err)
+	}
+}
+
 func TestTripHoneypotLeavesDisabledTaskRunning(t *testing.T) {
 	engine := NewEngine(nil)
 	task := &Task{ID: "42"}

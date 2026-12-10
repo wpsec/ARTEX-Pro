@@ -13,12 +13,15 @@ func TestMarkdownMarksSuspectedHoneypotFinding(t *testing.T) {
 		GeneratedAt: time.Date(2026, time.December, 6, 0, 0, 0, 0, time.UTC),
 		Findings: []*db.Node{{
 			ID:      7,
-			Payload: []byte(`{"name":"匿名 Redis 访问","severity":"high","summary":"需人工复核"}`),
+			Payload: []byte(`{"name":"匿名 Redis 访问","severity":"high","summary":"需人工复核","target_endpoint":{"asset_id":12,"scheme":"tcp","port":9999}}`),
 		}},
-		SuspectedFindingNodeIDs: map[int64]struct{}{7: {}},
+		HoneypotWarningSignals: map[int64]string{7: "inconsistent_service"},
 	})
 	if !strings.Contains(got, "【疑似蜜罐】匿名 Redis 访问") {
 		t.Fatalf("report title omitted suspected honeypot warning: %s", got)
+	}
+	if !strings.Contains(got, "端点归属：资产 #12 · tcp/9999") || !strings.Contains(got, "蜜罐标记依据：服务行为不一致") {
+		t.Fatalf("report omitted endpoint provenance or warning reason: %s", got)
 	}
 }
 
@@ -32,7 +35,7 @@ func TestMarkdownListsSuppressedHoneypotTitleWithoutDetails(t *testing.T) {
 			ID:      8,
 			Payload: []byte(`{"name":"` + title + `","severity":"high","summary":"` + summary + `","evidence":{"poc":"` + evidence + `"}}`),
 		}},
-		SuspectedFindingNodeIDs: map[int64]struct{}{8: {}},
+		HoneypotWarningSignals: map[int64]string{8: "operator_review"},
 	})
 	if !strings.Contains(got, "【疑似蜜罐】"+title) {
 		t.Fatalf("report omits suppressed honeypot title: %s", got)

@@ -103,10 +103,19 @@ test("suspected honeypot findings are visibly marked in the delivery title", () 
     summary: "测试结果仍待人工核实。",
     evidence: "",
     honeypot_suspected: true,
+    honeypot_signal: "inconsistent_service",
+    target_endpoint: { asset_id: 12, scheme: "tcp", port: 9999 },
     ts: "2026-12-06T00:00:00Z",
-  }).markdown;
+  });
 
-  assert.match(report, /^## #298 · 【疑似蜜罐】unauthenticated redis access$/m);
+  assert.match(report.markdown, /^## #298 · 【疑似蜜罐】unauthenticated redis access$/m);
+  assert.equal(report.attribution, "端点归属：资产 #12 · tcp/9999。 当前蜜罐标记依据：服务行为不一致。");
+});
+
+test("delivery summaries use the current warning when falling back to a saved title", () => {
+  const content = "# 【疑似蜜罐】示例服务异常\n\n现有记录。";
+  assert.match(formatDeveloperDeliveryReport(content, { honeypotSuspected: true }), /^# 【疑似蜜罐】示例服务异常$/m);
+  assert.match(formatDeveloperDeliveryReport(content, { honeypotSuspected: false }), /^# 示例服务异常$/m);
 });
 
 test("legacy reports present the selected title, scored CVSS and the agreed development layout", () => {

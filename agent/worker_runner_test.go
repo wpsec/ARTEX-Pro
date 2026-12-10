@@ -141,6 +141,58 @@ func TestRemoteRunnerReportsOnlyClassifiedIntegritySignal(t *testing.T) {
 	}
 }
 
+func TestRemoteRunnerRejectsNetworkWorkAfterIntegrityFailure(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	publicKeyPath := filepath.Join(base, "public", "runner.pub")
+	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), publicKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := runnerpkg.NewServer(runnerpkg.ServerConfig{PublicKeyPath: publicKeyPath, Workspace: workspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(workspace, "tasks"), filepath.Join(workspace, "unavailable")); err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+	client, err := runnerpkg.NewClient(httpServer.URL, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := NewRemoteWorkerCommandRunner(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signals []RunnerIntegritySignal
+	remote.SetRunnerIntegritySignalHandler(func(signal RunnerIntegritySignal) { signals = append(signals, signal) })
+	run := WorkerCommandRun{
+		TaskID: 12, IntentID: 34,
+		TargetHoneypotDetectionReporter: func(TargetHoneypotHTTPDetection) (TargetHoneypotReportResult, error) {
+			t.Fatal("Runner integrity failure was forwarded as target evidence")
+			return TargetHoneypotReportResult{}, nil
+		},
+	}
+	response, err := remote.ExecuteHTTP(context.Background(), run, runnerpkg.HTTPRequest{
+		Method: http.MethodGet, URL: "https://fixture.invalid",
+	})
+	if err != nil || !response.IsError || response.IntegrityEvent == nil || response.Status != 0 {
+		t.Fatalf("HTTP did not fail at the integrity boundary: response=%+v err=%v", response, err)
+	}
+	probe, err := remote.ExecuteTCPProbe(context.Background(), run, runnerpkg.ProbeRequest{
+		Host: "fixture.invalid", Port: 443, Kind: "banner",
+	})
+	if err == nil || len(probe.Data) > 0 {
+		t.Fatalf("TCP did not fail at the integrity boundary: response=%+v err=%v", probe, err)
+	}
+	want := RunnerIntegritySignal{TaskID: 12, IntentID: 34, EventType: "runner_workspace_invalid", Detail: "classification=workspace_unavailable"}
+	if len(signals) != 2 || signals[0] != want || signals[1] != want {
+		t.Fatalf("want one scoped integrity event per stopped operation, got %+v", signals)
+	}
+}
+
 func TestRemoteRunnerReportsRuntimeIntegritySignal(t *testing.T) {
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")

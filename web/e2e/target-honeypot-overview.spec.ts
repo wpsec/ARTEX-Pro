@@ -16,6 +16,7 @@ test("task overview archives isolation and false-positive actions with a recover
   const requestedViews: string[] = [];
   const securityEventSizes: Array<string | null> = [];
   const honeypotSizes: Array<string | null> = [];
+  const requestedSummaries: Array<string | null> = [];
   const fillerRisks = Array.from({ length: 5 }, (_, index) => ({
     id: 300 + index,
     task_id: 42,
@@ -79,6 +80,7 @@ test("task overview archives isolation and false-positive actions with a recover
       const pageIndex = Number(url.searchParams.get("page") ?? "0");
       const requestedSize = url.searchParams.get("size");
       honeypotSizes.push(requestedSize);
+      requestedSummaries.push(url.searchParams.get("include_summary"));
       const size = Number(requestedSize ?? "25");
       let viewItems = [...fillerRisks, risk];
       if (view === "active" && handled) viewItems = fillerRisks;
@@ -86,11 +88,28 @@ test("task overview archives isolation and false-positive actions with a recover
       response = {
         enabled: true,
         honeypot_avoidance_enabled: true,
-        items: viewItems.slice(pageIndex * size, (pageIndex + 1) * size),
+        items: viewItems.slice(pageIndex * size, (pageIndex + 1) * size).map((item) =>
+          item.id === risk.id && item.status === "suspected" && writes.length === 0
+            ? { ...item, review_audit: { verdict: "inconclusive", verification_intent_id: 19, reviewed_at: "2026-12-07T00:00:01Z" } }
+            : item,
+        ),
         page: pageIndex,
         size,
         total: viewItems.length,
         total_all: fillerRisks.length + 1,
+        endpoint_summary: {
+          observed: 6,
+          candidates: 0,
+          suspicious: handled ? 0 : 1,
+          pending: 0,
+          inconclusive: !handled && writes.length === 0 ? 1 : 0,
+          confirmed: 5,
+          avoided: 5,
+          isolated: Number(risk.status === "isolated"),
+          resolved: Number(risk.status === "resolved"),
+          unmapped_records: 0,
+        },
+        token_usage: [{ group: "verification", input_tokens: 20, output_tokens: 4, cache_read_tokens: 8, cache_write_tokens: 0 }],
       };
     } else if (url.pathname === "/api/tasks/42/target-honeypots/201/isolate" && request.method() === "POST") {
       writes.push("isolate");
@@ -129,9 +148,16 @@ test("task overview archives isolation and false-positive actions with a recover
   await page.getByRole("tab", { name: "总览" }).click();
   await expect(page.getByText("蜜罐识别与规避", { exact: false })).toBeVisible();
   await expect(page.getByText("第 1/2 页，共 6 条")).toBeVisible();
+  await expect(page.getByText("有记录 6", { exact: true })).toBeVisible();
+  await expect(page.getByText("证据不足 1", { exact: true })).toBeVisible();
+  await page.getByText("核验与任务 Token 用量", { exact: true }).click();
+  await expect(page.getByText("核验子 Agent", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeHidden();
   await page.getByRole("button", { name: "下一页", exact: true }).click();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
+  await expect(page.getByText("有记录 6", { exact: true })).toBeVisible();
+  await expect(page.getByText("已核验 · 证据不足", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "核验意图 #19" })).toBeVisible();
 
   await page.getByRole("button", { name: "确认隔离端点" }).click();
   const isolateDialog = page.getByRole("alertdialog");
@@ -171,6 +197,7 @@ test("task overview archives isolation and false-positive actions with a recover
   expect(requestedViews).not.toContain("missing");
   expect(new Set(securityEventSizes)).toEqual(new Set(["5"]));
   expect(new Set(honeypotSizes)).toEqual(new Set(["5"]));
+  expect(new Set(requestedSummaries)).toEqual(new Set(["1"]));
 });
 
 test("task details only offer Stop and release while the task has a Runner", async ({ page }) => {

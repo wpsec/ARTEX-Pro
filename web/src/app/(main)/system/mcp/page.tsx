@@ -26,6 +26,7 @@ import type { MCPServer, MCPTool, Agent } from "@/lib/types";
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
   name: string;
+  enabled: boolean;
   transport: Transport;
   command: string;
   args: string;
@@ -35,6 +36,7 @@ type FormState = {
 };
 const emptyForm: FormState = {
   name: "",
+  enabled: true,
   transport: "stdio",
   command: "",
   args: "",
@@ -115,6 +117,7 @@ export default function MCPPage() {
     setTab("config");
     setForm({
       name: "OWASP ZAP",
+      enabled: false,
       transport: "http",
       command: "",
       args: "",
@@ -129,6 +132,7 @@ export default function MCPPage() {
     setEditing(s);
     setForm({
       name: s.name,
+      enabled: s.enabled,
       transport: s.transport,
       command: s.command ?? "",
       args: (s.args ?? []).join(" "),
@@ -187,7 +191,7 @@ export default function MCPPage() {
       await api.saveMcpServer({
         ...(editing ? { id: editing.id } : {}),
         name: form.name.trim(),
-        enabled: editing ? editing.enabled : true,
+        enabled: form.enabled,
         ...base,
       });
       toast.success(editing ? "已保存" : "已添加 MCP 服务器");

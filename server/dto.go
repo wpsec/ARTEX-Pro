@@ -345,21 +345,23 @@ type FindingDTO struct {
 	EvidenceQuotes        []db.FindingEvidenceQuote  `json:"evidence_quotes"`
 	Counterevidence       string                     `json:"counterevidence"`
 
-	ID                                   string `json:"id"`
-	FindingID                            string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
-	VulnClass                            string `json:"vulnclass"`
-	Name                                 string `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
-	Severity                             string `json:"severity"`       // critical | high | medium | low
-	Status                               string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
-	Summary                              string `json:"summary"`
-	Evidence                             string `json:"evidence"`
-	Report                               string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
-	DeliveryReport                       string `json:"delivery_report,omitempty"`
-	DeliveryReportCVSSVector             string `json:"delivery_report_cvss_vector,omitempty"`
-	DeliveryReportEvidenceVersion        *int64 `json:"delivery_report_evidence_version,omitempty"`
-	DeliveryReportCurrentEvidenceVersion *int64 `json:"delivery_report_current_evidence_version,omitempty"`
-	DeliveryReportStale                  bool   `json:"delivery_report_stale,omitempty"`
-	HoneypotSuspected                    bool   `json:"honeypot_suspected,omitempty"`
+	ID                                   string                    `json:"id"`
+	FindingID                            string                    `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
+	VulnClass                            string                    `json:"vulnclass"`
+	Name                                 string                    `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
+	Severity                             string                    `json:"severity"`       // critical | high | medium | low
+	Status                               string                    `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
+	Summary                              string                    `json:"summary"`
+	Evidence                             string                    `json:"evidence"`
+	Report                               string                    `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	DeliveryReport                       string                    `json:"delivery_report,omitempty"`
+	DeliveryReportCVSSVector             string                    `json:"delivery_report_cvss_vector,omitempty"`
+	DeliveryReportEvidenceVersion        *int64                    `json:"delivery_report_evidence_version,omitempty"`
+	DeliveryReportCurrentEvidenceVersion *int64                    `json:"delivery_report_current_evidence_version,omitempty"`
+	DeliveryReportStale                  bool                      `json:"delivery_report_stale,omitempty"`
+	HoneypotSuspected                    bool                      `json:"honeypot_suspected,omitempty"`
+	HoneypotSignal                       string                    `json:"honeypot_signal,omitempty"`
+	TargetEndpoint                       *db.FindingTargetEndpoint `json:"target_endpoint,omitempty"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -421,6 +423,7 @@ type findingPayload struct {
 	EvidenceCheckNote   string                    `json:"evidence_check_note"`
 	EvidenceQuotes      []db.FindingEvidenceQuote `json:"evidence_quotes"`
 	Counterevidence     string                    `json:"counterevidence"`
+	TargetEndpoint      *db.FindingTargetEndpoint `json:"target_endpoint"`
 }
 
 func findingDTO(n *db.Node) FindingDTO {
@@ -438,6 +441,7 @@ func findingDTO(n *db.Node) FindingDTO {
 		EvidenceCheckNote:   p.EvidenceCheckNote,
 		EvidenceQuotes:      p.EvidenceQuotes,
 		Counterevidence:     p.Counterevidence,
+		TargetEndpoint:      p.TargetEndpoint,
 		TS:                  rfc3339(n.CreatedAt),
 	}
 	if n.SourceTaskID > 0 {
@@ -453,11 +457,12 @@ func findingDTO(n *db.Node) FindingDTO {
 // per-task view shows the same triage state and anchored assets as the global page;
 // nodes with no row keep the 'pending' default and no finding_id (not editable).
 // assets pre-resolves the anchored asset rows for label rendering.
-func findingDTOsForTask(t *Task, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset, suspected map[int64]struct{}) []FindingDTO {
+func findingDTOsForTask(t *Task, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset, warnings map[int64]string) []FindingDTO {
 	out := findingDTOsForOwner(t.ID, t.Description, in, meta, assets)
 	for index, node := range in {
-		if _, ok := suspected[node.ID]; ok {
+		if signal, ok := warnings[node.ID]; ok {
 			out[index].HoneypotSuspected = true
+			out[index].HoneypotSignal = signal
 		}
 	}
 	return out

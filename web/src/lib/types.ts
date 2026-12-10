@@ -168,6 +168,11 @@ export interface TaskTargetHoneypot {
   avoided_at?: string;
   isolated_at?: string;
   resolved_at?: string;
+  review_audit?: {
+    verdict: "confirmed" | "false_positive" | "inconclusive";
+    verification_intent_id: number;
+    reviewed_at: string;
+  };
   llm_assessment?: TaskTargetHoneypotLLMAssessment;
   llm_assessment_retryable?: boolean;
 }
@@ -180,6 +185,29 @@ export interface TaskTargetHoneypotList {
   size: number;
   total: number;
   total_all?: number;
+  endpoint_summary?: TaskTargetHoneypotSummary | null;
+  token_usage?: TaskTargetHoneypotTokenUsage[] | null;
+}
+
+export interface TaskTargetHoneypotSummary {
+  observed: number;
+  candidates: number;
+  suspicious: number;
+  pending: number;
+  inconclusive: number;
+  confirmed: number;
+  avoided: number;
+  isolated: number;
+  resolved: number;
+  unmapped_records: number;
+}
+
+export interface TaskTargetHoneypotTokenUsage {
+  group: "verification" | "other_intents" | "planner_shared" | "unattributed";
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
 }
 
 export interface TaskTargetHoneypotAvoidanceResult {
@@ -662,6 +690,8 @@ export interface Finding {
   delivery_report_current_evidence_version?: number;
   delivery_report_stale?: boolean;
   honeypot_suspected?: boolean;
+  honeypot_signal?: TaskTargetHoneypot["signal"];
+  target_endpoint?: { asset_id: number; scheme: "http" | "https" | "tcp"; port: number };
   intent_id?: string;
   param_id?: string;
   task_id?: string;

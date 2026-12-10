@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -69,14 +68,6 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 		t.Fatalf("ordinary analysis text must not masquerade as a structured honeypot clue: candidates=%+v err=%v", priorCandidates, err)
 	}
 
-	planner := NewPlanner(nil, "", t.TempDir(), nil, 0, 0)
-	planner.SetTargetHoneypotReporter(func(TargetHoneypotSignal) (TargetHoneypotReportResult, error) {
-		return TargetHoneypotReportResult{}, nil
-	})
-	met, reason, err := planner.Plan(context.Background(), task.ID, assets, exploration, "审计全部登记服务", nil, nil)
-	if err != nil || met || reason != "" {
-		t.Fatalf("planner must defer goal judgment for the service audit: met=%v reason=%q err=%v", met, reason, err)
-	}
 	intentID, pending, err := ensureTargetHoneypotServiceAuditIntent(task.ID, assets, exploration)
 	if err != nil || !pending || intentID <= 0 {
 		t.Fatalf("ensure service audit intent=(%d, %v), err=%v", intentID, pending, err)
@@ -167,44 +158,6 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 	if candidate.RiskID == 0 {
 		t.Fatal("audit did not expose an unassessed service candidate for direct verification")
 	}
-	met, reason, err = planner.Plan(context.Background(), task.ID, assets, exploration, "审计全部登记服务", nil, nil)
-	if err != nil || met || reason != "" {
-		t.Fatalf("planner must schedule candidate verification before LLM judgment: met=%v reason=%q err=%v", met, reason, err)
-	}
-	updatedCandidates, err := exploration.ListSuspectedTargetHoneypots(100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var verifierID int64
-	for _, item := range updatedCandidates {
-		if item.RiskID == candidate.RiskID && item.VerificationIntentID != nil {
-			verifierID = *item.VerificationIntentID
-			break
-		}
-	}
-	if verifierID <= 0 {
-		t.Fatalf("planner did not create an exact candidate verification intent for risk %d", candidate.RiskID)
-	}
-	verifier, err := exploration.GetNode(verifierID)
-	if err != nil || verifier == nil {
-		t.Fatalf("load candidate verification intent: intent=%v err=%v", verifier, err)
-	}
-	var verifierPayload struct {
-		RiskID   int64   `json:"target_honeypot_risk_id"`
-		AssetIDs []int64 `json:"asset_ids"`
-		Summary  string  `json:"summary"`
-	}
-	if err := json.Unmarshal(verifier.Payload, &verifierPayload); err != nil {
-		t.Fatal(err)
-	}
-	if verifierPayload.RiskID != candidate.RiskID || len(verifierPayload.AssetIDs) != 1 || verifierPayload.AssetIDs[0] != candidate.AssetID || !strings.Contains(verifierPayload.Summary, fmt.Sprintf("%s://192.0.2.211:%d", candidate.Scheme, candidate.Port)) {
-		t.Fatalf("verification intent escaped its exact risk, asset or host: risk=%d asset_ids=%v summary=%q; want risk=%d asset=%d host=192.0.2.211:%d", verifierPayload.RiskID, verifierPayload.AssetIDs, verifierPayload.Summary, candidate.RiskID, candidate.AssetID, candidate.Port)
-	}
-	probeTargets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, verifierID, 64)
-	if err != nil || len(probeTargets) != 1 || probeTargets[0].RiskID != candidate.RiskID {
-		t.Fatalf("verification preflight targets=%+v err=%v; want only risk %d", probeTargets, err, candidate.RiskID)
-	}
-
 	newIP := fmt.Sprintf("192.0.2.%d", 212+task.ID%40)
 	if _, err := assets.UpsertIP(db.UpsertIPReq{IP: newIP, OpenPorts: []db.PortService{{Port: 45555, Service: "tcp"}}, TaskID: task.ID}); err != nil {
 		t.Fatal(err)

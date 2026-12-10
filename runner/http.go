@@ -88,7 +88,7 @@ func (s *Server) httpRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if event := s.integrityEvent(); event != nil {
-		writeHTTPResponse(w, HTTPResponse{IntegrityEvent: event})
+		writeHTTPResponse(w, HTTPResponse{IsError: true, Error: "runner integrity check failed", IntegrityEvent: event})
 		return
 	}
 	requestCtx, cancel := context.WithCancel(r.Context())

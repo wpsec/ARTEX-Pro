@@ -46,10 +46,11 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	const reportableSummary = "synthetic reportable service finding"
-	if _, err := task.Store.RecordFinding(context.Background(), db.RecordFindingInput{
+	reportable, err := task.Store.RecordFinding(context.Background(), db.RecordFindingInput{
 		TaskID: taskID, AssetIDs: []int64{assetID}, Severity: "medium", Name: reportableSummary, Summary: reportableSummary,
 		TargetEndpoint: &db.FindingTargetEndpoint{AssetID: assetID, Port: 9444, Scheme: "https"},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	const legacySummary = "synthetic legacy finding without endpoint provenance"
@@ -82,6 +83,22 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	dto := s.findingDTOWithSuppressedReport(finding, nil)
 	if !dto.HoneypotSuspected {
 		t.Fatal("updated finding DTO must retain its suspected honeypot marker")
+	}
+	if _, err := m.pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: assetID, Port: 9444, Scheme: "https",
+		Source: "detector", Signal: "service_observation", Confidence: "low",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if suspected, err := m.pg.FindingTargetHoneypotSuspected(reportable.FindingID); err != nil || suspected {
+		t.Fatalf("候选服务被标记为疑似蜜罐：suspected=%t err=%v", suspected, err)
+	}
+	candidateReport := httptest.NewRecorder()
+	s.getReport(candidateReport, httptest.NewRequest(http.MethodGet, "/api/report?task="+task.ID, nil))
+	if candidateReport.Code != http.StatusOK ||
+		!strings.Contains(candidateReport.Body.String(), reportableSummary) ||
+		strings.Contains(candidateReport.Body.String(), "【疑似蜜罐】"+reportableSummary) {
+		t.Fatalf("候选服务应出现在报告且无蜜罐标记：%s", candidateReport.Body.String())
 	}
 	if _, err := m.pg.RecordTaskTargetHoneypot(db.TaskTargetHoneypotInput{
 		TaskID: taskID, AssetID: assetID, Port: 9444, Scheme: "https",
