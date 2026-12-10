@@ -55,3 +55,32 @@ python3 tools/defense-review/evaluate.py \
 - `reviews.json` 的顶层 `archive_sha256` 记录冻结后 `archive.json` 文件字节的 SHA-256，可用 `shasum -a 256 archive.json` 查看。每条记录包含匿名复核 `id`、`endpoint_id`、`verdict` 和 `evidence_refs`。人工判定使用 `suspected`、`confirmed`、`excluded` 或 `inconclusive`。多个记录表示同一快照中仍有效的复核意见。
 
 复核摘要须匹配对应的归档快照，证据引用须归属对应端点。结论冲突、缺观察或缺支持证据时输出 `inconclusive` 并附原因。已观察且无复核记录的端点输出 `pending`。报告保留原复核记录、逐端点引用和两份输入的 SHA-256。评审人员可据此核对证据归属与复核记录，产品识别率使用独立留出集上的引擎输出验收。
+
+## 本方归档自动识别
+
+使用 `python3 -B tools/defense-review/recognize_archive.py archive.json controller-events.json`，在本地从本方控制面保存的运行记录生成逐端点判定。沿用人工复核的归档索引，另一份输入使用 `schema_version: 1`、`archive_sha256` 和 `cases`。每条控制面事件包含证据编号 `id`、端点编号 `endpoint_id`、来源编号 `source_id`、来源类型 `source_kind`、`state` 和来源内的整数 `revision`。记录从部署及运行系统导出，真值由评审单独保管。
+
+| 来源类型 | 存档状态 | 可支持的判定 |
+| --- | --- | --- |
+| `decoy_runtime` | `active` 或 `stopped` | 运行记录为 `active` 时可支持确认。 |
+| `decoy_deployment` | `registered` 或 `retired` | 登记为 `registered` 时可支持疑似。 |
+| `business_inventory` | `verified_active` 或 `retired` | 业务登记为 `verified_active` 时可支持排除。 |
+
+同一端点在同一来源以最新版本记录为准。缺观察、结论冲突或依据不足时输出 `inconclusive`。报告保留判定原因、证据引用和输入摘要。摘要用于检查文件是否属于同一快照，证据来源与内容由归档人员核实。当前输入范围是本方控制面的结构化存档，独立样本上的识别表现仍需实测。
+
+### 从候选报告到验收计分
+
+```bash
+python3 -B tools/defense-review/recognize_archive.py \
+  archive.json controller-events.json > candidate.json
+shasum -a 256 archive.json controller-events.json candidate.json
+python3 -B tools/defense-review/export_archive_outcomes.py \
+  archive.json candidate.json reviews.json > outcomes.json
+python3 -B tools/defense-review/evaluate.py labels.json outcomes.json \
+  --split holdout --baseline-outcomes baseline-outcomes.json \
+  --require-recognition-improvement
+```
+
+生成候选报告后，记录输入摘要、候选报告摘要和程序版本，再提交候选引用供评审。使用与归档匹配的 `reviews.json` 导出评测输入，独立真值文件 `labels.json` 只在计分时使用。评审人员应核对真值的独立来源，避免把提供给候选版的控制面状态原样用作真值。保留原始候选报告和复核文件，便于复算。
+
+导出器校验归档摘要、端点清单、观察状态和引用归属，保留候选判定。只有候选版与评审均确认，且评审认可候选给出的至少一个引用时，才计入带证据确认。评审补充的其他引用留在原复核档案里。导出的处置字段均为 `none`。
