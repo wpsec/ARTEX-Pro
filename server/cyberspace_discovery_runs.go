@@ -150,13 +150,18 @@ func (s *Server) retryTaskCyberspaceDiscovery(w http.ResponseWriter, r *http.Req
 		return
 	}
 	live, ok := s.m.Task(strconv.FormatInt(task.ID, 10))
-	if !ok || live == nil || !s.engine.beginTaskOperation(live.ID) {
+	if !ok || live == nil {
+		writeErr(w, http.StatusConflict, "任务当前不可重新发现")
+		return
+	}
+	ctx, finish, allowed := s.startTaskBoundRun(s.ctx, task.ID)
+	if !allowed {
 		writeErr(w, http.StatusConflict, "任务当前不可重新发现")
 		return
 	}
 	if !s.goBackground(func() {
-		defer s.engine.decInflight(live.ID)
-		ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+		defer finish()
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		summary := s.runTaskCyberspaceDiscovery(ctx, live)
 		message := fmt.Sprintf("已重新执行网络空间搜索：保存候选 %d 个，自动安排测试 %d 个，待人工复核 %d 个", summary.CandidatesSaved, summary.AutoScheduled, summary.PendingCandidates)
@@ -165,7 +170,7 @@ func (s *Server) retryTaskCyberspaceDiscovery(w http.ResponseWriter, r *http.Req
 		}
 		s.engine.emitActivity(live, db.Activity{Worker: "system", Kind: "text", Summary: message})
 	}) {
-		s.engine.decInflight(live.ID)
+		finish()
 		writeErr(w, http.StatusServiceUnavailable, "无法安排重新发现")
 		return
 	}

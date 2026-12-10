@@ -90,6 +90,75 @@ test("layout preferences use Chinese labels and retain their selection", async (
   await expect(preferences.getByRole("radio", { name: "居中" })).toBeChecked();
 });
 
+test("task list removes the active star and stops a paused task", async ({ page }) => {
+  let status = "paused";
+  const actions: string[] = [];
+  await page.route("**/api/tasks", (route) =>
+    route.fulfill({ json: { tasks: [{ ...task, status, honeypot_avoidance_enabled: true }], active: task.id } }),
+  );
+  await page.route(`**/api/tasks/${task.id}/control`, async (route) => {
+    actions.push(route.request().postDataJSON().action);
+    status = "stopped";
+    await route.fulfill({ json: { id: task.id, status, paused: false, queued: false } });
+  });
+
+  await page.goto("/function/tasks");
+  const row = page.getByRole("row").filter({ hasText: task.name });
+  await expect(row.locator(".lucide-star")).toHaveCount(0);
+  const protection = row.getByRole("img", { name: "已启用沙箱隔离与蜜罐识别" });
+  await expect(protection).toBeVisible();
+  await protection.hover();
+  await expect(page.getByRole("tooltip")).toContainText("已启用沙箱隔离与蜜罐识别");
+  await row.getByRole("button", { name: `停止任务 #${task.id}` }).click();
+  await expect(row.getByText("已停止", { exact: true })).toBeVisible();
+  await expect(row.getByRole("button", { name: `停止任务 #${task.id}` })).toHaveCount(0);
+  expect(actions).toEqual(["stop"]);
+});
+
+test("a storage failure has a visible manual archive retry", async ({ page }) => {
+  let state = "archive_failed";
+  let attempts = 0;
+  await page.route("**/api/task-archives?*", (route) => route.fulfill({
+    json: { items: [{
+      id: 1, task_id: Number(task.id), task_name: task.name, task_description: task.description,
+      state, phase: state === "archive_failed" ? "failed" : "queued", progress: 0,
+      error: state === "archive_failed" ? "归档存储空间不足。释放磁盘空间后点击重试。" : "",
+      original_status: "paused", original_size: 0, compressed_size: 0,
+      data_counts: {}, warnings: [], source_task_ids: [], requested_at: task.created_at, updated_at: task.created_at,
+    }], total: 1 },
+  }));
+  await page.route(`**/api/tasks/${task.id}/archive`, async (route) => {
+    attempts++;
+    state = "archive_queued";
+    await route.fulfill({ json: { id: 1, task_id: Number(task.id), state } });
+  });
+  await page.goto("/function/tasks");
+  await page.getByRole("tab", { name: "已归档", exact: true }).click();
+  await expect(page.getByText("归档存储空间不足。释放磁盘空间后点击重试。", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "重试归档", exact: true }).click();
+  await expect(page.getByText("等待归档", { exact: true }).last()).toBeVisible();
+  expect(attempts).toBe(1);
+});
+
+test("asset tree shows the complete service address and marks unknown protocols", async ({ page }) => {
+  const count = { self: 1, total: 1, critical: 0, high: 0, medium: 0, low: 0 };
+  await page.route("**/api/exploration/findings/asset-tree?*", (route) => route.fulfill({
+    json: { finding_total: 2, nodes: [
+      { key: "a:1", kind: "ip", label: "192.0.2.10", ...count },
+      { key: "a:2", parent: "a:1", kind: "service", label: "redis://192.0.2.10:6380", ...count },
+      { key: "a:3", parent: "a:1", kind: "service", label: "192.0.2.10:5432", unknown_protocol: true, ...count },
+    ] },
+  }));
+  await page.route(/\/api\/exploration\/findings\?/, (route) => route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 20 } }));
+  await page.route("**/api/exploration/findings/stats", (route) => route.fulfill({
+    json: { total: 2, pending: 0, critical: 0, high: 0, medium: 0, low: 2, vulnclasses: [], tasks: [] },
+  }));
+  await page.goto("/function/findings");
+  await page.getByRole("tab", { name: "按资产" }).click();
+  await expect(page.getByText("redis://192.0.2.10:6380", { exact: true })).toBeVisible();
+  await expect(page.getByText("192.0.2.10:5432（协议未知）", { exact: true })).toBeVisible();
+});
+
 test("long unused Skill names wrap inside the overview column", async ({ page }) => {
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -130,8 +199,9 @@ test("task operation controls remain within the sticky action column", async ({ 
   const actionLinks = actionCell.locator("a, button");
   const tableContainer = row.locator('xpath=ancestor::div[@data-slot="table-container"]');
   await expect(tableContainer).toBeVisible();
-  await expect(actionLinks).toHaveCount(6);
+  await expect(actionLinks).toHaveCount(7);
   await expect(actionCell.getByRole("button", { name: "暂停任务" })).toBeVisible();
+  await expect(actionCell.getByRole("button", { name: `停止任务 #${task.id}` })).toBeVisible();
 
   const beforeScroll = await actionCell.boundingBox();
   if (!beforeScroll) throw new Error("Task action cell has no bounding box before scrolling");

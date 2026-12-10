@@ -74,17 +74,16 @@ function hostOf(label: string): string {
   return stripBrackets(hostPort ? hostPort[1] : label);
 }
 
-// shortLabel 去掉与父节点重复的前缀。service / endpoint 的 label 是完整 URL,而
-// 宿主域名/IP 上一行已经写过了 —— 深层节点本来就窄,再把 host 重复一遍,真正有
-// 信息量的端口和路径就全被截断掉了。完整值仍在 title 与面包屑里。
+// 服务节点单独复制或搜索时仍需保留完整地址。接口节点可以沿用父级服务地址。
 function shortLabel(node: FindingAssetNode, parent?: FindingAssetNode): string {
+  if (node.kind === "service") return node.unknown_protocol ? `${node.label}（协议未知）` : node.label;
   if (!parent) return node.label;
 
   // 子域名挂在根域名下:去掉根域名后缀,只留自己那一段。
   if (node.kind === "subdomain" && node.label.endsWith(`.${parent.label}`)) {
     return node.label.slice(0, -(parent.label.length + 1)) || node.label;
   }
-  if (node.kind !== "service" && node.kind !== "endpoint") return node.label;
+  if (node.kind !== "endpoint") return node.label;
 
   // 父标签正好是自己的前缀(接口挂在同 URL 的服务下、服务挂在同 IP 下):直接砍掉。
   if (node.label.startsWith(parent.label)) {
@@ -97,16 +96,13 @@ function shortLabel(node: FindingAssetNode, parent?: FindingAssetNode): string {
 
   const url = parseAssetURL(node.label);
   if (!url) return node.label;
-  if (node.kind === "endpoint") return `${url.pathname}${url.search}` || "/";
-  const scheme = url.protocol.replace(":", "");
-  const port = url.port || (url.protocol === "https:" ? "443" : "80");
-  return `${scheme} :${port}`;
+  return `${url.pathname}${url.search}` || "/";
 }
 
 export function buildAssetTree(nodes: FindingAssetNode[]): TreeNode[] {
   const byKey = new Map<string, TreeNode>();
   for (const node of nodes) {
-    byKey.set(node.key, { ...node, children: [], depth: 0, display: node.label });
+    byKey.set(node.key, { ...node, children: [], depth: 0, display: shortLabel(node) });
   }
   const roots: TreeNode[] = [];
   for (const node of nodes) {

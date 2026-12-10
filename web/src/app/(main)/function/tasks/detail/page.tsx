@@ -40,6 +40,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
 
+import { TaskSystemMonitor } from "./_components/task-system-monitor";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
@@ -84,7 +85,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   const exhausted = task.llm_failover_state === "chain_exhausted";
   // 任何状态都可以改链,终态也不例外:任务结束后主 Agent 对话仍走这条链,
   // 链上模型出问题时必须能换掉,否则已完成任务就没法继续交互。
-  const terminal = ["done", "failed", "timeout"].includes(task.status);
+  const terminal = ["done", "failed", "timeout", "stopped"].includes(task.status);
   // A null active profile on an exhausted, non-empty chain is a persisted end
   // cursor. Keep the status display honest; choosing the first profile is only
   // the editor's reset draft and does not mean it is currently active.
@@ -312,7 +313,7 @@ function TaskDetailInner() {
   }
 
   async function togglePause() {
-    if (task && ["done", "failed", "timeout"].includes(task.status)) return;
+    if (task && ["done", "failed", "timeout", "stopping", "stopped"].includes(task.status)) return;
     const next = !paused;
     try {
       await api.controlTask(id, next ? "pause" : "resume");
@@ -329,14 +330,14 @@ function TaskDetailInner() {
   }
 
   async function stopTask() {
-    if (task?.id !== id || !task.runner_active || terminal || stopping) return;
+    if (task?.id !== id || (!task.runner_active && task.status !== "stopping") || terminal || stopping) return;
     setStopping(true);
     try {
       const result = await api.controlTask(id, "stop");
-      setPaused(true);
+      setPaused(false);
       setTask((current) =>
         current?.id === id
-          ? { ...current, paused: true, runner_active: false, runner_released: result.runner_released }
+          ? { ...current, status: "stopped", paused: false, runner_active: false, runner_released: result.runner_released }
           : current,
       );
       taskLoadInFlight.current = null;
@@ -344,6 +345,8 @@ function TaskDetailInner() {
       toast.success(result.runner_released ? "任务已停止，执行环境已释放" : "任务已停止");
     } catch (e) {
       toast.error(`停止并释放执行环境失败：${(e as Error).message}`);
+      taskLoadInFlight.current = null;
+      load();
     } finally {
       setStopping(false);
     }
@@ -378,7 +381,8 @@ function TaskDetailInner() {
   }
 
   const completed = task.status === "done";
-  const terminal = ["done", "failed", "timeout"].includes(task.status);
+  const terminal = ["done", "failed", "timeout", "stopped"].includes(task.status);
+  const stoppingStatus = task.status === "stopping";
   const archiveLifecycleEligible = terminal || paused || task.status === "paused";
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
   let archiveDisabledReason = task.queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
@@ -413,7 +417,7 @@ function TaskDetailInner() {
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
       {/* Top fixed area */}
       <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
             <Link href="/function/tasks">
@@ -423,15 +427,16 @@ function TaskDetailInner() {
           <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={task.name || task.description}>
             {task.name || task.description}
           </h1>
+          <TaskSystemMonitor className="order-last w-full xl:order-none xl:w-auto" />
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           {task.run_window_status !== "pausing" && (
-            <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+            <StatusBadge domain={terminal || stoppingStatus ? "task" : "engine"} value={terminal || stoppingStatus ? task.status : engineMode} dot />
           )}
-          {paused && task.runner_released && (
+          {task.runner_released && (
             <span className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
               执行环境已释放
             </span>
@@ -465,21 +470,21 @@ function TaskDetailInner() {
             size="sm"
             variant={controlVariant}
             onClick={togglePause}
-            disabled={terminal || (paused && task.run_window_status === "pausing")}
+            disabled={terminal || stoppingStatus || (paused && task.run_window_status === "pausing")}
           >
             {controlIcon}
             {controlLabel}
           </Button>
-          {!terminal && task.id === id && task.runner_active && (
+          {!terminal && task.id === id && (task.runner_active || stoppingStatus) && (
             <Button
               size="sm"
               variant="destructive"
               onClick={() => void stopTask()}
               disabled={stopping || task.run_window_status === "pausing"}
-              title="暂停任务并释放隔离执行环境；可随后恢复任务重新创建环境"
+              title="停止任务和报告生成，并释放隔离执行环境"
             >
               {stopping ? <Spinner data-icon="inline-start" /> : <XIcon data-icon="inline-start" />}
-              停止并释放
+              {stoppingStatus ? "重试停止" : "停止并释放"}
             </Button>
           )}
         </div>

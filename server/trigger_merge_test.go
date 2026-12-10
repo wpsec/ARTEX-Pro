@@ -67,6 +67,19 @@ func TestMergeTriggeredRunsWritesTaskGoalOnce(t *testing.T) {
 	}
 }
 
+func TestTriggerQueueSeparatesTasksInAllMode(t *testing.T) {
+	s := &Server{triggerQ: map[string][]triggeredRun{"reporter": {
+		{taskID: 1, message: "first"}, {taskID: 1, message: "second"}, {taskID: 2, message: "unrelated"},
+	}}}
+	first := s.nextTriggerRun("reporter", triggerBehavior{mergeMode: "all"})
+	if first.taskID != 1 || !strings.Contains(first.message, "second") || strings.Contains(first.message, "unrelated") {
+		t.Fatalf("不同任务共用了报告执行范围：%+v", first)
+	}
+	if next := s.nextTriggerRun("reporter", triggerBehavior{mergeMode: "all"}); next.taskID != 2 {
+		t.Fatalf("其他任务的报告未独立排队：%+v", next)
+	}
+}
+
 func TestFinalTriggerMessageSingleFirePrependsHeaderOnce(t *testing.T) {
 	item := sameTaskFires(1)[0]
 	msg := finalTriggerMessage(item)

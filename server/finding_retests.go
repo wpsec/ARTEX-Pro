@@ -116,7 +116,22 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "服务正在停止")
 		return
 	}
-	retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, req.Notes)
+	ctx, finish := s.ctx, func() {}
+	if f.TaskID != nil {
+		var allowed bool
+		ctx, finish, allowed = s.startTaskBoundRun(s.ctx, *f.TaskID)
+		if !allowed {
+			writeErr(w, http.StatusConflict, "任务正在停止或已停止，无法启动复测")
+			return
+		}
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			finish()
+		}
+	}()
+	retest, conv, created, err := pg.CreateFindingRetest(ctx, id, req.Notes)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, 404, "finding not found")
 		return
@@ -135,7 +150,8 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		}
 		s.chatBusy[busyKey] = true
 		s.chatMu.Unlock()
-		s.runConversation(conv, retest.InitialMessage(), busyKey)
+		launched = true
+		s.runConversation(ctx, conv, retest.InitialMessage(), busyKey, finish)
 	}
 	code := http.StatusOK
 	if created {

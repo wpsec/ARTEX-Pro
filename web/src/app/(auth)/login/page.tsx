@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 
 import { AlertTriangle, ShieldCheck } from "lucide-react";
 
+import { BrandLogo } from "@/components/brand-logo";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -15,7 +16,7 @@ import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 
-const termsVersion = "v1.1";
+const termsVersion = "v1.2";
 const acceptedTermsKey = "artex_login_terms_version";
 
 export default function LoginPage() {
@@ -103,26 +104,15 @@ export default function LoginPage() {
   return (
     <div className="flex h-dvh">
       {/* Left panel */}
-      <div className="hidden flex-col items-center justify-center bg-primary p-12 text-center lg:flex lg:w-1/3 dark:bg-background">
-        <div className="relative flex items-center justify-center">
-          <div className="absolute size-80 rounded-full border border-primary-foreground/10 dark:border-muted-foreground/10" />
-          <div className="absolute size-60 rounded-full border border-primary-foreground/15 dark:border-muted-foreground/15" />
-          <div className="absolute size-40 rounded-full border border-primary-foreground/20 dark:border-muted-foreground/20" />
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src="/logo.png"
-            alt="ARTEX-Pro"
-            width={160}
-            height={160}
-            className="relative brightness-0 invert dark:opacity-20"
-          />
-        </div>
+      <div className="hidden items-center justify-center border-r bg-muted/40 p-12 lg:flex lg:w-1/3">
+        <BrandLogo />
       </div>
 
       {/* Right panel */}
       <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">
         <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
           <div className="space-y-4 text-center">
+            <BrandLogo compact className="lg:hidden" />
             <h2 className="text-2xl font-medium tracking-tight">登录</h2>
             <p className="mx-auto max-w-xl text-muted-foreground">欢迎回来，请输入密码以继续使用 ARTEX-Pro</p>
           </div>
@@ -178,7 +168,7 @@ export default function LoginPage() {
             <div className="space-y-0.5">
               <DialogTitle className="text-base">ARTEX-Pro 使用须知</DialogTitle>
               <p className="text-xs text-muted-foreground">
-                版本 {termsVersion} · 更新日期 2026-11-12 · 请在登录前完整阅读以下内容
+                版本 {termsVersion} · 更新日期 2026-12-10 · 请在登录前完整阅读以下内容
               </p>
             </div>
           </DialogHeader>
@@ -247,6 +237,7 @@ export default function LoginPage() {
               <p className="pl-7">
                 任务、资产、发现、流量记录、日志和导出文件可能含有凭据、个人信息或其他敏感数据。默认 Docker 部署将数据保存在本机的 PostgreSQL 卷及项目数据目录；若配置外部 LLM 或 MCP 服务，发送给这些服务的提示词、工具参数和结果可能离开本机并受相应服务条款约束。请仅配置获准使用的服务，并保护凭据、日志、备份和导出文件。
               </p>
+              <p className="pl-7">归档会将任务数据压缩到本地冷存储。生成归档包前需要额外磁盘空间。归档包可能包含敏感数据，应按与原任务相同的权限管理。</p>
             </section>
 
             <section className="space-y-1.5">
@@ -259,6 +250,7 @@ export default function LoginPage() {
               <p className="pl-7">
                 默认 Compose 配置将 Web/API 端口 8787 发布到宿主机网络，流量代理端口 8788 仅绑定本机回环地址。请将管理界面限制在可信网络，按需配置防火墙或反向代理，并妥善设置管理员密码及数据库凭据。
               </p>
+              <p className="pl-7">沙箱隔离限制任务执行环境。保护策略无法扩大授权范围。暂停可保留后续恢复入口。停止会取消任务执行和未完成的报告生成，释放任务沙箱，并保留已保存的结果。</p>
             </section>
 
             <section className="space-y-1.5">

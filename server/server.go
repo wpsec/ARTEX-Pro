@@ -145,6 +145,9 @@ type Server struct {
 	// 蜜罐识别与规避策略不能在任务运行中切换执行边界。
 	workerCommandRunner agent.WorkerCommandRunner
 	taskRunners         atomic.Pointer[taskRunnerSnapshot]
+	systemMonitor       atomic.Pointer[systemMonitorSample]
+	taskBoundMu         sync.Mutex
+	taskBoundRuns       map[int64]map[*taskBoundRun]struct{}
 	// sandboxEgressPolicyToken authenticates only the separate egress gateway.
 	// It is neither a console credential nor available to task Runners.
 	sandboxEgressPolicyToken string
@@ -422,6 +425,7 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 		s.goBackground(func() { s.runWindowGuard(s.ctx) })
 	}
 	s.goBackground(s.reconcileConcurrency)
+	s.goBackground(s.sampleSystemMonitor)
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
@@ -451,6 +455,17 @@ func (s *Server) restoreTaskRuntimes() {
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
+		if lifecycle.Status == "stopping" {
+			s.goBackground(func() {
+				if _, err := s.stopTask(t); err != nil {
+					log.Printf("[task] #%s 恢复停止收尾失败: %v", t.ID, err)
+				}
+			})
+			continue
+		}
+		if lifecycle.Status == "stopped" {
+			continue
+		}
 		if t.llmStateSnapshot().FailoverState == "chain_exhausted" && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
 			s.pauseTaskForLLM(t, "quota_exhausted")
 			lifecycle = t.lifecycleSnapshot()
@@ -868,6 +883,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/internal/sandbox-egress/network-pool", s.authorizeSandboxNetworkPool)
 	mux.HandleFunc("POST /api/internal/sandbox-egress/denied", s.recordSandboxEgressHardDeny)
 	mux.HandleFunc("GET /api/stats", s.stats)
+	mux.HandleFunc("GET /api/system-monitor", s.getSystemMonitor)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)
@@ -1331,7 +1347,7 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 		return "created"
 	}
 	switch {
-	case isTerminalStatus(lifecycle.Status):
+	case isTerminalStatus(lifecycle.Status) || lifecycle.Status == "stopping":
 		return lifecycle.Status
 	case lifecycle.Queued:
 		return "queued"
@@ -2093,8 +2109,8 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
-	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && !isTerminalStatus(dto.Status) {
-		if dto.Status == "paused" {
+	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		if dto.Status == "paused" || db.IsTaskStopState(dto.Status) {
 			released, metricErr := s.m.PG().TaskSandboxRunnerReleased(taskID)
 			if metricErr != nil {
 				log.Printf("[tasks] runner lifecycle task=%s: %v", t.ID, metricErr)
@@ -2102,7 +2118,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 				dto.RunnerReleased = released
 			}
 		}
-		dto.RunnerActive = !dto.RunnerReleased && s.taskRunnerActive(taskID, time.Now())
+		dto.RunnerActive = !isTerminalStatus(dto.Status) && !dto.RunnerReleased && s.taskRunnerActive(taskID, time.Now())
 	}
 	s.fillWindowDrainState(&dto, t)
 	if dto.Status == "paused" && dto.RunWindowStatus == "closed" {
@@ -4321,9 +4337,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	// turn busy before its first activity/file write, including rule-mode turns.
 	// If deletion wins the race, the second barrier check rejects this request.
 	s.chatMu.Lock()
-	if s.engine.IsDeleting(t.ID) {
+	if s.engine.IsDeleting(t.ID) || db.IsTaskStopState(t.lifecycleSnapshot().Status) {
 		s.chatMu.Unlock()
-		writeErr(w, 409, "任务正在删除，无法发送新消息")
+		writeErr(w, 409, "任务正在删除、停止或已停止，无法发送新消息")
 		return
 	}
 	if s.chatBusy[t.ID] {

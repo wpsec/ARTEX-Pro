@@ -96,7 +96,7 @@ func (d *DB) enqueueIncompleteFindingReportRecoveries(ctx context.Context, taskI
 INSERT INTO finding_report_recoveries(finding_id,task_id,node_id,evidence_version)
 SELECT f.id,f.task_id,f.node_id,f.evidence_version
 FROM findings f
-JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
+JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL AND t.status NOT IN ('stopping','stopped')
 LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
 WHERE f.node_id IS NOT NULL
 	  AND ($1::bigint = 0 OR t.id = $1)
@@ -188,7 +188,7 @@ func (d *DB) claimFindingReportRecoveries(ctx context.Context, taskID int64, sch
 	UPDATE finding_report_recoveries recovery
 		SET state='complete',next_attempt_at=now(),last_error='目标端点存在未解除的蜜罐风险，不生成报告'
 	FROM findings f
-	JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
+	JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL AND t.status NOT IN ('stopping','stopped')
 	WHERE recovery.finding_id=f.id
 	  AND recovery.task_id=f.task_id
 	  AND ($1::bigint = 0 OR recovery.task_id=$1)
@@ -203,7 +203,7 @@ func (d *DB) claimFindingReportRecoveries(ctx context.Context, taskID int64, sch
 UPDATE finding_report_recoveries recovery
 SET state='complete',next_attempt_at=now(),last_error=''
 FROM findings f
-	JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
+	JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL AND t.status NOT IN ('stopping','stopped')
 LEFT JOIN finding_delivery_reports r ON r.task_id=f.task_id AND r.finding_id=f.id
 WHERE recovery.finding_id=f.id
 	  AND recovery.task_id=f.task_id
@@ -225,7 +225,7 @@ WHERE recovery.state IN ('pending','running')
   AND recovery.next_attempt_at <= now()
   AND EXISTS (
       SELECT 1 FROM tasks t
-      WHERE t.id=recovery.task_id AND t.deleted_at IS NULL
+      WHERE t.id=recovery.task_id AND t.deleted_at IS NULL AND t.status NOT IN ('stopping','stopped')
         AND ($2::bigint = 0 OR t.id=$2)
 		AND t.paused=true
         AND ($3::boolean = false OR t.run_window IS NOT NULL)
@@ -237,7 +237,7 @@ WHERE recovery.state IN ('pending','running')
 SELECT recovery.finding_id
 FROM finding_report_recoveries recovery
 	JOIN findings f ON f.id=recovery.finding_id AND f.task_id=recovery.task_id
-JOIN tasks t ON t.id=recovery.task_id AND t.deleted_at IS NULL
+JOIN tasks t ON t.id=recovery.task_id AND t.deleted_at IS NULL AND t.status NOT IN ('stopping','stopped')
 WHERE recovery.state IN ('pending','running')
   AND recovery.attempts < $1
   AND recovery.next_attempt_at <= now()
@@ -283,7 +283,7 @@ WHERE finding_id IN (`+marks+`)`, append([]any{lease.Seconds()}, args...)...); e
 SELECT recovery.finding_id,recovery.task_id,recovery.node_id,recovery.evidence_version,
        t.description,t.goal,recovery.state,recovery.attempts,recovery.next_attempt_at
 FROM finding_report_recoveries recovery
-JOIN tasks t ON t.id=recovery.task_id AND t.deleted_at IS NULL
+JOIN tasks t ON t.id=recovery.task_id AND t.deleted_at IS NULL AND t.status NOT IN ('stopping','stopped')
 WHERE recovery.finding_id IN (`+loadMarks+`)
 ORDER BY recovery.finding_id`, loadArgs...)
 	if err != nil {

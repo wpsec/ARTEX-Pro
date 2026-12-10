@@ -297,7 +297,7 @@ func (d *DB) PauseTaskForLLM(ctx context.Context, taskID int64, errorKind string
 	err = tx.QueryRowContext(ctx, `UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
-		  AND status NOT IN ('done','failed','timeout')
+		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
 		RETURNING COALESCE(queue_mode,'')`, taskID).Scan(&queueMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		if commitErr := tx.Commit(); commitErr != nil {

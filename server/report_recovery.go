@@ -69,7 +69,7 @@ func manualReportRecoveryAllowed(task *Task) error {
 		return fmt.Errorf("任务不存在")
 	}
 	lifecycle := task.lifecycleSnapshot()
-	if isTerminalStatus(lifecycle.Status) {
+	if isTerminalStatus(lifecycle.Status) || db.IsTaskStopState(lifecycle.Status) {
 		return fmt.Errorf("终态任务不能撰写报告")
 	}
 	if !lifecycle.Paused {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
@@ -106,14 +107,44 @@ func (s *Server) runOneTaskArchiveJobWithContext(ctx context.Context) error {
 		runErr = fmt.Errorf("unknown claimed archive state %q", job.State)
 	}
 	if runErr != nil {
-		if failErr := s.m.pg.FailTaskArchiveJob(job.ID, job.State, runErr); failErr != nil {
-			return errors.Join(runErr, failErr)
+		reason := archiveFailureReason(runErr)
+		for {
+			failErr := s.m.pg.FailTaskArchiveJobContext(ctx, job.ID, job.State, reason)
+			if failErr == nil {
+				break
+			}
+			if !isArchiveDiskFull(failErr) {
+				return errors.Join(runErr, failErr)
+			}
+			// PostgreSQL may also be out of space. Keep the job claimed until the
+			// failure can be recorded and the operator can use the retry button.
+			if sleepCtx(ctx, archiveFailureRetryInterval) {
+				return errors.Join(runErr, failErr, ctx.Err())
+			}
 		}
 		return fmt.Errorf("archive job %d (%s): %w", job.ID, job.State, runErr)
 	}
 	// Drain another queued item without waiting for the periodic poll.
 	s.notifyTaskArchiveWorker()
 	return nil
+}
+
+const archiveFailureRetryInterval = 5 * time.Second
+
+func isArchiveDiskFull(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqlError interface{ SQLState() string }
+	return errors.Is(err, syscall.ENOSPC) || (errors.As(err, &sqlError) && sqlError.SQLState() == "53100") ||
+		strings.Contains(strings.ToLower(err.Error()), "disk full")
+}
+
+func archiveFailureReason(err error) error {
+	if isArchiveDiskFull(err) {
+		return errors.New("归档存储空间不足。释放磁盘空间后点击重试。")
+	}
+	return err
 }
 
 func (s *Server) archiveTask(ctx context.Context, job *pgdb.TaskArchive) (runErr error) {
@@ -142,6 +173,9 @@ func (s *Server) archiveTask(ctx context.Context, job *pgdb.TaskArchive) (runErr
 	}
 	if task == nil {
 		return pgdb.ErrTaskArchiveNotFound
+	}
+	if space, err := filesystemUsage(s.m.dir); err == nil && space.Total > 0 && space.Used == space.Total {
+		return syscall.ENOSPC
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
 	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID, task.WorkspaceKey)

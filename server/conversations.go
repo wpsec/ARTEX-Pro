@@ -615,7 +615,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
 	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
 	baseDir := filepath.Join(s.m.workspaceRoot(), "sessions", busyKey)
-	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, msg)
+	s.runConversation(s.ctx, c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, nil, msg)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
 
@@ -623,19 +623,27 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 // (each conversation is independent → parallel). Steps stream to
 // conversation_activities. Shared by the chat HTTP handler and the P3 scheduler.
 // busyKey clears when the run ends (best-effort in-flight marker).
-func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMessage ...string) {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
+func (s *Server) runConversation(parent context.Context, c *db.Conversation, msg, busyKey string, finish func(), userMessage ...string) {
+	ctx, cancel := s.conversationRunContext(parent, c.ID, busyKey)
 	// Only the human-message handler supplies this field, before adding the
 	// attachment manifest. Scheduler/retest prompts must not be labelled as users.
 	if len(userMessage) == 1 {
 		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
 	}
-	if !s.goBackground(func() { s.runConversationTurn(ctx, cancel, c, msg, busyKey) }) {
+	if !s.goBackground(func() {
+		if finish != nil {
+			defer finish()
+		}
+		s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	}) {
 		cancel(agent.AbortShutdown)
 		s.chatMu.Lock()
 		delete(s.chatBusy, busyKey)
 		delete(s.chatCancel, busyKey)
 		s.chatMu.Unlock()
+		if finish != nil {
+			finish()
+		}
 	}
 }
 
@@ -643,17 +651,17 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 // run ends (clearing busyKey). runConversation wraps it in a goroutine for the
 // fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
 // for completion before starting the next queued fire for the same agent.
-func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
+func (s *Server) runConversationSync(parent context.Context, c *db.Conversation, msg, busyKey string) {
+	ctx, cancel := s.conversationRunContext(parent, c.ID, busyKey)
 	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
 // Register cancellation before returning 202, so an immediate stop/delete cannot
 // miss a background goroutine which has not started yet.
-func (s *Server) conversationRunContext(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
+func (s *Server) conversationRunContext(parent context.Context, id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
 	// Per-run cancellable context so a manual stop (pgStopConversation) can abort
 	// just this session. Registered under chatMu so the stop handler can find it.
-	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, id))
+	ctx, cancel := context.WithCancelCause(intercept.WithConvID(parent, id))
 	s.chatMu.Lock()
 	if s.conversationDeleting[busyKey] {
 		s.chatMu.Unlock()
@@ -909,7 +917,7 @@ func (s *Server) runAndPump(agentKey string, item triggeredRun) {
 //
 //	parallel / none → one head item, no merge
 //	by_task         → head + all queued same-task mergeable fires merged into one
-//	all             → the ENTIRE queue merged into one run (regardless of task/type)
+//	all             → consecutive fires in the same task scope, including taskless fires
 //
 // Caller holds queueMu.
 func (s *Server) nextTriggerRun(agentKey string, cfg triggerBehavior) triggeredRun {
@@ -920,7 +928,7 @@ func (s *Server) nextTriggerRun(agentKey string, cfg triggerBehavior) triggeredR
 	}
 	if cfg.mergeMode == "all" {
 		for i, item := range q {
-			if item.afterRun == nil {
+			if item.afterRun == nil && item.taskID == q[0].taskID {
 				continue
 			}
 			s.triggerQ[agentKey] = q[i:]
@@ -1060,13 +1068,18 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
 	}()
+	ctx, finish, ok := s.startTaskBoundRun(s.ctx, item.taskID)
+	if !ok {
+		return
+	}
+	defer finish()
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	pg := s.m.pg
 	var c *db.Conversation
 	if len(item.dispatchIDs) > 0 {
 		var created bool
 		var err error
-		c, created, err = pg.CreateTriggeredConversation(s.ctx, item.agentKey, firstLine(item.title, 60), msg, item.dispatchIDs)
+		c, created, err = pg.CreateTriggeredConversation(ctx, item.agentKey, firstLine(item.title, 60), msg, item.dispatchIDs)
 		if err != nil {
 			log.Printf("[trigger] persist conversation for %s failed: %v", item.agentKey, err)
 			return
@@ -1094,7 +1107,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	}
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	s.runConversationSync(ctx, c, msg, busyKey)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

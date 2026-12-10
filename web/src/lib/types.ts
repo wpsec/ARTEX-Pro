@@ -1,7 +1,14 @@
 // ARTEX domain model — types used across the UI.
 // Derived from the functional spec (section 7: 关键数据形状).
 
-export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
+export type TaskStatus = "created" | "queued" | "running" | "paused" | "stopping" | "stopped" | "done" | "failed" | "timeout";
+
+export interface SystemMonitorSample {
+  cpu_percent: number | null;
+  memory: { used: number; total: number } | null;
+  workspace: { used: number; total: number } | null;
+  sandbox_count: number | null;
+}
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 export interface TaskRunWindow {
@@ -267,6 +274,7 @@ export interface TaskArchive {
     findings?: Record<string, number>;
   };
   archived_at?: string;
+  archive_started_at?: string;
   requested_at: string;
   created_at: string;
   updated_at: string;
@@ -744,6 +752,7 @@ export interface FindingAssetNode {
   parent?: string;
   kind: FindingAssetKind;
   label: string;
+  unknown_protocol?: boolean;
   asset_id?: number;
   company_id?: number;
   self: number; // 直接挂在该资产上的发现数

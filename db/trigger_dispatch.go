@@ -70,7 +70,8 @@ func (d *DB) PersistTriggerDispatches(ctx context.Context, dispatches []TriggerD
 		var id int64
 		err := tx.QueryRowContext(ctx, `INSERT INTO agent_trigger_dispatches(
 	trigger_id,dedupe_key,agent_key,title,message,task_id,mergeable,task_desc,task_goal)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9
+WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE id=$6 AND status IN ('stopping','stopped'))
 ON CONFLICT(trigger_id,dedupe_key) DO NOTHING
 RETURNING id`, dispatch.TriggerID, dispatch.DedupeKey, dispatch.AgentKey, dispatch.Title,
 			dispatch.Message, dispatch.TaskID, dispatch.Mergeable, dispatch.TaskDesc, dispatch.TaskGoal).Scan(&id)
@@ -162,8 +163,9 @@ func (d *DB) claimTriggerDispatches(ctx context.Context, limit int, lease time.D
 	}
 	defer tx.Rollback() //nolint:errcheck // commit makes rollback a no-op
 
-	query := `SELECT id FROM agent_trigger_dispatches
-WHERE state IN ('pending','sending') AND next_attempt_at<=now()`
+	query := `SELECT id FROM agent_trigger_dispatches dispatch
+WHERE state IN ('pending','sending') AND next_attempt_at<=now()
+AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=dispatch.task_id AND status IN ('stopping','stopped'))`
 	args := make([]any, 0, 2)
 	limitArg := 1
 	if len(agentKeys) > 0 {

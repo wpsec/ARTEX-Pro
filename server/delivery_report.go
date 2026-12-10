@@ -174,8 +174,14 @@ func (s *Server) generateFindingDeliveryReport(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
+	ctx, finish, ok := s.startTaskBoundRun(r.Context(), access.taskID)
+	if !ok {
+		writeErr(w, http.StatusConflict, "任务正在停止或已停止，无法生成报告")
+		return
+	}
+	defer finish()
 	evidenceVersion := access.finding.EvidenceVersion
-	draft, err := s.completeDeliveryReport(r.Context(), access,
+	draft, err := s.completeDeliveryReport(ctx, access,
 		"",
 		"",
 		evidenceVersion,

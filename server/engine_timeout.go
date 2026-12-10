@@ -54,6 +54,11 @@ func (e *Engine) beginTaskOperation(taskID string) bool {
 	if e.IsDeleting(taskID) {
 		return false
 	}
+	if e.m != nil {
+		if t, ok := e.m.Task(taskID); ok && db.IsTaskStopState(t.lifecycleSnapshot().Status) {
+			return false
+		}
+	}
 	e.runtimeMu.Lock()
 	defer e.runtimeMu.Unlock()
 	if e.stopping {

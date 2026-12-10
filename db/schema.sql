@@ -520,7 +520,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     exploration_id BIGINT NOT NULL UNIQUE
                      REFERENCES explorations(id) ON DELETE RESTRICT,
     status         TEXT NOT NULL DEFAULT 'created'
-                     CHECK (status IN ('created','running','paused','done','failed','timeout')),
+                     CHECK (status IN ('created','running','paused','stopping','stopped','done','failed','timeout')),
     paused         BOOLEAN NOT NULL DEFAULT false,
     queued         BOOLEAN NOT NULL DEFAULT false,
     queued_at      TIMESTAMPTZ,
@@ -545,6 +545,14 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'tasks'::regclass
+               AND conname = 'tasks_status_check' AND pg_get_constraintdef(oid) NOT LIKE '%stopping%') THEN
+        ALTER TABLE tasks DROP CONSTRAINT tasks_status_check;
+        ALTER TABLE tasks ADD CONSTRAINT tasks_status_check
+            CHECK (status IN ('created','running','paused','stopping','stopped','done','failed','timeout'));
+    END IF;
+END $$;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -669,12 +677,14 @@ CREATE TABLE IF NOT EXISTS task_archives (
     remaining_timeout_seconds  BIGINT NOT NULL DEFAULT 0,
     data_counts                JSONB NOT NULL DEFAULT '{}',
     aggregate_stats            JSONB NOT NULL DEFAULT '{}',
+    archive_started_at         TIMESTAMPTZ,
     archived_at                TIMESTAMPTZ,
     requested_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 5;
+ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS archive_started_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_archives_sources ON task_archives USING GIN(source_task_ids);

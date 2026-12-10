@@ -51,6 +51,8 @@ const task: Record<string, StatusMeta> = {
   queued: { label: "排队中", tone: "amber" },
   running: { label: "运行中", tone: "blue" },
   paused: { label: "已暂停", tone: "amber" },
+  stopping: { label: "停止中", tone: "amber" },
+  stopped: { label: "已停止", tone: "slate" },
   done: { label: "已完成", tone: "green" },
   failed: { label: "失败", tone: "red" },
   timeout: { label: "已超时", tone: "amber" },

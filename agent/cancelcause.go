@@ -39,6 +39,8 @@ var (
 		"任务的 LLM 调用在既有重试后仍超时，或已无可用额度，因此已暂停。已获得的测试成果和对话记录会保留；检查服务或补充额度后可继续任务")
 	AbortTaskDeleted = cause("task_deleted", "任务被删除",
 		"任务正在删除（DELETE /api/tasks/{id}），删除屏障已取消该任务正在运行的 Planner、Worker 和主 Agent；本次运行结果不会再被使用")
+	AbortTaskStoppedByUser = cause("task_stopped_by_user", "用户停止了任务",
+		"任务执行和报告生成已取消。已保存的结果会保留。")
 	AbortPausedOnReload = cause("paused_on_reload", "后端恢复了任务的暂停状态",
 		"后端启动时根据数据库中持久化的状态恢复了任务暂停。本次运行被取消；正常情况下恢复阶段没有正在运行的 Agent")
 	AbortGoalMet = cause("goal_met", "规划者判定任务目标已达成",

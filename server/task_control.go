@@ -12,7 +12,6 @@ import (
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/runner"
 )
 
 const maxBatchControlIDs = 100
@@ -104,7 +103,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	}
 	out := taskControlResult{ID: t.ID}
 	switch action {
-	case "pause", "stop":
+	case "stop":
+		return s.stopTask(t)
+	case "pause":
 		s.concMu.Lock()
 		defer s.concMu.Unlock()
 		current, exists := s.m.Task(t.ID)
@@ -116,10 +117,10 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		}
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
-		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf("终态任务不能执行%s", map[string]string{"pause": "暂停", "stop": "停止"}[action])
+		if isTerminalStatus(lifecycle.Status) || db.IsTaskStopState(lifecycle.Status) {
+			return out, fmt.Errorf("任务已结束或正在停止，无法暂停")
 		}
-		if lifecycle.Paused && action == "pause" {
+		if lifecycle.Paused {
 			return out, fmt.Errorf("任务已经暂停")
 		}
 		if !lifecycle.Paused {
@@ -142,19 +143,6 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			s.goBackground(s.reconcileConcurrency)
 		}
 		out.Paused, out.Status = true, "paused"
-		if action == "stop" {
-			taskID, err := strconv.ParseInt(t.ID, 10, 64)
-			if err != nil || taskID <= 0 {
-				return out, fmt.Errorf("任务标识无效")
-			}
-			if err := s.closeTaskRunner(context.Background(), taskID, runner.TaskDestructionCauseStoppedByUser); err != nil {
-				return out, fmt.Errorf("释放执行环境失败: %w", err)
-			}
-			out.RunnerReleased = true
-			if err := s.m.PG().SetTaskSandboxRunnerReleased(taskID, true); err != nil {
-				log.Printf("[task] persist released Runner state task=%s: %v", t.ID, err)
-			}
-		}
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
@@ -175,7 +163,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	default:
 		return out, fmt.Errorf("action must be pause|resume|stop")
 	}
-	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "已暂停", "resume": "已继续", "stop": "已停止并释放执行环境"}[action])
+	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "已暂停", "resume": "已继续"}[action])
 	return out, nil
 }
 

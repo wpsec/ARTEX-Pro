@@ -171,7 +171,7 @@ export function ReportTab({ task }: { task: Task }) {
   const taskId = task.id;
   const deadline = Date.parse(task.deadline_at ?? "");
   const closed =
-    ["done", "failed", "timeout"].includes(task.status) ||
+    ["done", "failed", "timeout", "stopping", "stopped"].includes(task.status) ||
     task.run_window_status === "closed" ||
     deadline <= Date.now();
   const [state, setState] = React.useState<ReportState>({ status: "loading" });

@@ -3,11 +3,13 @@ import { expect, test } from "@playwright/test";
 test("login remembers only the confirmed version of the usage notice", async ({ page }) => {
   await page.route("**/api/auth/status", (route) => route.fulfill({ json: { initialized: true } }));
   await page.goto("/login");
+  await expect(page.locator('img[src="/logo.svg"]').first()).toBeVisible();
 
   const agreement = page.getByRole("checkbox");
   await expect(agreement).not.toBeChecked();
   await page.getByRole("button", { name: "《使用须知》" }).click();
   const notice = page.getByRole("dialog", { name: "ARTEX-Pro 使用须知" });
+  await expect(notice.getByText(/版本 v1\.2/)).toBeVisible();
   await notice.locator(".overflow-y-auto").evaluate((element) => {
     element.scrollTop = element.scrollHeight;
   });

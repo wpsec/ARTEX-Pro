@@ -36,8 +36,9 @@ import {
   PlusIcon,
   SaveIcon,
   SearchIcon,
+  ShieldIcon,
   SlidersHorizontalIcon,
-  StarIcon,
+  SquareIcon,
   TagsIcon,
   Trash2Icon,
   Undo2Icon,
@@ -236,6 +237,8 @@ const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
   { value: "queued", label: "排队中" },
   { value: "running", label: "运行中" },
   { value: "paused", label: "已暂停" },
+  { value: "stopping", label: "停止中" },
+  { value: "stopped", label: "已停止" },
   { value: "done", label: "已完成" },
   { value: "failed", label: "失败" },
   { value: "timeout", label: "已超时" },
@@ -249,7 +252,7 @@ const UNCATEGORIZED_VALUE = "uncategorized";
 // (done/failed/timeout 为终态);paused 才可继续。行内按钮与批量控制共用此判断,
 // 两边不会出现一个可点、另一个不可点的分歧。
 const PAUSABLE_STATUSES = new Set<TaskStatus>(["created", "queued", "running"]);
-const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout"]);
+const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout", "stopped"]);
 
 function taskControlAction(status: TaskStatus): "pause" | "resume" | null {
   if (status === "paused") return "resume";
@@ -460,7 +463,7 @@ export default function TasksPage() {
     api
       .tasks()
       .then((r) => {
-        const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
+        const next = r.tasks;
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
         lastRef.current = sig;
@@ -550,14 +553,13 @@ export default function TasksPage() {
   // 「先勾选再点批量」。清空 lastRef 让下一次轮询即使负载相同也照单接收,否则状态
   // 回写会被去重挡掉、按钮看起来没反应。
   const controlTask = React.useCallback(
-    async (id: string, action: "pause" | "resume") => {
+    async (id: string, action: "pause" | "resume" | "stop") => {
+      const label = { pause: "暂停", resume: "继续", stop: "停止" }[action];
       try {
         const result = await api.controlTask(id, action);
-        toast.success(
-          action === "pause" ? `任务 #${id} 已暂停` : `任务 #${id} 已继续${result.queued ? "，已进入队列" : ""}`,
-        );
+        toast.success(`任务 #${id} 已${label}${result.queued ? "，已进入队列" : ""}`);
       } catch (e) {
-        toast.error(`${action === "pause" ? "暂停" : "继续"}失败：${(e as Error).message}`);
+        toast.error(`${label}失败：${(e as Error).message}`);
       } finally {
         // 无论成败都刷新:失败多半是状态已变化,重新拉取才能让按钮回到正确形态。
         lastRef.current = "";
@@ -995,7 +997,7 @@ export default function TasksPage() {
                       onSort={sortTasksBy}
                     />
                     <TableHead className="text-right">Token</TableHead>
-                    <TableHead className="sticky right-0 z-10 w-[13rem] min-w-[13rem] bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+                    <TableHead className="sticky right-0 z-10 w-[15rem] min-w-[15rem] bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
                       操作
                     </TableHead>
                   </TableRow>
@@ -1196,7 +1198,7 @@ const TaskRow = React.memo(function TaskRow({
   task: Task;
   nowSec: number;
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
-  onControl: (id: string, action: "pause" | "resume") => Promise<void>;
+  onControl: (id: string, action: "pause" | "resume" | "stop") => Promise<void>;
   onWriteReports: (task: Task) => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
@@ -1219,12 +1221,16 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell className="font-medium">
         <div className="flex max-w-xs items-center gap-2">
           <TaskNameEditor task={task} onRename={onRename} />
-          {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
-		  {(task.honeypot_avoidance_enabled ?? task.anti_honeypot_enabled) && (
-            <Badge variant="outline" className="shrink-0" title="蜜罐识别与规避任务策略快照">
-			  蜜罐识别与规避
-            </Badge>
+          {(task.honeypot_avoidance_enabled ?? task.anti_honeypot_enabled) && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span role="img" aria-label="已启用沙箱隔离与蜜罐识别" className="shrink-0 text-muted-foreground">
+                  <ShieldIcon aria-hidden="true" className="size-4" />
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>已启用沙箱隔离与蜜罐识别</TooltipContent>
+            </Tooltip>
           )}
         </div>
       </TableCell>
@@ -1313,7 +1319,7 @@ const TaskRow = React.memo(function TaskRow({
           "—"
         )}
       </TableCell>
-      <TableCell className="sticky right-0 z-10 w-[13rem] min-w-[13rem] bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted">
+      <TableCell className="sticky right-0 z-10 w-[15rem] min-w-[15rem] bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted">
         <div className="flex items-center justify-end gap-0.5 [&>*]:shrink-0">
           <Button size="icon" variant="ghost" asChild aria-label="查看任务详情" title="查看任务详情">
             <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
@@ -1321,6 +1327,7 @@ const TaskRow = React.memo(function TaskRow({
             </Link>
           </Button>
           <TaskControlButton task={task} onControl={onControl} />
+          <TaskStopAction task={task} onStop={onControl} />
           <TaskReportAction task={task} onWriteReports={onWriteReports} />
           <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
           <TaskArchiveAction task={task} onArchive={onArchive} />
@@ -1496,6 +1503,33 @@ function taskControlIcon(pending: boolean, action: "pause" | "resume" | null) {
 
 // TaskControlButton 是行内的暂停/继续开关。终态任务渲染为 disabled 而不是隐藏,
 // 这样各行操作列宽度一致,按钮位置不会随状态跳动。
+function TaskStopAction({ task, onStop }: { task: Task; onStop: (id: string, action: "stop") => Promise<void> }) {
+  const [busy, setBusy] = React.useState(false);
+  const retry = task.status === "stopping";
+  if (!retry && taskControlAction(task.status) === null) return null;
+
+  const label = retry ? "重试停止" : "停止任务";
+  return (
+    <Button
+      size="icon"
+      variant="ghost"
+      disabled={busy}
+      aria-label={`${label} #${task.id}`}
+      title={retry ? label : "停止任务、报告生成，并释放沙箱"}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          await onStop(task.id, "stop");
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      {busy ? <Spinner /> : <SquareIcon />}
+    </Button>
+  );
+}
+
 function TaskControlButton({
   task,
   onControl,
@@ -1615,6 +1649,32 @@ const ARCHIVE_PROCESSING_STATES = new Set<TaskArchiveState>([
 
 const ARCHIVE_FAILED_STATES = new Set<TaskArchiveState>(["archive_failed", "restore_failed", "delete_failed"]);
 
+const ARCHIVE_PHASE_LABEL: Record<string, string> = {
+  queued: "等待处理",
+  starting: "准备数据",
+  stage_files: "暂存工作区",
+  snapshot_database: "导出任务数据",
+  snapshot_traffic: "导出流量",
+  compress: "压缩归档包",
+  compact_traffic: "整理流量存储",
+  compact_database: "整理任务存储",
+  verify_package: "校验归档包",
+  restore_traffic: "还原流量",
+  restore_files: "还原工作区",
+  restore_database: "还原任务数据",
+  consume_package: "完成还原",
+  stage_package_delete: "暂存归档包",
+  delete_metadata: "清理归档记录",
+};
+
+function archiveElapsed(archive: TaskArchive) {
+  if (!archive.archive_started_at) return null;
+  const start = Date.parse(archive.archive_started_at);
+  const end = archive.archived_at ? Date.parse(archive.archived_at) : Date.parse(archive.updated_at);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  return end - start < 1000 ? "< 1s" : fmtDuration(Math.floor((end - start) / 1000));
+}
+
 function archiveStateLabel(state: TaskArchiveState): string {
   const labels: Record<TaskArchiveState, string> = {
     archive_queued: "等待归档",
@@ -1722,6 +1782,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [selected, setSelected] = React.useState<Set<number>>(() => new Set());
   const [loading, setLoading] = React.useState(true);
   const [polling, setPolling] = React.useState(false);
+  const [retrying, setRetrying] = React.useState<number | null>(null);
   const pendingRestoreIDs = React.useRef(new Set<number>());
 
   const load = React.useCallback(async () => {
@@ -1855,6 +1916,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   }
 
   async function retry(archive: TaskArchive) {
+    setRetrying(archive.id);
     try {
       if (archive.state === "archive_failed") await api.archiveTask(String(archive.task_id));
       if (archive.state === "restore_failed") await api.restoreTaskArchive(archive.id);
@@ -1863,6 +1925,8 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
       afterAction();
     } catch (error) {
       toast.error(`重试失败：${(error as Error).message}`);
+    } finally {
+      setRetrying(null);
     }
   }
 
@@ -2028,22 +2092,27 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                             {warning}
                           </p>
                         ))}
-                        <span className="text-muted-foreground text-xs">
-                          {archive.phase} · {archive.progress}%
-                        </span>
+                        {processing && (
+                          <span className="text-muted-foreground text-xs">
+                            {ARCHIVE_PHASE_LABEL[archive.phase] ?? "处理中"} · {archive.progress}%
+                          </span>
+                        )}
+                        {archiveElapsed(archive) && (
+                          <span className="text-muted-foreground text-xs">归档耗时 {archiveElapsed(archive)}</span>
+                        )}
                       </div>
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-0.5">
                         {ARCHIVE_FAILED_STATES.has(archive.state) && (
                           <Button
-                            size="icon"
-                            variant="ghost"
+                            size="sm"
+                            variant="outline"
+                            disabled={retrying !== null}
                             onClick={() => void retry(archive)}
-                            aria-label="重试归档操作"
-                            title="重试"
                           >
-                            <Undo2Icon />
+                            {retrying === archive.id ? <Spinner /> : <Undo2Icon />}
+                            {archive.state === "archive_failed" ? "重试归档" : "重试"}
                           </Button>
                         )}
                         {canRestore && (

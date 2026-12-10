@@ -187,16 +187,29 @@ test("task details only offer Stop and release while the task has a Runner", asy
     const task = {
       id: "42",
       name: "已暂停的合成任务",
-      status: "paused",
-      paused: true,
+      status: runnerReleased ? "stopped" : "paused",
+      paused: !runnerReleased,
       honeypot_avoidance_enabled: true,
       runner_active: runnerActive,
       runner_released: runnerReleased,
     };
-    await route.fulfill({ json: ["/api/tasks/42", "/api/tasks/42/control"].includes(path) ? task : {} });
+    const sample = {
+      cpu_percent: 23,
+      memory: { used: 2 * 1024 ** 3, total: 8 * 1024 ** 3 },
+      workspace: { used: 20, total: 100 },
+      sandbox_count: runnerActive ? 1 : 0,
+    };
+    await route.fulfill({
+      json: path === "/api/system-monitor" ? sample : ["/api/tasks/42", "/api/tasks/42/control"].includes(path) ? task : {},
+    });
   });
 
   await page.goto("/function/tasks/detail?id=42");
+  const monitor = page.getByRole("group", { name: "系统监控" });
+  await expect(monitor).toContainText("CPU 23%");
+  await expect(monitor).toContainText("内存 2.0 GiB");
+  await expect(monitor).toContainText("工作区 20%");
+  await expect(monitor).toContainText("沙箱 0");
   await expect(page.getByRole("button", { name: "恢复", exact: true })).toBeVisible();
   const stop = page.getByRole("button", { name: "停止并释放", exact: true });
   await expect(stop).toBeHidden();
@@ -204,8 +217,10 @@ test("task details only offer Stop and release while the task has a Runner", asy
   runnerActive = true;
   await page.reload();
   await expect(stop).toBeVisible();
+  await expect(monitor).toContainText("沙箱 1");
   await stop.click();
   await expect(stop).toBeHidden();
   await expect(page.getByText("执行环境已释放", { exact: true })).toBeVisible();
+  await expect(page.getByText("已停止", { exact: true })).toBeVisible();
   expect(actions).toEqual(["stop"]);
 });

@@ -146,7 +146,7 @@ func (d *DB) ReplaceTaskRunWindow(taskID, revision int64, next *TaskRunWindow, p
 	var current int64
 	if err := tx.QueryRow(`
 SELECT run_window, run_window_revision FROM tasks
-WHERE id=$1 AND deleted_at IS NULL AND status NOT IN ('done','failed','timeout')
+WHERE id=$1 AND deleted_at IS NULL AND status NOT IN ('done','failed','timeout','stopping','stopped')
 FOR UPDATE`, taskID).Scan(&previous, &current); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, ErrTaskRunWindowConflict

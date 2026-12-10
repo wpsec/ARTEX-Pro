@@ -73,6 +73,7 @@ type TaskArchive struct {
 	RemainingTimeoutSeconds int64           `json:"remaining_timeout_seconds"`
 	DataCounts              json.RawMessage `json:"data_counts"`
 	AggregateStats          json.RawMessage `json:"aggregate_stats"`
+	ArchiveStartedAt        *time.Time      `json:"archive_started_at,omitempty"`
 	ArchivedAt              *time.Time      `json:"archived_at,omitempty"`
 	RequestedAt             time.Time       `json:"requested_at"`
 	CreatedAt               time.Time       `json:"created_at"`
@@ -138,7 +139,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 		&item.OriginalSize, &item.CompressedSize, &item.TaskName, &item.TaskDescription,
 		&item.TaskGoal, &item.OriginalStatus, &item.CategoryIDSnapshot,
 		&item.CategoryNameSnapshot, &sources, &item.RemainingTimeoutSeconds,
-		&item.DataCounts, &item.AggregateStats, &item.ArchivedAt, &item.RequestedAt,
+		&item.DataCounts, &item.AggregateStats, &item.ArchiveStartedAt, &item.ArchivedAt, &item.RequestedAt,
 		&item.CreatedAt, &item.UpdatedAt,
 	)
 	if err != nil {
@@ -164,7 +165,7 @@ format_version, COALESCE(archive_path,''), COALESCE(sha256,''), original_size,
 compressed_size, COALESCE(task_name,''), COALESCE(task_description,''),
 COALESCE(task_goal,''), COALESCE(original_status,''), category_id_snapshot,
 COALESCE(category_name_snapshot,''), array_to_json(source_task_ids)::text,
-remaining_timeout_seconds, data_counts, aggregate_stats, archived_at,
+remaining_timeout_seconds, data_counts, aggregate_stats, archive_started_at, archived_at,
 requested_at, created_at, updated_at`
 
 func (d *DB) GetTaskArchive(id int64) (*TaskArchive, error) {
@@ -242,7 +243,7 @@ WHERE t.id=$1 AND t.deleted_at IS NULL FOR UPDATE OF t`, taskID).Scan(
 	if queued {
 		return nil, ErrTaskArchiveQueued
 	}
-	if !paused && !IsTerminal(status) {
+	if status == "stopping" || (!paused && !IsTerminal(status)) {
 		return nil, ErrTaskArchiveIneligible
 	}
 	var dependent int64
@@ -294,6 +295,7 @@ VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
 	 phase=CASE WHEN task_archives.state IN ('archive_failed') THEN 'queued' ELSE task_archives.phase END,
 	 progress=CASE WHEN task_archives.state IN ('archive_failed') THEN 0 ELSE task_archives.progress END,
 	 error=CASE WHEN task_archives.state IN ('archive_failed') THEN '' ELSE task_archives.error END,
+	 archive_started_at=CASE WHEN task_archives.state='archive_failed' THEN NULL ELSE task_archives.archive_started_at END,
 	 format_version=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.format_version ELSE task_archives.format_version END,
 	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END`,
 		taskID, ArchiveQueued, TaskArchiveFormatVersion, name, description, goal, status,
@@ -387,7 +389,9 @@ ORDER BY requested_at,id FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id, &queuedState
 	}
 	active := map[string]string{ArchiveQueued: Archiving, RestoreQueued: Restoring, DeleteQueued: Deleting}[queuedState]
 	item, err := scanTaskArchive(tx.QueryRowContext(ctx, `UPDATE task_archives
-SET state=$2,phase='starting',progress=1,error='' WHERE id=$1 RETURNING `+taskArchiveCols, id, active))
+SET state=$2,phase='starting',progress=1,error='',
+    archive_started_at=CASE WHEN $2='archiving' THEN now() ELSE archive_started_at END
+WHERE id=$1 RETURNING `+taskArchiveCols, id, active))
 	if err != nil {
 		return nil, err
 	}
@@ -424,6 +428,10 @@ FROM task_archives archive JOIN tasks task ON task.id=archive.task_id WHERE arch
 }
 
 func (d *DB) FailTaskArchiveJob(id int64, activeState string, cause error) error {
+	return d.FailTaskArchiveJobContext(context.Background(), id, activeState, cause)
+}
+
+func (d *DB) FailTaskArchiveJobContext(ctx context.Context, id int64, activeState string, cause error) error {
 	failed := map[string]string{Archiving: ArchiveFailed, Restoring: RestoreFailed, Deleting: DeleteFailed}[activeState]
 	if failed == "" {
 		return fmt.Errorf("unknown active archive state %q", activeState)
@@ -432,7 +440,7 @@ func (d *DB) FailTaskArchiveJob(id int64, activeState string, cause error) error
 	if cause != nil {
 		message = cause.Error()
 	}
-	_, err := d.Exec(`UPDATE task_archives SET state=$2,phase='failed',error=$3 WHERE id=$1`, id, failed, message)
+	_, err := d.ExecContext(ctx, `UPDATE task_archives SET state=$2,phase='failed',error=$3 WHERE id=$1 AND state=$4`, id, failed, message, activeState)
 	return err
 }
 

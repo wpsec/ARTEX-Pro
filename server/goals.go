@@ -141,6 +141,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	lifecycle := t.lifecycleSnapshot()
 	window := t.windowSnapshot()
 	now := time.Now()
+	if db.IsTaskStopState(lifecycle.Status) {
+		return false, fmt.Errorf("任务正在停止或已停止")
+	}
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {
 			return false, fmt.Errorf("终态任务不能执行继续")

@@ -245,7 +245,7 @@ function RunWindowDialog({
     void api
       .tasks()
       .then(({ tasks }) => {
-        if (active) setTasks(tasks.filter((item) => !["done", "failed", "timeout"].includes(item.status)));
+        if (active) setTasks(tasks.filter((item) => !["done", "failed", "timeout", "stopping", "stopped"].includes(item.status)));
       })
       .catch((cause: unknown) => {
         if (active) setError(cause instanceof Error ? cause.message : "读取任务失败");

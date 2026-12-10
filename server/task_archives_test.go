@@ -6,10 +6,79 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestArchiveStorageFailureCanRetryAndRestore(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer m.Close()
+	task, err := m.CreateTask("归档重试", "合成文件归档", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	defer func() { _, _ = m.pg.Exec(`DELETE FROM tasks WHERE id=$1`, id) }()
+	if err := m.ApplyTaskPause(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	workspace := taskWorkspaceDir(m.dir, task.ID, task.WorkspaceKey)
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(workspace, "fixture.txt")
+	content := []byte(strings.Repeat("合成归档数据\n", 2000))
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := m.pg.QueueTaskArchive(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := m.pg.ClaimTaskArchiveJob(t.Context())
+	if err != nil || job == nil || job.ID != queued.ID || job.ArchiveStartedAt == nil {
+		t.Fatalf("归档队列任务=%+v err=%v", job, err)
+	}
+	if err := m.pg.FailTaskArchiveJobContext(t.Context(), job.ID, job.State, archiveFailureReason(syscall.ENOSPC)); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := m.pg.GetTaskArchive(job.ID)
+	if err != nil || failed == nil || failed.State != "archive_failed" || !strings.Contains(failed.Error, "空间不足") {
+		t.Fatalf("磁盘空间不足后应保留可重试状态：%+v err=%v", failed, err)
+	}
+	s := newAdmissionTestServer(m, nil)
+	retry := httptest.NewRequest(http.MethodPost, "/archive", nil)
+	retry.SetPathValue("id", task.ID)
+	response := httptest.NewRecorder()
+	s.queueTaskArchive(response, retry)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("归档重试响应=%d body=%s", response.Code, response.Body.String())
+	}
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := m.pg.GetTaskArchive(job.ID)
+	if err != nil || ready == nil || ready.State != "ready" || ready.ArchiveStartedAt == nil || ready.ArchivedAt == nil || ready.CompressedSize <= 0 {
+		t.Fatalf("重试完成后的归档=%+v err=%v", ready, err)
+	}
+	if _, err := m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := os.ReadFile(path)
+	if err != nil || string(restored) != string(content) {
+		t.Fatalf("文件还原失败：size=%d err=%v", len(restored), err)
+	}
+}
 
 func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")

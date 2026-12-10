@@ -396,9 +396,13 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, http.StatusConflict, "对话正在删除")
 		return
 	}
-	if p.TaskID > 0 && s.engine.IsDeleting(strconv.FormatInt(p.TaskID, 10)) {
-		writeErr(w, 409, "任务正在归档或删除")
-		return
+	if p.TaskID > 0 {
+		id := strconv.FormatInt(p.TaskID, 10)
+		task, found := s.m.Task(id)
+		if !found || s.engine.IsDeleting(id) || db.IsTaskStopState(task.lifecycleSnapshot().Status) {
+			writeErr(w, 409, "任务已停止或正在收尾，无法开始旁路问答")
+			return
+		}
 	}
 	if existing, err := s.m.pg.ExistingSideRequest(r.Context(), key, in.ClientID); err != nil {
 		writeErr(w, 500, err.Error())

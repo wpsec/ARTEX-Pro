@@ -41,6 +41,10 @@ func (s *Server) authorizeSandboxNetworkPool(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
 		return
 	}
+	if task, ok := s.m.Task(strconv.FormatInt(request.TaskID, 10)); ok && db.IsTaskStopState(task.lifecycleSnapshot().Status) {
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务正在停止或已停止"})
+		return
+	}
 	pool, err := netip.ParsePrefix(strings.TrimSpace(request.Subnet))
 	if err != nil || !pool.Addr().Is4() || pool != pool.Masked() {
 		writeErr(w, http.StatusBadRequest, "任务网桥地址池无效")
@@ -95,7 +99,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	}
 	request.Host = host
 	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
-	if !taskFound || task == nil {
+	if !taskFound || task == nil || db.IsTaskStopState(task.lifecycleSnapshot().Status) {
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "任务不存在或已结束"})
 		return
 	}

@@ -881,7 +881,7 @@ func (m *Manager) unregisterServer(s *Server) {
 	m.serverMu.Unlock()
 }
 
-// isTerminalStatus reports whether a task status is terminal (done/failed/timeout).
+// isTerminalStatus reports whether a task has finished or been stopped.
 // Package-local shim over db.IsTerminal so all server files share one definition.
 func isTerminalStatus(status string) bool { return pgdb.IsTerminal(status) }
 
@@ -1277,7 +1277,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
 	        ELSE deadline_at
 	    END
-	WHERE id=$1 AND deleted_at IS NULL AND status=$6
+	WHERE id=$1 AND deleted_at IS NULL AND status=$6 AND status NOT IN ('stopping','stopped')
 	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
 		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1331,7 +1331,7 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	err = m.pg.QueryRow(`UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
-		  AND status NOT IN ('done','failed','timeout')
+		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
 		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for pause", id)
@@ -1522,6 +1522,9 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 func (m *Manager) SetTaskStatus(id, status string) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
+	if current, ok := m.Task(id); ok && pgdb.IsTaskStopState(current.lifecycleSnapshot().Status) {
+		return fmt.Errorf("task %s is stopping or stopped", id)
+	}
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err

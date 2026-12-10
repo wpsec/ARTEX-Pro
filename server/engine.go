@@ -372,6 +372,10 @@ func (e *Engine) pauseWorkForWAF(t *Task, intentID int64, tool string, signal wa
 // with lifecycle admission and tells AbortDelete whether the persisted task is
 // paused/queued if cleanup fails.
 func (e *Engine) BeginDelete(taskID string) bool {
+	return e.beginTaskBarrier(taskID, agent.AbortTaskDeleted)
+}
+
+func (e *Engine) beginTaskBarrier(taskID string, cause error) bool {
 	e.deleteMu.Lock()
 	if _, loaded := e.deleting.LoadOrStore(taskID, true); loaded {
 		e.deleteMu.Unlock()
@@ -379,7 +383,7 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	}
 	e.paused.Store(taskID, true)
 	e.deleteMu.Unlock()
-	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	e.cancelExec(taskID, cause)
 	return true
 }
 
@@ -471,8 +475,15 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Lock()
 	e.deleting.Store(taskID, true)
 	e.deleteMu.Unlock()
+	e.stopTaskRuntime(taskID, agent.AbortTaskDeleted)
+	if numericID, err := strconv.ParseInt(taskID, 10, 64); err == nil && numericID > 0 {
+		e.closeRunnerTaskWithCause(numericID, runner.TaskDestructionCauseDeleted)
+	}
+	e.AbortDelete(taskID, false)
+}
 
-	e.cancelExec(taskID, agent.AbortTaskDeleted)
+func (e *Engine) stopTaskRuntime(taskID string, cause error) {
+	e.cancelExec(taskID, cause)
 	e.runtimeMu.Lock()
 	rt := e.runtimes[taskID]
 	if rt != nil {
@@ -485,7 +496,7 @@ func (e *Engine) StopTask(taskID string) {
 
 	e.execMu.Lock()
 	if cancel := e.execCancel[taskID]; cancel != nil {
-		cancel(agent.AbortTaskDeleted)
+		cancel(cause)
 	}
 	delete(e.execCancel, taskID)
 	delete(e.execCtx, taskID)
@@ -508,12 +519,6 @@ func (e *Engine) StopTask(taskID string) {
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
-	if numericID, err := strconv.ParseInt(taskID, 10, 64); err == nil && numericID > 0 {
-		e.closeRunnerTaskWithCause(numericID, runner.TaskDestructionCauseDeleted)
-	}
-	e.deleteMu.Lock()
-	e.deleting.Delete(taskID)
-	e.deleteMu.Unlock()
 }
 
 // cancelExec cancels a task's current per-task exec context (any in-flight
@@ -1065,7 +1070,7 @@ func (e *Engine) ReadyFor(t *Task) bool {
 func (e *Engine) Run(ctx context.Context, t *Task) {
 	workers := e.m.Workers()
 	e.deleteMu.RLock()
-	if e.IsDeleting(t.ID) {
+	if e.IsDeleting(t.ID) || db.IsTaskStopState(t.lifecycleSnapshot().Status) {
 		e.deleteMu.RUnlock()
 		return
 	}
