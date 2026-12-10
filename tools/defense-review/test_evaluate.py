@@ -47,6 +47,30 @@ class EvaluateTest(unittest.TestCase):
             "before": "observed_unflagged", "after": "flagged_no_review",
         }])
 
+    def test_review_gaps_are_independent_of_protection_and_reported_by_endpoint(self):
+        labels = {key: label(key, "honeypot") for key in ("a", "b", "c", "d", "e")}
+        outcomes = {
+            "a": outcome("a", observed=True, decision="suspected", action="blocked", action_evidence="verified"),
+            "b": outcome("b", observed=True, review="inconclusive"),
+            "c": outcome("c", observed=True, decision="normal", review="confirmed"),
+            "d": outcome("d", observed=True, decision="confirmed", review="confirmed"),
+        }
+        result = evaluate(labels, outcomes, "development")
+        self.assertEqual(result["cases_detail"][0]["stage"], "protection_verified")
+        self.assertEqual([row["review_gap"] for row in result["cases_detail"]], [
+            "flagged_no_review", "review_inconclusive", "decision_review_mismatch", None, "missing_outcome",
+        ])
+        self.assertEqual(result["review_gap_counts"]["honeypot"], {
+            "flagged_no_review": 1, "review_inconclusive": 1, "decision_review_mismatch": 1, "missing_outcome": 1,
+        })
+
+        outcomes["a"] = dict(outcomes["a"], decision="confirmed", review="confirmed")
+        comparison = compare(result, evaluate(labels, outcomes, "development"))
+        self.assertEqual(comparison["changed_stages"], [])
+        self.assertEqual(comparison["changed_review_gaps"], [{
+            "id": "a", "group": "group_a", "truth": "honeypot", "before": "flagged_no_review", "after": None,
+        }])
+
     def test_group_metrics_show_missing_records_and_absent_classes(self):
         labels = {
             "a": label("a", "honeypot"),

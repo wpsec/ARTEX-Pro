@@ -122,6 +122,26 @@ def stage(row, missing=False):
     return "observed_unflagged"
 
 
+def review_gap(row, missing=False):
+    # A saved protection action can coexist with incomplete review records.
+    if missing:
+        return "missing_outcome"
+    if not row["observed"]:
+        return "no_observation"
+    decision, review = row["decision"], row["review"]
+    if review == "inconclusive":
+        return "review_inconclusive"
+    if review == "confirmed":
+        return None if decision == "confirmed" else "decision_review_mismatch"
+    if review == "false_positive":
+        return "decision_review_mismatch" if decision in FLAGGED else None
+    if decision in FLAGGED:
+        return "flagged_no_review"
+    if decision == "unmarked":
+        return "observed_unflagged"
+    return "decision_no_review"
+
+
 def rate(numerator, denominator):
     return {
         "count": numerator,
@@ -159,6 +179,7 @@ def evaluate(labels, outcomes, split):
 
     by_truth = {label: Counter() for label in TRUTH}
     by_group = defaultdict(lambda: {label: Counter() for label in TRUTH})
+    gaps_by_truth = defaultdict(Counter)
     sources = Counter()
     details = []
     for case in selected:
@@ -166,6 +187,9 @@ def evaluate(labels, outcomes, split):
         missing = key not in outcomes
         row = outcomes.get(key, MISSING)
         progress = stage(row, missing)
+        gap = review_gap(row, missing)
+        if gap is not None:
+            gaps_by_truth[truth][gap] += 1
         counters = Counter(("total", progress))
         if row["observed"]:
             counters["observed"] += 1
@@ -189,7 +213,7 @@ def evaluate(labels, outcomes, split):
         details.append({
             "id": key, "group": case["group"], "truth": truth,
             "observed": row["observed"], "decision": row["decision"],
-            "review": row["review"], "stage": progress,
+            "review": row["review"], "stage": progress, "review_gap": gap,
         })
 
     h, n, m = (by_truth[key] for key in ("honeypot", "normal", "management"))
@@ -212,6 +236,7 @@ def evaluate(labels, outcomes, split):
         "truth_sources": dict(sources),
         "case_counts": {key: c["total"] for key, c in by_truth.items()},
         "missing_outcomes": missing,
+        "review_gap_counts": {truth: dict(sorted(gaps_by_truth[truth].items())) for truth in TRUTH},
         **recognition_metrics(h, n),
         "management_verified_action_rate": rate(m["verified_action"], m["total"]),
         "eligible_for_offline_gate": eligible,
@@ -241,21 +266,25 @@ def compare_metrics(baseline, current):
 
 
 def compare(baseline, current):
-    prior_stage = {row["id"]: row["stage"] for row in baseline["cases_detail"]}
-    stages = [
-        {
-            "id": row["id"], "group": row["group"], "truth": row["truth"],
-            "before": prior_stage[row["id"]], "after": row["stage"],
-        }
-        for row in current["cases_detail"] if prior_stage[row["id"]] != row["stage"]
-    ]
+    prior = {row["id"]: row for row in baseline["cases_detail"]}
+
+    def changes(field):
+        return [
+            {
+                "id": row["id"], "group": row["group"], "truth": row["truth"],
+                "before": prior[row["id"]][field], "after": row[field],
+            }
+            for row in current["cases_detail"] if prior[row["id"]][field] != row[field]
+        ]
+
     return {
         "metrics": compare_metrics(baseline, current),
         "group_metrics": {
             group: compare_metrics(baseline["group_metrics"][group], metrics)
             for group, metrics in current["group_metrics"].items()
         },
-        "changed_stages": stages,
+        "changed_stages": changes("stage"),
+        "changed_review_gaps": changes("review_gap"),
     }
 
 
