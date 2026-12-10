@@ -254,6 +254,7 @@ export interface TaskArchive {
   progress: number;
   error?: string;
   warnings?: string[];
+  can_archive_without_traffic_bodies?: boolean;
   format_version: number;
   sha256?: string;
   original_size: number;

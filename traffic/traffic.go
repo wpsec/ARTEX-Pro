@@ -942,11 +942,19 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin"),
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash[2:4], hash+".bin"),
 	} {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p, nil
+		st, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
+		if err != nil {
+			return "", err
+		}
+		if !st.Mode().IsRegular() {
+			return "", fmt.Errorf("blob %s 不是普通文件", hash)
+		}
+		return p, nil
 	}
-	return "", fmt.Errorf("blob %s 不存在", hash)
+	return "", fmt.Errorf("blob %s 不存在: %w", hash, os.ErrNotExist)
 }
 
 // Blob opens a spilled body for streaming; the caller must close the file.

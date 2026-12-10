@@ -10,6 +10,7 @@ import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
+import { TaskPauseDialog } from "@/components/task-pause-dialog";
 import { TaskRunWindowStatus } from "@/components/task-run-window";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -33,14 +34,12 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
-import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
 
-import { TaskSystemMonitor } from "./_components/task-system-monitor";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
@@ -219,6 +218,7 @@ function TaskDetailInner() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
+  const [controlling, setControlling] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -313,8 +313,9 @@ function TaskDetailInner() {
   }
 
   async function togglePause() {
-    if (task && ["done", "failed", "timeout", "stopping", "stopped"].includes(task.status)) return;
+    if (controlling || (task && ["done", "failed", "timeout", "stopping", "stopped"].includes(task.status))) return;
     const next = !paused;
+    setControlling(true);
     try {
       await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
@@ -326,6 +327,8 @@ function TaskDetailInner() {
       toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
+    } finally {
+      setControlling(false);
     }
   }
 
@@ -412,13 +415,23 @@ function TaskDetailInner() {
       {archiving ? <Spinner /> : <ArchiveIcon />}
     </Button>
   );
+  const controlTrigger = (
+    <Button
+      size="sm"
+      variant={controlVariant}
+      onClick={paused ? () => void togglePause() : undefined}
+      disabled={controlling || terminal || stoppingStatus || (paused && task.run_window_status === "pausing")}
+    >
+      {controlling ? <Spinner data-icon="inline-start" /> : controlIcon}
+      {controlLabel}
+    </Button>
+  );
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
       {/* Top fixed area */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6 [html[data-navbar-style=sticky]_&]:top-12">
         <div className="flex flex-wrap items-center gap-2">
-          <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
             <Link href="/function/tasks">
               <ArrowLeftIcon />
@@ -427,7 +440,6 @@ function TaskDetailInner() {
           <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={task.name || task.description}>
             {task.name || task.description}
           </h1>
-          <TaskSystemMonitor className="order-last w-full xl:order-none xl:w-auto" />
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
@@ -466,15 +478,11 @@ function TaskDetailInner() {
               <TooltipContent>{archiveDisabledReason}</TooltipContent>
             </Tooltip>
           )}
-          <Button
-            size="sm"
-            variant={controlVariant}
-            onClick={togglePause}
-            disabled={terminal || stoppingStatus || (paused && task.run_window_status === "pausing")}
-          >
-            {controlIcon}
-            {controlLabel}
-          </Button>
+          {paused || terminal || stoppingStatus ? (
+            controlTrigger
+          ) : (
+            <TaskPauseDialog trigger={controlTrigger} onConfirm={() => void togglePause()} />
+          )}
           {!terminal && task.id === id && (task.runner_active || stoppingStatus) && (
             <Button
               size="sm"

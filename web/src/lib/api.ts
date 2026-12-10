@@ -428,7 +428,8 @@ export const api = {
     }));
   },
   taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
-  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
+  archiveTask: (id: string, allowMissingTrafficBodies = false) =>
+    post<TaskArchive>(`/tasks/${id}/archive`, allowMissingTrafficBodies ? { allow_missing_traffic_bodies: true } : undefined),
   archiveTasks: (taskIds: string[]) =>
     post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
   restoreTaskArchive: (id: number) => post<TaskArchive>(`/task-archives/${id}/restore`),

@@ -32,6 +32,10 @@ func (d *DB) CompleteTaskArchive(
 	if err != nil {
 		return err
 	}
+	warningsRaw, err := json.Marshal(append([]string{}, snapshot.Warnings...))
+	if err != nil {
+		return err
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -136,9 +140,9 @@ WHERE id=$1`, taskID); err != nil {
 	if _, err := tx.Exec(`UPDATE task_archives SET
 	 state=$2,phase='ready',progress=100,error='',archive_path=$3,sha256=$4,
 	 original_size=$5,compressed_size=$6,data_counts=$7,aggregate_stats=$8,
-	 format_version=$9,archived_at=now(),warnings='[]'
+	 format_version=$9,archived_at=now(),warnings=$10
 WHERE id=$1`, archiveID, ArchiveReady, archivePath, sha256, originalSize, compressedSize,
-		string(countsRaw), string(statsRaw), snapshot.FormatVersion); err != nil {
+		string(countsRaw), string(statsRaw), snapshot.FormatVersion, string(warningsRaw)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -201,7 +205,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if state != Restoring || taskID != snapshot.TaskID || expID != snapshot.ExplorationID {
 		return nil, fmt.Errorf("%w: restore snapshot identity/state mismatch", ErrTaskArchiveState)
 	}
-	warnings := []string{}
+	warnings := append([]string{}, snapshot.Warnings...)
 	assetMap, assetWarnings, err := restoreArchiveAssets(tx, taskID, snapshot.Tables["assets"])
 	if err != nil {
 		return nil, err

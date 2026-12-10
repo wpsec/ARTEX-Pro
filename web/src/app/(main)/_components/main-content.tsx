@@ -15,9 +15,10 @@ import { AccountSwitcher } from "./sidebar/account-switcher";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
+import { SystemMonitor } from "./system-monitor";
 import { UpdateBadge } from "./update-badge";
 
-// 任务详情页保持原样：它自带头部/Tabs 与内边距，这里不再叠加全局头部和 padding。
+// 任务详情页自带 Tabs 与内边距，仅复用全局顶栏。
 function isFullBleed(pathname: string) {
   const p = (() => {
     try {
@@ -44,10 +45,6 @@ export function MainContent({ children }: { children: ReactNode }) {
       .catch(() => setVersion(""));
   }, []);
 
-  if (isFullBleed(pathname)) {
-    return <>{children}</>;
-  }
-
   return (
     <>
       <header
@@ -65,9 +62,10 @@ export function MainContent({ children }: { children: ReactNode }) {
             />
             <SearchDialog />
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <SystemMonitor />
             {version && (
-              <span className="font-medium text-muted-foreground text-xs tabular-nums">
+              <span className="hidden truncate font-medium text-muted-foreground text-xs tabular-nums sm:inline">
                 版本 · {APP_CONFIG.imageName}:{version}
               </span>
             )}
@@ -78,9 +76,13 @@ export function MainContent({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
-      <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
-        {children}
-      </div>
+      {isFullBleed(pathname) ? (
+        children
+      ) : (
+        <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
+          {children}
+        </div>
+      )}
     </>
   );
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ const (
 	TaskArchiveFormatVersion       = 5
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
+	TaskArchiveTrafficBodyMissing  = "流量正文缺失。可补齐文件后重试，或确认按现有数据归档。"
 )
 
 func IsTaskArchiveFormatSupported(version int) bool {
@@ -46,6 +48,7 @@ var (
 	ErrTaskArchiveState          = errors.New("task archive state does not allow this operation")
 	ErrTaskArchiveDeleteBlocked  = errors.New("task archive is required by another archive")
 	ErrTaskArchiveFormatMismatch = errors.New("task archive format is not supported")
+	legacyMissingTrafficBody     = regexp.MustCompile(`^blob [0-9a-f]{64} 不存在($|\n)`)
 )
 
 // TaskArchive is the compact PostgreSQL record retained while a task is cold.
@@ -58,6 +61,8 @@ type TaskArchive struct {
 	Progress                int             `json:"progress"`
 	Error                   string          `json:"error,omitempty"`
 	Warnings                json.RawMessage `json:"warnings"`
+	AllowMissingTraffic     bool            `json:"-"`
+	CanArchiveWithoutBodies bool            `json:"can_archive_without_traffic_bodies,omitempty"`
 	FormatVersion           int             `json:"format_version"`
 	ArchivePath             string          `json:"-"`
 	SHA256                  string          `json:"sha256,omitempty"`
@@ -128,6 +133,7 @@ type TaskArchiveSnapshot struct {
 	StreamedTables    map[string]string          `json:"streamed_tables,omitempty"`
 	DataCounts        map[string]int64           `json:"data_counts"`
 	AggregateStats    map[string]any             `json:"aggregate_stats"`
+	Warnings          []string                   `json:"warnings,omitempty"`
 }
 
 func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
@@ -135,7 +141,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 	var sources string
 	err := sc.Scan(
 		&item.ID, &item.TaskID, &item.State, &item.Phase, &item.Progress, &item.Error,
-		&item.Warnings, &item.FormatVersion, &item.ArchivePath, &item.SHA256,
+		&item.Warnings, &item.AllowMissingTraffic, &item.FormatVersion, &item.ArchivePath, &item.SHA256,
 		&item.OriginalSize, &item.CompressedSize, &item.TaskName, &item.TaskDescription,
 		&item.TaskGoal, &item.OriginalStatus, &item.CategoryIDSnapshot,
 		&item.CategoryNameSnapshot, &sources, &item.RemainingTimeoutSeconds,
@@ -157,10 +163,14 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 	if len(item.AggregateStats) == 0 {
 		item.AggregateStats = json.RawMessage("{}")
 	}
+	item.CanArchiveWithoutBodies = item.State == ArchiveFailed && (strings.HasPrefix(item.Error, TaskArchiveTrafficBodyMissing) || legacyMissingTrafficBody.MatchString(item.Error))
+	if item.CanArchiveWithoutBodies {
+		item.Error = TaskArchiveTrafficBodyMissing
+	}
 	return &item, nil
 }
 
-const taskArchiveCols = `id, task_id, state, phase, progress, COALESCE(error,''), warnings,
+const taskArchiveCols = `id, task_id, state, phase, progress, COALESCE(error,''), warnings, allow_missing_traffic_bodies,
 format_version, COALESCE(archive_path,''), COALESCE(sha256,''), original_size,
 compressed_size, COALESCE(task_name,''), COALESCE(task_description,''),
 COALESCE(task_goal,''), COALESCE(original_status,''), category_id_snapshot,
@@ -219,6 +229,14 @@ ORDER BY COALESCE(archived_at, requested_at) DESC, id DESC LIMIT $3 OFFSET $4`, 
 // QueueTaskArchive validates lifecycle and direct inheritance while holding the
 // task row. A failed archive can be explicitly retried through the same API.
 func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
+	return d.queueTaskArchive(taskID, false)
+}
+
+func (d *DB) RetryTaskArchiveWithoutTrafficBodies(taskID int64) (*TaskArchive, error) {
+	return d.queueTaskArchive(taskID, true)
+}
+
+func (d *DB) queueTaskArchive(taskID int64, allowMissingTrafficBodies bool) (*TaskArchive, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -245,6 +263,15 @@ WHERE t.id=$1 AND t.deleted_at IS NULL FOR UPDATE OF t`, taskID).Scan(
 	}
 	if status == "stopping" || (!paused && !IsTerminal(status)) {
 		return nil, ErrTaskArchiveIneligible
+	}
+	if allowMissingTrafficBodies {
+		previous, err := scanTaskArchive(tx.QueryRow(`SELECT `+taskArchiveCols+` FROM task_archives WHERE task_id=$1 FOR UPDATE`, taskID))
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if previous == nil || !previous.CanArchiveWithoutBodies {
+			return nil, fmt.Errorf("只有因流量正文缺失而失败的归档可以按现有数据重试: %w", ErrTaskArchiveState)
+		}
 	}
 	var dependent int64
 	err = tx.QueryRow(`SELECT child.id FROM task_relations relation
@@ -288,18 +315,19 @@ LIMIT 1`, taskID).Scan(&dependent)
 	_, err = tx.Exec(`INSERT INTO task_archives(
  task_id,state,phase,progress,error,warnings,format_version,task_name,
  task_description,task_goal,original_status,category_id_snapshot,
- category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at)
-VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
+ category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at,allow_missing_traffic_bodies)
+VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now(),$12)
 	ON CONFLICT (task_id) DO UPDATE SET
 	 state=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.state ELSE task_archives.state END,
 	 phase=CASE WHEN task_archives.state IN ('archive_failed') THEN 'queued' ELSE task_archives.phase END,
 	 progress=CASE WHEN task_archives.state IN ('archive_failed') THEN 0 ELSE task_archives.progress END,
 	 error=CASE WHEN task_archives.state IN ('archive_failed') THEN '' ELSE task_archives.error END,
+	 allow_missing_traffic_bodies=CASE WHEN task_archives.state='archive_failed' THEN EXCLUDED.allow_missing_traffic_bodies ELSE task_archives.allow_missing_traffic_bodies END,
 	 archive_started_at=CASE WHEN task_archives.state='archive_failed' THEN NULL ELSE task_archives.archive_started_at END,
 	 format_version=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.format_version ELSE task_archives.format_version END,
 	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END`,
 		taskID, ArchiveQueued, TaskArchiveFormatVersion, name, description, goal, status,
-		categoryID, categoryName, sources, remaining)
+		categoryID, categoryName, sources, remaining, allowMissingTrafficBodies)
 	if err != nil {
 		return nil, err
 	}

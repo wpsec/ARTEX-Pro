@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -144,6 +145,9 @@ func archiveFailureReason(err error) error {
 	if isArchiveDiskFull(err) {
 		return errors.New("归档存储空间不足。释放磁盘空间后点击重试。")
 	}
+	if errors.Is(err, traffic.ErrArchiveTrafficBodyMissing) {
+		return errors.New(pgdb.TaskArchiveTrafficBodyMissing)
+	}
 	return err
 }
 
@@ -210,11 +214,14 @@ func (s *Server) archiveTask(ctx context.Context, job *pgdb.TaskArchive) (runErr
 	}
 	if s.m.traffic != nil && len(snapshot.Hosts) > 0 {
 		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_traffic", 38)
-		trafficCount, err := s.m.traffic.ExportHosts(snapshot.Hosts, filepath.Join(fileStage.payload, "traffic"))
+		trafficExport, err := s.m.traffic.ExportHostsForArchive(snapshot.Hosts, filepath.Join(fileStage.payload, "traffic"), job.AllowMissingTraffic)
 		if err != nil {
 			return err
 		}
-		snapshot.DataCounts["traffic"] = trafficCount
+		snapshot.DataCounts["traffic"] = trafficExport.Exchanges
+		if trafficExport.MissingBodies > 0 {
+			snapshot.Warnings = append(snapshot.Warnings, fmt.Sprintf("按现有数据归档：%d 个流量正文文件缺失，已保留对应流量的其余记录。", trafficExport.MissingBodies))
+		}
 	}
 	archivePath := taskArchivePath(s.m.dir, job.ID, taskID)
 	evidenceSnapshots, err := pgdb.ArchiveEvidenceSnapshots(snapshot)
@@ -511,7 +518,20 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
-	item, err := s.m.pg.QueueTaskArchive(numeric)
+	var request struct {
+		AllowMissingTraffic bool `json:"allow_missing_traffic_bodies"`
+	}
+	if err := decode(r, &request); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "归档请求格式无效")
+		return
+	}
+	var item *pgdb.TaskArchive
+	var err error
+	if request.AllowMissingTraffic {
+		item, err = s.m.pg.RetryTaskArchiveWithoutTrafficBodies(numeric)
+	} else {
+		item, err = s.m.pg.QueueTaskArchive(numeric)
+	}
 	if err != nil {
 		writeArchiveError(w, err)
 		return

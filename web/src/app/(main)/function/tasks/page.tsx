@@ -50,6 +50,7 @@ import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-ed
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
+import { TaskPauseDialog } from "@/components/task-pause-dialog";
 import { defaultRunWindow, TaskRunWindowFields, TaskRunWindowStatus } from "@/components/task-run-window";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
@@ -873,19 +874,20 @@ export default function TasksPage() {
                     取消选择
                   </Button>
                   {pausableTaskIDs.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={batchControlling !== null}
-                      onClick={() => void controlSelectedTasks("pause", pausableTaskIDs)}
-                    >
-                      {batchControlling === "pause" ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <PauseIcon data-icon="inline-start" />
-                      )}
-                      暂停 {pausableTaskIDs.length}
-                    </Button>
+                    <TaskPauseDialog
+                      count={pausableTaskIDs.length}
+                      onConfirm={() => void controlSelectedTasks("pause", pausableTaskIDs)}
+                      trigger={
+                        <Button size="sm" variant="outline" disabled={batchControlling !== null}>
+                          {batchControlling === "pause" ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : (
+                            <PauseIcon data-icon="inline-start" />
+                          )}
+                          暂停 {pausableTaskIDs.length}
+                        </Button>
+                      }
+                    />
                   )}
                   {resumableTaskIDs.length > 0 && (
                     <Button
@@ -1501,21 +1503,20 @@ function taskControlIcon(pending: boolean, action: "pause" | "resume" | null) {
   return <PauseIcon />;
 }
 
-// TaskControlButton 是行内的暂停/继续开关。终态任务渲染为 disabled 而不是隐藏,
-// 这样各行操作列宽度一致,按钮位置不会随状态跳动。
 function TaskStopAction({ task, onStop }: { task: Task; onStop: (id: string, action: "stop") => Promise<void> }) {
   const [busy, setBusy] = React.useState(false);
   const retry = task.status === "stopping";
-  if (!retry && taskControlAction(task.status) === null) return null;
+  const canStop = retry || taskControlAction(task.status) !== null;
 
   const label = retry ? "重试停止" : "停止任务";
+  const description = retry ? label : "停止任务、报告生成，并释放沙箱";
   return (
     <Button
       size="icon"
       variant="ghost"
-      disabled={busy}
+      disabled={busy || !canStop}
       aria-label={`${label} #${task.id}`}
-      title={retry ? label : "停止任务、报告生成，并释放沙箱"}
+      title={canStop ? description : "该状态不可停止"}
       onClick={async () => {
         setBusy(true);
         try {
@@ -1540,28 +1541,29 @@ function TaskControlButton({
   const [pending, setPending] = React.useState(false);
   const action = taskControlAction(task.status);
   const windowPausing = task.run_window_status === "pausing";
-  const resumeLabel = "继续任务";
-  const label = action === "resume" ? resumeLabel : "暂停任务";
-  return (
+  const label = action === "resume" ? "继续任务" : "暂停任务";
+  async function control() {
+    if (!action) return;
+    setPending(true);
+    try {
+      await onControl(task.id, action);
+    } finally {
+      setPending(false);
+    }
+  }
+  const button = (
     <Button
       size="icon"
       variant="ghost"
       aria-label={label}
       title={windowPausing ? "渗透测试暂停中" : action ? label : "该状态不可暂停或继续"}
       disabled={!action || pending || windowPausing}
-      onClick={async () => {
-        if (!action) return;
-        setPending(true);
-        try {
-          await onControl(task.id, action);
-        } finally {
-          setPending(false);
-        }
-      }}
+      onClick={action === "resume" ? () => void control() : undefined}
     >
       {taskControlIcon(pending, action)}
     </Button>
   );
+  return action === "pause" ? <TaskPauseDialog trigger={button} onConfirm={() => void control()} /> : button;
 }
 
 function archiveBlockReason(task: Task): string {
@@ -1915,10 +1917,10 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
     }
   }
 
-  async function retry(archive: TaskArchive) {
+  async function retry(archive: TaskArchive, allowMissingTrafficBodies = false) {
     setRetrying(archive.id);
     try {
-      if (archive.state === "archive_failed") await api.archiveTask(String(archive.task_id));
+      if (archive.state === "archive_failed") await api.archiveTask(String(archive.task_id), allowMissingTrafficBodies);
       if (archive.state === "restore_failed") await api.restoreTaskArchive(archive.id);
       if (archive.state === "delete_failed") await api.deleteTaskArchive(archive.id);
       toast.success("已重新加入处理队列");
@@ -2103,7 +2105,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                       </div>
                     </TableCell>
                     <TableCell className="text-right">
-                      <div className="flex justify-end gap-0.5">
+                      <div className="flex flex-wrap justify-end gap-0.5">
                         {ARCHIVE_FAILED_STATES.has(archive.state) && (
                           <Button
                             size="sm"
@@ -2114,6 +2116,27 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                             {retrying === archive.id ? <Spinner /> : <Undo2Icon />}
                             {archive.state === "archive_failed" ? "重试归档" : "重试"}
                           </Button>
+                        )}
+                        {archive.can_archive_without_traffic_bodies && (
+                          <AlertDialog>
+                            <AlertDialogTrigger asChild>
+                              <Button size="sm" variant="outline" disabled={retrying !== null}>
+                                按现有数据归档
+                              </Button>
+                            </AlertDialogTrigger>
+                            <AlertDialogContent>
+                              <AlertDialogHeader>
+                                <AlertDialogTitle>按现有数据归档？</AlertDialogTitle>
+                                <AlertDialogDescription>
+                                  归档会保留任务、报告和可读取的流量，并注明缺失的流量正文。还原后仍可查看对应流量的其他记录。
+                                </AlertDialogDescription>
+                              </AlertDialogHeader>
+                              <AlertDialogFooter>
+                                <AlertDialogCancel>取消</AlertDialogCancel>
+                                <AlertDialogAction onClick={() => void retry(archive, true)}>确认归档</AlertDialogAction>
+                              </AlertDialogFooter>
+                            </AlertDialogContent>
+                          </AlertDialog>
                         )}
                         {canRestore && (
                           <Button

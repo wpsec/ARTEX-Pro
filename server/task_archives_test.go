@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	pgdb "github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/traffic"
 )
 
 func TestArchiveStorageFailureCanRetryAndRestore(t *testing.T) {
@@ -77,6 +82,98 @@ func TestArchiveStorageFailureCanRetryAndRestore(t *testing.T) {
 	restored, err := os.ReadFile(path)
 	if err != nil || string(restored) != string(content) {
 		t.Fatalf("文件还原失败：size=%d err=%v", len(restored), err)
+	}
+}
+
+func TestArchiveMissingTrafficBodyNeedsConfirmationAndRestoresMetadata(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer m.Close()
+	m.traffic, err = traffic.Open(filepath.Join(m.dir, "traffic"), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := m.CreateTask("归档缺失流量正文", "保留合成流量元数据", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustTaskID(t, task.ID)
+	defer func() {
+		if _, err := m.pg.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
+			t.Errorf("清理合成任务：%v", err)
+		}
+	}()
+	if err := m.ApplyTaskPause(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	host := fmt.Sprintf("2001:db8::%x", id)
+	const exchange = "archive-missing-response-body"
+	if _, err := m.Assets().UpsertIP(pgdb.UpsertIPReq{IP: host, TaskID: id}); err != nil {
+		t.Fatal(err)
+	}
+	index := m.traffic.DB()
+	if _, err := index.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,1,?,'POST','/test',?,200,'text/plain',7,19,'')`, exchange, host, "http://["+host+"]/test"); err != nil {
+		t.Fatal(err)
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte("missing test body")))
+	if _, err := index.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_blob)
+VALUES(?,'POST /test HTTP/1.1',?,'HTTP/1.1 200 OK',?)`, exchange, []byte("payload"), hash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := index.Exec(`INSERT INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, exchange); err != nil {
+		t.Fatal(err)
+	}
+	s := newAdmissionTestServer(m, nil)
+	request := func(body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/archive", strings.NewReader(body))
+		req.SetPathValue("id", task.ID)
+		res := httptest.NewRecorder()
+		s.queueTaskArchive(res, req)
+		if res.Code != want {
+			t.Fatalf("归档响应=%d want=%d body=%s", res.Code, want, res.Body.String())
+		}
+	}
+	const confirm = `{"allow_missing_traffic_bodies":true}`
+	request(confirm, http.StatusConflict)
+	request("", http.StatusAccepted)
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); !errors.Is(err, traffic.ErrArchiveTrafficBodyMissing) {
+		t.Fatalf("完整归档应因为缺失正文失败：%v", err)
+	}
+	failed, err := m.pg.GetTaskArchiveByTask(id)
+	if err != nil || failed == nil || !failed.CanArchiveWithoutBodies {
+		t.Fatalf("归档错误没有标记为可确认重试：%+v %v", failed, err)
+	}
+	if _, err := m.pg.Exec(`UPDATE task_archives SET error=$2 WHERE id=$1`, failed.ID, "blob "+hash+" 不存在"); err != nil {
+		t.Fatal(err)
+	}
+	request(confirm, http.StatusAccepted)
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+		t.Fatalf("按现有数据归档失败：%v", err)
+	}
+	ready, err := m.pg.GetTaskArchive(failed.ID)
+	if err != nil || ready == nil || ready.State != pgdb.ArchiveReady || !strings.Contains(string(ready.Warnings), "1 个流量正文文件缺失") {
+		t.Fatalf("归档缺失提示未保存：%+v %v", ready, err)
+	}
+	if _, _, err := m.traffic.Get(exchange); err == nil {
+		t.Fatal("独占流量在归档后仍可从热存储读取")
+	}
+	if _, err := m.pg.QueueTaskArchiveRestore(failed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJobWithContext(t.Context()); err != nil {
+		t.Fatalf("包含缺失正文标记的归档还原失败：%v", err)
+	}
+	requestBody, responseBody, err := m.traffic.Get(exchange)
+	if err != nil || !strings.Contains(requestBody, "payload") || !strings.Contains(responseBody, "200 OK") {
+		t.Fatalf("还原没有保留流量头和可用内容：%q %q %v", requestBody, responseBody, err)
+	}
+	var refs int
+	if err := index.QueryRow(`SELECT count(*) FROM blob_refs WHERE hash=?`, hash).Scan(&refs); err != nil || refs != 0 {
+		t.Fatalf("还原留下悬空正文引用：%d %v", refs, err)
 	}
 }
 

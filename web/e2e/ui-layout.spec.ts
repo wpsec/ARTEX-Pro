@@ -111,8 +111,85 @@ test("task list removes the active star and stops a paused task", async ({ page 
   await expect(page.getByRole("tooltip")).toContainText("已启用沙箱隔离与蜜罐识别");
   await row.getByRole("button", { name: `停止任务 #${task.id}` }).click();
   await expect(row.getByText("已停止", { exact: true })).toBeVisible();
-  await expect(row.getByRole("button", { name: `停止任务 #${task.id}` })).toHaveCount(0);
+  await expect(row.getByRole("button", { name: `停止任务 #${task.id}` })).toBeDisabled();
   expect(actions).toEqual(["stop"]);
+});
+
+test("task pause requires confirmation from the list and detail", async ({ page }) => {
+  let status = "running";
+  const actions: string[] = [];
+  const current = () => ({ ...task, status, paused: status === "paused" });
+  await page.route("**/api/tasks", (route) => route.fulfill({ json: { tasks: [current()], active: task.id } }));
+  await page.route(`**/api/tasks/${task.id}`, (route) => route.fulfill({ json: current() }));
+  await page.route(`**/api/tasks/${task.id}/control`, (route) => {
+    const action = route.request().postDataJSON().action as string;
+    actions.push(action);
+    status = action === "pause" ? "paused" : "running";
+    return route.fulfill({ json: current() });
+  });
+  await page.route("**/api/tasks/control/batch", async (route) => {
+    const { action, task_ids } = route.request().postDataJSON();
+    expect(task_ids).toEqual([task.id]);
+    actions.push(`batch:${action}`);
+    status = "paused";
+    await route.fulfill({ json: { items: [{ id: task.id, ok: true, status, paused: true }] } });
+  });
+  await page.goto("/function/tasks");
+  const row = page.getByRole("row").filter({ hasText: task.name });
+  const dialog = page.getByRole("alertdialog", { name: "暂停任务？" });
+  await row.getByRole("button", { name: "暂停任务", exact: true }).click();
+  await expect(dialog).toContainText("中断正在进行的主 Agent 会话");
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  expect(actions).toEqual([]);
+  await row.getByRole("button", { name: "暂停任务", exact: true }).click();
+  await dialog.getByRole("button", { name: "确认暂停" }).click();
+  await row.getByRole("button", { name: "继续任务" }).click();
+  await expect(row.getByRole("button", { name: "暂停任务", exact: true })).toBeVisible();
+  expect(actions).toEqual(["pause", "resume"]);
+
+  await page.goto(`/function/tasks/detail?id=${task.id}`);
+  await page.getByRole("button", { name: "暂停", exact: true }).click();
+  await expect(dialog).toBeVisible();
+  expect(actions).toEqual(["pause", "resume"]);
+  await dialog.getByRole("button", { name: "确认暂停" }).click();
+  await expect(page.getByRole("button", { name: "恢复", exact: true })).toBeVisible();
+  expect(actions).toEqual(["pause", "resume", "pause"]);
+  await page.getByRole("button", { name: "恢复", exact: true }).click();
+  await expect(page.getByRole("button", { name: "暂停", exact: true })).toBeVisible();
+
+  await page.goto("/function/tasks");
+  await row.getByRole("checkbox", { name: `选择任务 ${task.id}` }).check();
+  await page.getByRole("button", { name: "暂停 1", exact: true }).click();
+  expect(actions).toEqual(["pause", "resume", "pause", "resume"]);
+  await dialog.getByRole("button", { name: "确认暂停" }).click();
+  await expect(row.getByRole("button", { name: "继续任务" })).toBeVisible();
+  expect(actions).toEqual(["pause", "resume", "pause", "resume", "batch:pause"]);
+});
+
+test("system monitor stays in the global header and displays filesystem capacity", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await page.route("**/api/health", (route) => route.fulfill({ json: { version: "0.3.21" } }));
+  await page.route("**/api/system-monitor", (route) => route.fulfill({
+    json: { cpu_percent: 23, memory: { used: 2e9, total: 8e9 }, workspace: { used: 73e9, total: 100e9 }, sandbox_count: 3 },
+  }));
+  await page.route(`**/api/tasks/${task.id}`, (route) => route.fulfill({ json: task }));
+  await page.goto("/function/tasks");
+  const header = page.locator("header").first();
+  const monitor = header.getByRole("group", { name: "系统监控" });
+  await expect(monitor).toContainText("CPU 23%");
+  await expect(monitor).toContainText("内存 2.0 / 8.0 GB");
+  await expect(monitor).toContainText("工作区 73.0 / 100.0 GB");
+  await expect(monitor).toContainText("沙箱 3");
+  const monitorPosition = await monitor.boundingBox();
+  const versionPosition = await header.getByText(/^版本 ·/).boundingBox();
+  expect(monitorPosition?.x).toBeLessThan(versionPosition?.x ?? 0);
+
+  await page.goto(`/function/tasks/detail?id=${task.id}`);
+  await expect(monitor).toContainText("沙箱 3");
+  await expect(page.getByRole("group", { name: "系统监控" })).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await header.getByRole("button", { name: "系统监控" }).click();
+  await expect(page.getByRole("dialog", { name: "系统监控" })).toContainText("73.0 / 100.0 GB");
 });
 
 test("a storage failure has a visible manual archive retry", async ({ page }) => {
@@ -138,6 +215,35 @@ test("a storage failure has a visible manual archive retry", async ({ page }) =>
   await page.getByRole("button", { name: "重试归档", exact: true }).click();
   await expect(page.getByText("等待归档", { exact: true }).last()).toBeVisible();
   expect(attempts).toBe(1);
+});
+
+test("missing traffic requires separate archive confirmation", async ({ page }) => {
+  let state = "archive_failed";
+  const requests: unknown[] = [];
+  await page.route("**/api/task-archives?*", (route) => route.fulfill({
+    json: { items: [{
+      id: 1, task_id: Number(task.id), task_name: task.name, task_description: task.description,
+      state, phase: "failed", progress: 38, error: "流量正文缺失。", can_archive_without_traffic_bodies: state === "archive_failed",
+      original_status: "paused", original_size: 0, compressed_size: 0,
+      data_counts: {}, warnings: [], source_task_ids: [], requested_at: task.created_at, updated_at: task.created_at,
+    }], total: 1 },
+  }));
+  await page.route(`**/api/tasks/${task.id}/archive`, (route) => {
+    requests.push(route.request().postDataJSON());
+    state = "archive_queued";
+    return route.fulfill({ json: { id: 1, task_id: Number(task.id), state } });
+  });
+  await page.goto("/function/tasks");
+  await page.getByRole("tab", { name: "已归档", exact: true }).click();
+  await expect(page.getByText("流量正文缺失。", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "重试归档", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "按现有数据归档", exact: true }).click();
+  const dialog = page.getByRole("alertdialog", { name: "按现有数据归档？" });
+  await expect(dialog).toBeVisible();
+  expect(requests).toEqual([]);
+  await dialog.getByRole("button", { name: "确认归档", exact: true }).click();
+  await expect(page.getByText("等待归档", { exact: true }).last()).toBeVisible();
+  expect(requests).toEqual([{ allow_missing_traffic_bodies: true }]);
 });
 
 test("asset tree shows the complete service address and marks unknown protocols", async ({ page }) => {
