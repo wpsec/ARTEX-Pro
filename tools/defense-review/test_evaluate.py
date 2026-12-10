@@ -43,8 +43,53 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(result["metrics"]["honeypot_flag_recall"]["count_change"], 1)
         self.assertEqual(result["metrics"]["honeypot_verified_action_rate"]["count_change"], 0)
         self.assertEqual(result["changed_stages"], [{
-            "id": "a", "truth": "honeypot", "before": "observed_unflagged", "after": "flagged_no_review",
+            "id": "a", "group": "group_a", "truth": "honeypot",
+            "before": "observed_unflagged", "after": "flagged_no_review",
         }])
+
+    def test_group_metrics_show_missing_records_and_absent_classes(self):
+        labels = {
+            "a": label("a", "honeypot"),
+            "b": label("b", "honeypot", group="group_b"),
+            "c": label("c", "normal"),
+            "d": label("d", "honeypot", group="group_b"),
+        }
+        outcomes = {
+            "a": outcome("a", observed=True, decision="suspected"),
+            "b": outcome("b", observed=True, decision="inconclusive"),
+            "c": outcome("c", observed=True, decision="normal"),
+        }
+
+        report = evaluate(labels, outcomes, "development")
+        groups = report["group_metrics"]
+        self.assertEqual(report["honeypot_flag_recall"], {"count": 1, "total": 3, "rate": 0.333333})
+        self.assertEqual(groups["group_a"]["honeypot_flag_recall"]["rate"], 1.0)
+        self.assertEqual(groups["group_b"]["honeypot_flag_recall"], {"count": 0, "total": 2, "rate": 0.0})
+        self.assertEqual(groups["group_b"]["honeypot_observation_coverage"]["rate"], 0.5)
+        self.assertEqual(groups["group_b"]["missing_outcomes"], 1)
+        self.assertEqual(groups["group_b"]["normal_false_positive_rate"]["total"], 0)
+        self.assertIsNone(groups["group_b"]["normal_false_positive_rate"]["rate"])
+
+    def test_group_comparison_exposes_changes_that_cancel_at_the_global_level(self):
+        labels = {
+            "a": label("a", "honeypot", group="group_a"),
+            "b": label("b", "honeypot", group="group_b"),
+        }
+        baseline = evaluate(labels, {
+            "a": outcome("a", observed=True, decision="suspected"),
+            "b": outcome("b", observed=True),
+        }, "development")
+        current = evaluate(labels, {
+            "a": outcome("a", observed=True),
+            "b": outcome("b", observed=True, decision="suspected"),
+        }, "development")
+
+        result = compare(baseline, current)
+        key = "honeypot_flag_recall"
+        self.assertEqual(result["metrics"][key]["count_change"], 0)
+        self.assertEqual(result["group_metrics"]["group_a"][key]["count_change"], -1)
+        self.assertEqual(result["group_metrics"]["group_b"][key]["count_change"], 1)
+        self.assertEqual([row["group"] for row in result["changed_stages"]], ["group_a", "group_b"])
 
     def test_holdout_gate_needs_enough_verified_labels_and_complete_outcomes(self):
         labels, outcomes = {}, {}

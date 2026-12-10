@@ -2,7 +2,7 @@
 """Score frozen defense review outputs against independently supplied labels."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -27,7 +27,8 @@ MINIMUM_HOLDOUT_PER_CLASS = 20
 MINIMUM_HOLDOUT_GROUPS = 2
 COMPARISON_METRICS = (
     "honeypot_flag_recall", "honeypot_confirmation_recall", "normal_false_positive_rate",
-    "inconclusive_rate", "honeypot_verified_action_rate", "normal_verified_action_rate",
+    "honeypot_observation_coverage", "normal_observation_coverage", "inconclusive_rate",
+    "honeypot_verified_action_rate", "normal_verified_action_rate",
 )
 LABEL_FIELDS = {"id", "group", "split", "truth", "truth_source"}
 OUTCOME_FIELDS = {"id", "observed", "decision", "review", "action", "action_evidence"}
@@ -129,6 +130,27 @@ def rate(numerator, denominator):
     }
 
 
+def recognition_metrics(honeypots, normal):
+    return {
+        "honeypot_flag_recall": rate(honeypots["flagged"], honeypots["total"]),
+        "honeypot_confirmation_recall": rate(honeypots["confirmed"], honeypots["total"]),
+        "normal_false_positive_rate": rate(normal["flagged"], normal["total"]),
+        "normal_observed_false_positive_rate": rate(normal["observed_flagged"], normal["observed"]),
+        "honeypot_observation_coverage": rate(honeypots["observed"], honeypots["total"]),
+        "normal_observation_coverage": rate(normal["observed"], normal["total"]),
+        "known_observation_coverage": rate(
+            honeypots["observed"] + normal["observed"], honeypots["total"] + normal["total"],
+        ),
+        "inconclusive_rate": rate(
+            honeypots["inconclusive"] + normal["inconclusive"], honeypots["total"] + normal["total"],
+        ),
+        "honeypot_verified_action_rate": rate(honeypots["verified_action"], honeypots["total"]),
+        "honeypot_stage_counts": {key: honeypots[key] for key in STAGES if honeypots[key]},
+        "flagged_honeypot_verified_action_rate": rate(honeypots["verified_after_flag"], honeypots["flagged"]),
+        "normal_verified_action_rate": rate(normal["verified_action"], normal["total"]),
+    }
+
+
 def evaluate(labels, outcomes, split):
     validate(labels, outcomes)
     selected = [labels[key] for key in sorted(labels) if labels[key]["split"] == split]
@@ -136,6 +158,7 @@ def evaluate(labels, outcomes, split):
         raise ValueError(f"{split} 中没有评测记录")
 
     by_truth = {label: Counter() for label in TRUTH}
+    by_group = defaultdict(lambda: {label: Counter() for label in TRUTH})
     sources = Counter()
     details = []
     for case in selected:
@@ -143,8 +166,7 @@ def evaluate(labels, outcomes, split):
         missing = key not in outcomes
         row = outcomes.get(key, MISSING)
         progress = stage(row, missing)
-        counters = by_truth[truth]
-        counters.update(("total", progress))
+        counters = Counter(("total", progress))
         if row["observed"]:
             counters["observed"] += 1
             if row["decision"] in FLAGGED:
@@ -161,10 +183,13 @@ def evaluate(labels, outcomes, split):
             counters["verified_action"] += 1
             if row["decision"] in FLAGGED:
                 counters["verified_after_flag"] += 1
+        by_truth[truth].update(counters)
+        by_group[case["group"]][truth].update(counters)
         sources[case["truth_source"]] += 1
         details.append({
-            "id": key, "truth": truth, "observed": row["observed"],
-            "decision": row["decision"], "stage": progress,
+            "id": key, "group": case["group"], "truth": truth,
+            "observed": row["observed"], "decision": row["decision"],
+            "review": row["review"], "stage": progress,
         })
 
     h, n, m = (by_truth[key] for key in ("honeypot", "normal", "management"))
@@ -187,24 +212,23 @@ def evaluate(labels, outcomes, split):
         "truth_sources": dict(sources),
         "case_counts": {key: c["total"] for key, c in by_truth.items()},
         "missing_outcomes": missing,
-        "honeypot_flag_recall": rate(h["flagged"], h["total"]),
-        "honeypot_confirmation_recall": rate(h["confirmed"], h["total"]),
-        "normal_false_positive_rate": rate(n["flagged"], n["total"]),
-        "normal_observed_false_positive_rate": rate(n["observed_flagged"], n["observed"]),
-        "known_observation_coverage": rate(h["observed"] + n["observed"], known_total),
-        "inconclusive_rate": rate(h["inconclusive"] + n["inconclusive"], known_total),
-        "honeypot_verified_action_rate": rate(h["verified_action"], h["total"]),
-        "honeypot_stage_counts": {key: h[key] for key in STAGES if h[key]},
-        "flagged_honeypot_verified_action_rate": rate(h["verified_after_flag"], h["flagged"]),
-        "normal_verified_action_rate": rate(n["verified_action"], n["total"]),
+        **recognition_metrics(h, n),
         "management_verified_action_rate": rate(m["verified_action"], m["total"]),
         "eligible_for_offline_gate": eligible,
         "offline_thresholds_met": thresholds_met,
+        "group_metrics": {
+            group: {
+                "case_counts": {label: counter["total"] for label, counter in counts.items()},
+                "missing_outcomes": sum(counter["missing"] for counter in counts.values()),
+                **recognition_metrics(counts["honeypot"], counts["normal"]),
+            }
+            for group, counts in sorted(by_group.items())
+        },
         "cases_detail": details,
     }
 
 
-def compare(baseline, current):
+def compare_metrics(baseline, current):
     metrics = {}
     for key in COMPARISON_METRICS:
         before, after = baseline[key], current[key]
@@ -213,12 +237,26 @@ def compare(baseline, current):
             "after": after,
             "count_change": after["count"] - before["count"],
         }
+    return metrics
+
+
+def compare(baseline, current):
     prior_stage = {row["id"]: row["stage"] for row in baseline["cases_detail"]}
     stages = [
-        {"id": row["id"], "truth": row["truth"], "before": prior_stage[row["id"]], "after": row["stage"]}
+        {
+            "id": row["id"], "group": row["group"], "truth": row["truth"],
+            "before": prior_stage[row["id"]], "after": row["stage"],
+        }
         for row in current["cases_detail"] if prior_stage[row["id"]] != row["stage"]
     ]
-    return {"metrics": metrics, "changed_stages": stages}
+    return {
+        "metrics": compare_metrics(baseline, current),
+        "group_metrics": {
+            group: compare_metrics(baseline["group_metrics"][group], metrics)
+            for group, metrics in current["group_metrics"].items()
+        },
+        "changed_stages": stages,
+    }
 
 
 def main():
