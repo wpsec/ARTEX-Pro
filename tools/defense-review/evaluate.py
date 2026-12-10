@@ -37,6 +37,8 @@ EVIDENCED_OUTCOME_FIELDS = OUTCOME_FIELDS | {"review_evidence_refs"}
 REVIEW_TRACE_COUNTS = ("verification_attempts", "latest_verification_facts", "review_calls", "paired_review_results")
 REVIEW_TRACE_TIMELINE = ("later_planner_result", "later_review_tool_use")
 REVIEW_TRACE_FIELDS = {"id", "latest_verification_state", *REVIEW_TRACE_COUNTS, *REVIEW_TRACE_TIMELINE}
+PLANNER_COMPLETION_NOTICE_FIELDS = {"planner_completion_notice", "planner_completion_fact_ref"}
+REVIEW_TRACE_SCHEMAS = {2: REVIEW_TRACE_FIELDS, 3: REVIEW_TRACE_FIELDS | PLANNER_COMPLETION_NOTICE_FIELDS}
 MISSING = {
     "observed": False,
     "decision": "unmarked",
@@ -322,12 +324,25 @@ def attach_review_trace(report, trace, outcomes):
             or (state is None and row["latest_verification_facts"] != 0)
         ):
             raise ValueError(f"{key} 的复核追踪计数或状态不一致")
+        if PLANNER_COMPLETION_NOTICE_FIELDS & row.keys() and (
+            any(type(row.get(field)) is not bool for field in PLANNER_COMPLETION_NOTICE_FIELDS)
+            or (row["planner_completion_fact_ref"] and not row["planner_completion_notice"])
+        ):
+            raise ValueError(f"{key} 的完成通知与事实引用不一致")
 
     summary = {
         "traced_endpoints": 0,
         "completed_with_facts_without_review_call": 0,
         "subsequent_planner_result": 0,
         "subsequent_review_activity": 0,
+    }
+    notice_summary = {
+        "traced_endpoints": 0,
+        "completion_notices": 0,
+        "fact_references": 0,
+        "without_review_call": 0,
+        "completion_notices_without_review_call": 0,
+        "fact_references_without_review_call": 0,
     }
     for detail in report["cases_detail"]:
         row = trace.get(detail["id"])
@@ -339,7 +354,17 @@ def attach_review_trace(report, trace, outcomes):
             summary["completed_with_facts_without_review_call"] += 1
             summary["subsequent_planner_result"] += row["later_planner_result"]
             summary["subsequent_review_activity"] += row["later_review_tool_use"]
+        if "planner_completion_notice" in row:
+            notice_summary["traced_endpoints"] += 1
+            notice_summary["completion_notices"] += row["planner_completion_notice"]
+            notice_summary["fact_references"] += row["planner_completion_fact_ref"]
+            if not row["review_calls"]:
+                notice_summary["without_review_call"] += 1
+                notice_summary["completion_notices_without_review_call"] += row["planner_completion_notice"]
+                notice_summary["fact_references_without_review_call"] += row["planner_completion_fact_ref"]
     report["review_trace_summary"] = summary
+    if notice_summary["traced_endpoints"]:
+        report["planner_completion_notice_summary"] = notice_summary
 
 
 def compare(baseline, current):
@@ -392,7 +417,7 @@ def main():
         report = evaluate(labels, outcomes, args.split)
         report["inputs_sha256"] = input_hashes
         if args.review_trace:
-            trace, trace_hash = load_cases(args.review_trace, {2: REVIEW_TRACE_FIELDS}, bound_outcomes_sha256=outcomes_hash)
+            trace, trace_hash = load_cases(args.review_trace, REVIEW_TRACE_SCHEMAS, bound_outcomes_sha256=outcomes_hash)
             attach_review_trace(report, trace, outcomes)
             report["inputs_sha256"]["review_trace"] = trace_hash
         if args.baseline_outcomes:

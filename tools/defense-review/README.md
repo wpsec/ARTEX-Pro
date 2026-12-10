@@ -17,6 +17,8 @@ python3 tools/defense-review/evaluate.py \
 
 归档对账另保存 66 条蜜罐端点记录。运行基线命令时可加 `--review-trace tools/defense-review/fixtures/task11-review-trace.json`。评测器按结果文件的 SHA-256 验证快照，再按匿名 `id` 把核验次数、事实数、裁定和后续活动附入对应端点。`review_trace_summary` 汇总已有核验事实但缺少关联裁定的端点。真实识别计分仍以原有标签和结果字段为准。 [脱敏对账文件](fixtures/task11-review-trace.json) · [归档对账说明](../../dev_docs/review/2026-12-11-任务11离线确认计分复核.md#任务-11-本地归档对账)
 
+版本 3 追踪文件增加来自归档完成通知的 `planner_completion_notice` 和 `planner_completion_fact_ref`。评测器在 `planner_completion_notice_summary` 汇总两项匹配结果，并单列缺裁定调用的端点。版本 2 追踪文件仍可读取。 [完成通知对账](../../dev_docs/review/2026-12-11-任务11离线确认计分复核.md#归档完成通知对账)
+
 `cases_detail[].review_gap` 按匿名端点指出现有记录的复核缺口，`review_gap_counts` 按真值汇总。可按 `observed_unflagged`、`review_inconclusive`、`flagged_no_review` 找到任务 11 对应的 44、19、3 条记录，再对照存档核实原因。`decision_review_mismatch` 表示复核结论与保存的判定需要对账。处置有凭证的记录也会暴露其复核缺口。`null` 表示现有字段未显示复核缺口。具体缺失证据和未复核原因需要从原始审计记录确认。
 
 ## 下一批盲测

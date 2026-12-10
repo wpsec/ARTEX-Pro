@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from evaluate import (
-    EVIDENCED_OUTCOME_FIELDS, LABEL_FIELDS, MISSING, OUTCOME_FIELDS, REVIEW_TRACE_FIELDS,
+    EVIDENCED_OUTCOME_FIELDS, LABEL_FIELDS, MISSING, OUTCOME_FIELDS, REVIEW_TRACE_FIELDS, REVIEW_TRACE_SCHEMAS,
     attach_review_trace, compare, evaluate, load_cases, review_gap, validate_separate_development_labels,
 )
 
@@ -238,7 +238,7 @@ class EvaluateTest(unittest.TestCase):
         labels, _ = load_cases(directory / "task11-labels.json", {1: LABEL_FIELDS})
         outcomes, digest = load_cases(directory / "task11-outcomes.json", {1: OUTCOME_FIELDS})
         trace_path = directory / "task11-review-trace.json"
-        trace, _ = load_cases(trace_path, {2: REVIEW_TRACE_FIELDS}, bound_outcomes_sha256=digest)
+        trace, _ = load_cases(trace_path, REVIEW_TRACE_SCHEMAS, bound_outcomes_sha256=digest)
         report = evaluate(labels, outcomes, "development")
         attach_review_trace(report, trace, outcomes)
         self.assertEqual(report["review_trace_summary"], {
@@ -249,8 +249,24 @@ class EvaluateTest(unittest.TestCase):
         })
         self.assertEqual(report["honeypot_confirmation_recall"], {"count": 0, "total": 66, "rate": 0.0})
         self.assertEqual(sum("review_trace" in row for row in report["cases_detail"]), 66)
+        self.assertEqual(report["planner_completion_notice_summary"], {
+            "traced_endpoints": 66, "completion_notices": 2, "fact_references": 2, "without_review_call": 47,
+            "completion_notices_without_review_call": 0, "fact_references_without_review_call": 0,
+        })
         with self.assertRaisesRegex(ValueError, "结果快照摘要不匹配"):
-            load_cases(trace_path, {2: REVIEW_TRACE_FIELDS}, bound_outcomes_sha256="0" * 64)
+            load_cases(trace_path, REVIEW_TRACE_SCHEMAS, bound_outcomes_sha256="0" * 64)
+
+        with TemporaryDirectory() as directory:
+            old_path = Path(directory) / "trace-v2.json"
+            old_cases = [{field: row[field] for field in REVIEW_TRACE_FIELDS} for row in trace.values()]
+            old_path.write_text(json.dumps({
+                "schema_version": 2, "outcomes_sha256": digest, "cases": old_cases,
+            }), encoding="utf-8")
+            old_trace, _ = load_cases(old_path, REVIEW_TRACE_SCHEMAS, bound_outcomes_sha256=digest)
+            old_report = evaluate(labels, outcomes, "development")
+            attach_review_trace(old_report, old_trace, outcomes)
+            self.assertEqual(old_report["review_trace_summary"], report["review_trace_summary"])
+            self.assertNotIn("planner_completion_notice_summary", old_report)
 
     def test_review_trace_rejects_more_paired_results_than_calls(self):
         outcomes = {"a": outcome("a", observed=True)}
@@ -261,6 +277,10 @@ class EvaluateTest(unittest.TestCase):
             "later_planner_result": True, "later_review_tool_use": False,
         }}
         with self.assertRaisesRegex(ValueError, "复核追踪计数或状态不一致"):
+            attach_review_trace(report, trace, outcomes)
+
+        trace["a"].update(paired_review_results=0, planner_completion_notice=False, planner_completion_fact_ref=True)
+        with self.assertRaisesRegex(ValueError, "完成通知与事实引用不一致"):
             attach_review_trace(report, trace, outcomes)
 
 
