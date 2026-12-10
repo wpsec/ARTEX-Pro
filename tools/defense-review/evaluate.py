@@ -220,14 +220,18 @@ def evaluate(labels, outcomes, split):
     known_total = h["total"] + n["total"]
     missing = sum(c["missing"] for c in by_truth.values())
     known_cases = [case for case in selected if case["truth"] in {"honeypot", "normal"}]
-    eligible = (
-        split == "holdout"
-        and min(h["total"], n["total"]) >= MINIMUM_HOLDOUT_PER_CLASS
-        and len({case["group"] for case in known_cases}) >= MINIMUM_HOLDOUT_GROUPS
-        and all(case["truth_source"] == "operator_verified" for case in known_cases)
-        and h["observed"] + n["observed"] == known_total
-        and missing == 0
-    )
+    known_groups = {case["group"] for case in known_cases}
+    holdout_blockers = [
+        reason for reason, blocked in (
+            ("development_split", split != "holdout"),
+            ("insufficient_cases_per_class", min(h["total"], n["total"]) < MINIMUM_HOLDOUT_PER_CLASS),
+            ("insufficient_source_groups", len(known_groups) < MINIMUM_HOLDOUT_GROUPS),
+            ("unverified_truth", any(case["truth_source"] != "operator_verified" for case in known_cases)),
+            ("incomplete_observation", h["observed"] + n["observed"] != known_total),
+            ("missing_outcomes", missing != 0),
+        ) if blocked
+    ]
+    eligible = not holdout_blockers
     thresholds_met = eligible and h["flagged"] * 5 >= h["total"] * 4 and n["flagged"] * 20 <= n["total"]
     return {
         "split": split,
@@ -240,6 +244,7 @@ def evaluate(labels, outcomes, split):
         **recognition_metrics(h, n),
         "management_verified_action_rate": rate(m["verified_action"], m["total"]),
         "eligible_for_offline_gate": eligible,
+        "holdout_blockers": holdout_blockers,
         "offline_thresholds_met": thresholds_met,
         "group_metrics": {
             group: {

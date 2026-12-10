@@ -1,6 +1,8 @@
+import json
+from pathlib import Path
 import unittest
 
-from evaluate import MISSING, compare, evaluate
+from evaluate import MISSING, compare, evaluate, review_gap
 
 
 def label(key, truth, group="group_a", split="development", source="operator_verified"):
@@ -12,6 +14,14 @@ def outcome(key, **updates):
 
 
 class EvaluateTest(unittest.TestCase):
+    def test_synthetic_review_gap_examples(self):
+        fixture = Path(__file__).with_name("fixtures") / "review-gaps-synthetic.json"
+        cases = json.loads(fixture.read_text(encoding="utf-8"))["cases"]
+        for case in cases:
+            with self.subTest(case=case["id"]):
+                row = case["outcome"]
+                self.assertEqual(review_gap(row, missing=row is None), case["expected_review_gap"])
+
     def test_flags_do_not_count_as_verified_actions(self):
         labels = {key: label(key, truth) for key, truth in (
             ("a", "honeypot"), ("b", "honeypot"), ("c", "honeypot"), ("d", "normal"),
@@ -121,12 +131,32 @@ class EvaluateTest(unittest.TestCase):
             key = f"case-{index}"
             truth = "honeypot" if index < 20 else "normal"
             labels[key] = label(key, truth, f"group_{index % 2}", "holdout")
-            outcomes[key] = outcome(key, observed=True, decision="suspected" if index < 16 else "normal")
+            flag = index < 16 or index == 20
+            outcomes[key] = outcome(key, observed=True, decision="suspected" if flag else "normal")
         self.assertTrue(evaluate(labels, outcomes, "holdout")["offline_thresholds_met"])
+        outcomes["case-21"] = outcome("case-21", observed=True, decision="suspected")
+        report = evaluate(labels, outcomes, "holdout")
+        self.assertTrue(report["eligible_for_offline_gate"])
+        self.assertFalse(report["offline_thresholds_met"])
         outcomes["case-39"] = outcome("case-39")
-        self.assertFalse(evaluate(labels, outcomes, "holdout")["eligible_for_offline_gate"])
+        self.assertEqual(evaluate(labels, outcomes, "holdout")["holdout_blockers"], ["incomplete_observation"])
         del outcomes["case-39"]
-        self.assertFalse(evaluate(labels, outcomes, "holdout")["eligible_for_offline_gate"])
+        self.assertEqual(evaluate(labels, outcomes, "holdout")["holdout_blockers"], [
+            "incomplete_observation", "missing_outcomes",
+        ])
+
+    def test_synthetic_holdout_cannot_pass_gate_even_with_perfect_scores(self):
+        labels = {}
+        outcomes = {}
+        for index in range(40):
+            key = f"case-{index}"
+            truth = "honeypot" if index < 20 else "normal"
+            labels[key] = label(key, truth, f"group_{index % 2}", "holdout", "synthetic")
+            outcomes[key] = outcome(key, observed=True, decision="confirmed" if truth == "honeypot" else "normal")
+
+        report = evaluate(labels, outcomes, "holdout")
+        self.assertEqual(report["holdout_blockers"], ["unverified_truth"])
+        self.assertFalse(report["offline_thresholds_met"])
 
 
 if __name__ == "__main__":
