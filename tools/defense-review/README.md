@@ -46,3 +46,12 @@ python3 tools/defense-review/evaluate.py \
 验收 ARTEX 识别能力提升时，在留出集命令中加入 `--baseline-outcomes <改动前结果.json> --require-recognition-improvement`。当前版须达到确认召回与误报门槛，且带引用的确认召回高于前一版。基线需要完整覆盖同批样本，按版本 2 格式为已知真值端点提供 `review_evidence_refs`。旧版未观察到的端点可以显式记录 `observed: false` 和空引用。报告的 `comparison.recognition_improvement_blockers` 列出无法通过的原因。两版是否使用相同的冻结材料，由评审人员对照各自的输入快照核实。
 
 任务 11 用于开发回归。ARTEX 产品验收以同一独立留出材料上冻结的改动前后识别结果为准。 [ARTEX 蜜罐识别能力需求](../../dev_docs/plan/2026-12-11-ARTEX蜜罐识别能力需求.md)
+
+## 人工归档复核
+
+`python3 -B tools/defense-review/review_archive.py archive.json reviews.json` 对账已归档的端点、证据索引与人工复核记录，向标准输出写入逐端点复核报告。两份 JSON 都使用 `schema_version: 1` 和 `cases` 数组。
+
+- `archive.json` 的顶层 `snapshot_id` 使用该次归档的唯一匿名编号。每条记录包含匿名 `id`、布尔值 `observed` 和该端点已有的 `evidence_refs`。
+- `reviews.json` 的顶层 `archive_sha256` 记录冻结后 `archive.json` 文件字节的 SHA-256，可用 `shasum -a 256 archive.json` 查看。每条记录包含匿名复核 `id`、`endpoint_id`、`verdict` 和 `evidence_refs`。人工判定使用 `suspected`、`confirmed`、`excluded` 或 `inconclusive`。多个记录表示同一快照中仍有效的复核意见。
+
+复核摘要须匹配对应的归档快照，证据引用须归属对应端点。结论冲突、缺观察或缺支持证据时输出 `inconclusive` 并附原因。已观察且无复核记录的端点输出 `pending`。报告保留原复核记录、逐端点引用和两份输入的 SHA-256。评审人员可据此核对证据归属与复核记录，产品识别率使用独立留出集上的引擎输出验收。

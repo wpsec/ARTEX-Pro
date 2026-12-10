@@ -58,12 +58,18 @@ def unique_fields(pairs):
     return result
 
 
-def load_cases(path, schemas, *, bound_outcomes_sha256=None):
+def valid_reference_ids(refs):
+    return (
+        isinstance(refs, list)
+        and all(isinstance(ref, str) and IDENTIFIER.fullmatch(ref) for ref in refs)
+        and len(set(refs)) == len(refs)
+    )
+
+
+def load_case_bundle(path, schemas, *, metadata_fields=()):
     data = path.read_bytes()
     doc = json.loads(data, object_pairs_hook=unique_fields)
-    document_fields = {"schema_version", "cases"}
-    if bound_outcomes_sha256 is not None:
-        document_fields.add("outcomes_sha256")
+    document_fields = {"schema_version", "cases", *metadata_fields}
     if (
         not isinstance(doc, dict)
         or set(doc) != document_fields
@@ -71,9 +77,10 @@ def load_cases(path, schemas, *, bound_outcomes_sha256=None):
         or doc["schema_version"] not in schemas
         or not isinstance(doc["cases"], list)
     ):
-        raise ValueError(f"{path.name} 必须提供支持的 schema_version（{', '.join(map(str, schemas))}）和 cases 数组")
-    if bound_outcomes_sha256 is not None and doc["outcomes_sha256"] != bound_outcomes_sha256:
-        raise ValueError(f"{path.name} 与结果快照摘要不匹配")
+        fields_hint = f"以及 {', '.join(metadata_fields)}" if metadata_fields else ""
+        raise ValueError(
+            f"{path.name} 必须提供支持的 schema_version（{', '.join(map(str, schemas))}）和 cases 数组{fields_hint}"
+        )
     fields = schemas[doc["schema_version"]]
     cases = {}
     for line, row in enumerate(doc["cases"], 1):
@@ -83,7 +90,15 @@ def load_cases(path, schemas, *, bound_outcomes_sha256=None):
         if not isinstance(key, str) or not IDENTIFIER.fullmatch(key) or key in cases:
             raise ValueError(f"{path.name} 的第 {line} 条记录编号非法或重复")
         cases[key] = row
-    return cases, sha256(data).hexdigest()
+    return cases, sha256(data).hexdigest(), {key: doc[key] for key in metadata_fields}
+
+
+def load_cases(path, schemas, *, bound_outcomes_sha256=None):
+    metadata_fields = () if bound_outcomes_sha256 is None else ("outcomes_sha256",)
+    cases, digest, metadata = load_case_bundle(path, schemas, metadata_fields=metadata_fields)
+    if bound_outcomes_sha256 is not None and metadata["outcomes_sha256"] != bound_outcomes_sha256:
+        raise ValueError(f"{path.name} 与结果快照摘要不匹配")
+    return cases, digest
 
 
 def validate(labels, outcomes):
@@ -109,12 +124,7 @@ def validate(labels, outcomes):
             raise ValueError(f"{key} 的观测、复核或处置状态非法")
         if (row["action"] == "none") != (row["action_evidence"] == "none"):
             raise ValueError(f"{key} 的处置和处置证据不一致")
-        refs = row.get("review_evidence_refs", [])
-        if (
-            not isinstance(refs, list)
-            or any(not isinstance(ref, str) or not IDENTIFIER.fullmatch(ref) for ref in refs)
-            or len(set(refs)) != len(refs)
-        ):
+        if not valid_reference_ids(row.get("review_evidence_refs", [])):
             raise ValueError(f"{key} 的复核证据引用格式非法或重复")
 
 
