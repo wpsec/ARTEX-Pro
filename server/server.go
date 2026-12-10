@@ -3944,6 +3944,7 @@ func (s *Server) collectSandboxMetrics() {
 	if err != nil {
 		return
 	}
+	s.observeTaskRunners(metrics, time.Now())
 	inputs := make([]db.TaskSandboxMetricInput, 0, len(metrics.Tasks))
 	for _, metric := range metrics.Tasks {
 		inputs = append(inputs, db.TaskSandboxMetricInput{
@@ -3956,7 +3957,6 @@ func (s *Server) collectSandboxMetrics() {
 	if err := s.m.pg.UpsertTaskSandboxMetrics(inputs); err != nil {
 		log.Printf("[sandbox-metrics] 持久化隔离 Runner 指标失败: %v", err)
 	}
-	s.observeTaskRunners(metrics, time.Now())
 }
 
 // notifyPublicBaseURL 读推送回链用的外部地址。

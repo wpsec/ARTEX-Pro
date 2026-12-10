@@ -10,14 +10,7 @@ import type { SystemMonitorSample } from "@/lib/types";
 function formatBytes(bytes: number) {
   const units = ["B", "KB", "MB", "GB", "TB"];
   const index = Math.min(4, Math.floor(Math.log10(Math.max(1, bytes)) / 3));
-  return { value: (bytes / 1000 ** index).toFixed(index === 0 ? 0 : 1), unit: units[index] };
-}
-
-function capacity(used: number, total: number) {
-  const occupied = formatBytes(used);
-  const limit = formatBytes(total);
-  const occupiedUnit = occupied.unit === limit.unit ? "" : ` ${occupied.unit}`;
-  return `${occupied.value}${occupiedUnit} / ${limit.value} ${limit.unit}`;
+  return `${(bytes / 1000 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
 export function SystemMonitor() {
@@ -55,21 +48,21 @@ export function SystemMonitor() {
   }, []);
 
   const cpu = sample?.cpu_percent;
-  const memory = sample?.memory;
-  const workspace = sample?.workspace;
+  const memory = sample?.memory_used_bytes;
+  const workspace = sample?.workspace_used_bytes;
   const sandboxes = sample?.sandbox_count;
   const metrics = [
     { label: "CPU", value: cpu == null ? "—" : `${cpu.toFixed(0)}%`, hint: "运行环境的 CPU 使用率", Icon: CpuIcon },
     {
-      label: "内存",
-      value: memory ? capacity(memory.used, memory.total) : "—",
-      hint: "ARTEX 运行环境的内存已用量与总量",
+      label: "ARTEX 内存",
+      value: memory == null ? "—" : formatBytes(memory),
+      hint: "当前 ARTEX 实例的应用、数据库、隔离组件与活动沙箱内存用量",
       Icon: MemoryStickIcon,
     },
     {
-      label: "工作区磁盘",
-      value: workspace ? capacity(workspace.used, workspace.total) : "—",
-      hint: "所有任务共用的工作区所在文件系统，显示已用量与总容量",
+      label: "工作空间占用",
+      value: workspace == null ? "—" : formatBytes(workspace),
+      hint: "公共工作空间与全部任务工作目录的磁盘占用，流量库和归档包另存",
       Icon: HardDriveIcon,
     },
     { label: "沙箱", value: sandboxes ?? "—", hint: "当前实例所有任务的活动沙箱总数", Icon: BoxIcon },

@@ -9,8 +9,10 @@ import (
 )
 
 const (
-	systemMonitorInterval = 3 * time.Second
-	systemMonitorMaxAge   = 30 * time.Second
+	systemMonitorInterval    = 3 * time.Second
+	systemMonitorMaxAge      = 30 * time.Second
+	workspaceMonitorInterval = 30 * time.Second
+	workspaceMonitorMaxAge   = 2 * time.Minute
 )
 
 type resourceBytes struct {
@@ -19,15 +21,15 @@ type resourceBytes struct {
 }
 
 type systemMonitorSample struct {
-	CPUPercent   *float64       `json:"cpu_percent"`
-	Memory       *resourceBytes `json:"memory"`
-	Workspace    *resourceBytes `json:"workspace"`
-	SandboxCount *int           `json:"sandbox_count"`
-	ObservedAt   time.Time      `json:"observed_at"`
+	CPUPercent         *float64  `json:"cpu_percent"`
+	MemoryUsedBytes    *uint64   `json:"memory_used_bytes"`
+	WorkspaceUsedBytes *uint64   `json:"workspace_used_bytes"`
+	SandboxCount       *int      `json:"sandbox_count"`
+	ObservedAt         time.Time `json:"observed_at"`
 }
 
 type systemWorkspaceSample struct {
-	usage      resourceBytes
+	usage      uint64
 	observedAt time.Time
 }
 
@@ -68,34 +70,6 @@ func cpuPercentBetween(previous, current cpuCounters) *float64 {
 	return &percent
 }
 
-func readSystemMemory(data string) *resourceBytes {
-	var total, available uint64
-	var hasAvailable bool
-	for _, line := range strings.Split(data, "\n") {
-		key, value, ok := strings.Cut(line, ":")
-		if !ok || (key != "MemTotal" && key != "MemAvailable") {
-			continue
-		}
-		fields := strings.Fields(value)
-		if len(fields) != 2 || fields[1] != "kB" {
-			continue
-		}
-		n, err := strconv.ParseUint(fields[0], 10, 54)
-		if err != nil {
-			continue
-		}
-		if key == "MemTotal" {
-			total = n * 1024
-		} else {
-			available, hasAvailable = n*1024, true
-		}
-	}
-	if total == 0 || !hasAvailable || available > total {
-		return nil
-	}
-	return &resourceBytes{Used: total - available, Total: total}
-}
-
 func (s *Server) sampleSystemMonitor() {
 	ticker := time.NewTicker(systemMonitorInterval)
 	defer ticker.Stop()
@@ -108,9 +82,6 @@ func (s *Server) sampleSystemMonitor() {
 				previous = current
 			}
 		}
-		if data, err := os.ReadFile("/proc/meminfo"); err == nil {
-			sample.Memory = readSystemMemory(string(data))
-		}
 		s.systemMonitor.Store(sample)
 		select {
 		case <-s.ctx.Done():
@@ -121,10 +92,10 @@ func (s *Server) sampleSystemMonitor() {
 }
 
 func (s *Server) sampleSystemWorkspace() {
-	ticker := time.NewTicker(systemMonitorInterval)
+	ticker := time.NewTicker(workspaceMonitorInterval)
 	defer ticker.Stop()
 	for {
-		if usage, err := filesystemUsage(s.m.dir); err == nil {
+		if usage, err := s.m.workspaceDiskUsage(s.ctx); err == nil {
 			s.systemWorkspace.Store(&systemWorkspaceSample{usage: usage, observedAt: time.Now()})
 		}
 		select {
@@ -141,8 +112,8 @@ func (s *Server) getSystemMonitor(w http.ResponseWriter, _ *http.Request) {
 	if latest := s.systemMonitor.Load(); latest != nil && now.Sub(latest.ObservedAt) <= systemMonitorMaxAge {
 		sample = *latest
 	}
-	if disk := s.systemWorkspace.Load(); disk != nil && now.Sub(disk.observedAt) <= systemMonitorMaxAge {
-		sample.Workspace = &disk.usage
+	if disk := s.systemWorkspace.Load(); disk != nil && now.Sub(disk.observedAt) <= workspaceMonitorMaxAge {
+		sample.WorkspaceUsedBytes = &disk.usage
 		if disk.observedAt.After(sample.ObservedAt) {
 			sample.ObservedAt = disk.observedAt
 		}
@@ -153,6 +124,7 @@ func (s *Server) getSystemMonitor(w http.ResponseWriter, _ *http.Request) {
 	} else if snapshot := s.taskRunners.Load(); snapshot != nil && now.Sub(snapshot.observedAt) <= 2*sandboxMetricsPollInterval {
 		count := len(snapshot.active)
 		sample.SandboxCount = &count
+		sample.MemoryUsedBytes = snapshot.deploymentMemoryBytes
 	}
 	writeJSON(w, http.StatusOK, sample)
 }

@@ -43,9 +43,10 @@ func NormalizeTaskDestructionCause(cause string) (string, error) {
 // deliberately excludes command text, target data, capabilities and container
 // identifiers so it is safe for the protected Supervisor channel.
 type SandboxMetrics struct {
-	CollectedAt   time.Time           `json:"collected_at"`
-	ActiveRunners int                 `json:"active_runners"`
-	Tasks         []SandboxTaskMetric `json:"tasks"`
+	CollectedAt           time.Time           `json:"collected_at"`
+	ActiveRunners         int                 `json:"active_runners"`
+	Tasks                 []SandboxTaskMetric `json:"tasks"`
+	DeploymentMemoryBytes *uint64             `json:"deployment_memory_bytes,omitempty"`
 }
 
 // SandboxTaskMetric is one task Runner lifecycle snapshot. CPU and memory are

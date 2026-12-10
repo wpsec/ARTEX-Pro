@@ -5,9 +5,12 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
-func TestSystemMonitorReportsRealDeltasAndAvailableMemory(t *testing.T) {
+func TestSystemMonitorReportsRealCPUDeltas(t *testing.T) {
 	initial, ok := readCPUCounters("cpu 100 0 20 80 0 0 0 0 12 0\n")
 	if !ok || initial.total != 200 {
 		t.Fatalf("初始计数=%+v", initial)
@@ -22,21 +25,21 @@ func TestSystemMonitorReportsRealDeltasAndAvailableMemory(t *testing.T) {
 	if cpuPercentBetween(next, initial) != nil {
 		t.Fatal("计数器回退后应等待下一次采样")
 	}
-	mem := readSystemMemory("MemTotal: 8192 kB\nMemAvailable: 2048 kB\nMemFree: 128 kB\n")
-	if mem == nil || mem.Used != 6144*1024 || mem.Total != 8192*1024 {
-		t.Fatalf("内存数据=%+v", mem)
-	}
 }
 
+type monitorTestRunner struct{ agent.WorkerCommandRunner }
+
+func (monitorTestRunner) UsesDedicatedWorkerRunner() bool { return true }
+
 func TestSystemMonitorSeparatesWorkspaceAndHostSamples(t *testing.T) {
-	s := new(Server)
+	s := &Server{workerCommandRunner: monitorTestRunner{}}
 	now := time.Now()
 	cpu := 42.0
 	s.systemMonitor.Store(&systemMonitorSample{
-		CPUPercent: &cpu, Memory: &resourceBytes{Used: 1, Total: 2}, ObservedAt: now.Add(-8 * time.Second),
+		CPUPercent: &cpu, ObservedAt: now.Add(-8 * time.Second),
 	})
 	s.systemWorkspace.Store(&systemWorkspaceSample{
-		usage: resourceBytes{Used: 4, Total: 5}, observedAt: now.Add(-time.Minute),
+		usage: 5, observedAt: now.Add(-3 * time.Minute),
 	})
 	read := func() systemMonitorSample {
 		t.Helper()
@@ -48,12 +51,19 @@ func TestSystemMonitorSeparatesWorkspaceAndHostSamples(t *testing.T) {
 		}
 		return result
 	}
-	if sample := read(); sample.CPUPercent == nil || *sample.CPUPercent != cpu || sample.Memory == nil || sample.Workspace != nil {
+	if sample := read(); sample.CPUPercent == nil || *sample.CPUPercent != cpu || sample.MemoryUsedBytes != nil || sample.WorkspaceUsedBytes != nil {
 		t.Fatalf("expired disk obscured the host sample: %+v", sample)
 	}
 	s.systemMonitor.Store(nil)
-	s.systemWorkspace.Store(&systemWorkspaceSample{usage: resourceBytes{Used: 4, Total: 5}, observedAt: now})
-	if sample := read(); sample.CPUPercent != nil || sample.Workspace == nil || sample.Workspace.Total != 5 {
+	s.systemWorkspace.Store(&systemWorkspaceSample{usage: 5, observedAt: now})
+	used := uint64(500 << 20)
+	s.observeTaskRunners(runner.SandboxMetrics{DeploymentMemoryBytes: &used, Tasks: []runner.SandboxTaskMetric{{TaskID: 42}}}, now)
+	if sample := read(); sample.CPUPercent != nil || sample.WorkspaceUsedBytes == nil || *sample.WorkspaceUsedBytes != 5 ||
+		sample.MemoryUsedBytes == nil || *sample.MemoryUsedBytes != used || sample.SandboxCount == nil || *sample.SandboxCount != 1 {
 		t.Fatalf("missing host stats obscured workspace usage: %+v", sample)
+	}
+	s.observeTaskRunners(runner.SandboxMetrics{DeploymentMemoryBytes: &used}, now.Add(-time.Minute))
+	if sample := read(); sample.MemoryUsedBytes != nil || sample.WorkspaceUsedBytes == nil {
+		t.Fatalf("expired Runner metrics leaked or obscured workspace usage: %+v", sample)
 	}
 }

@@ -722,33 +722,37 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 		}
 	}
 	s.mu.Unlock()
+	samples, deploymentMemory := s.deploymentResources(ctx)
 	missing := make(map[int64]string)
 	for _, target := range targets {
-		output, err := s.command.Run(ctx, "docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}|{{.MemUsage}}", target.containerID)
-		if err != nil {
-			if dockerContainerNotFound(output, err) {
-				missing[target.taskID] = target.containerID
-			}
-			continue
-		}
-		cpu, memory, ok := parseDockerStats(string(output))
+		sample, ok := samples[target.containerID]
 		if !ok {
-			continue
+			output, err := s.command.Run(ctx, "docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}|{{.MemUsage}}", target.containerID)
+			if err != nil {
+				if dockerContainerNotFound(output, err) {
+					missing[target.taskID] = target.containerID
+				}
+				continue
+			}
+			sample.cpu, sample.memory, ok = parseDockerStats(string(output))
+			if !ok {
+				continue
+			}
 		}
 		s.mu.Lock()
 		if entry := s.metrics[target.taskID]; entry != nil && entry.metric.DestroyedAt == nil && entry.containerID == target.containerID {
-			if cpu > entry.metric.CPUPercentPeak {
-				entry.metric.CPUPercentPeak = cpu
+			if sample.cpu > entry.metric.CPUPercentPeak {
+				entry.metric.CPUPercentPeak = sample.cpu
 			}
-			if memory > entry.metric.MemoryBytesPeak {
-				entry.metric.MemoryBytesPeak = memory
+			if sample.memory > entry.metric.MemoryBytesPeak {
+				entry.metric.MemoryBytesPeak = sample.memory
 			}
 		}
 		s.mu.Unlock()
 	}
 	now := time.Now()
 	s.mu.Lock()
-	result := runner.SandboxMetrics{CollectedAt: now, Tasks: make([]runner.SandboxTaskMetric, 0, len(s.metrics))}
+	result := runner.SandboxMetrics{CollectedAt: now, DeploymentMemoryBytes: deploymentMemory, Tasks: make([]runner.SandboxTaskMetric, 0, len(s.metrics))}
 	for _, entry := range s.metrics {
 		if entry == nil {
 			continue

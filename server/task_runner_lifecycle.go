@@ -11,8 +11,9 @@ import (
 const taskRunnerCloseTimeout = 5 * time.Second
 
 type taskRunnerSnapshot struct {
-	observedAt time.Time
-	active     map[int64]struct{}
+	observedAt            time.Time
+	active                map[int64]struct{}
+	deploymentMemoryBytes *uint64
 }
 
 func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, observedAt time.Time) {
@@ -22,7 +23,9 @@ func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, observedAt ti
 			active[metric.TaskID] = struct{}{}
 		}
 	}
-	s.taskRunners.Store(&taskRunnerSnapshot{observedAt: observedAt, active: active})
+	s.taskRunners.Store(&taskRunnerSnapshot{
+		observedAt: observedAt, active: active, deploymentMemoryBytes: metrics.DeploymentMemoryBytes,
+	})
 }
 
 func (s *Server) taskRunnerActive(taskID int64, now time.Time) bool {

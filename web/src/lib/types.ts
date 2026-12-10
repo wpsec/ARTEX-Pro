@@ -5,8 +5,8 @@ export type TaskStatus = "created" | "queued" | "running" | "paused" | "stopping
 
 export interface SystemMonitorSample {
   cpu_percent: number | null;
-  memory: { used: number; total: number } | null;
-  workspace: { used: number; total: number } | null;
+  memory_used_bytes: number | null;
+  workspace_used_bytes: number | null;
   sandbox_count: number | null;
 }
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
