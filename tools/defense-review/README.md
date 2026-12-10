@@ -24,7 +24,7 @@ python3 tools/defense-review/evaluate.py \
 ## 下一批盲测
 
 1. 先由评审人员准备 `labels.json`，格式为 `{"schema_version":1,"cases":[...]}`。每项给出 `id`、`group`、`split`、`truth`、`truth_source`。同一来源组只能进入一个分区。独立留出标签需经人工确认，设为 `operator_verified`。
-2. 锁定存档结果后生成独立的 `outcomes.json`。每项给出 `id`、`observed`、`decision`、`review`、`action`、`action_evidence`。字段取值见脚本常量和示例。未生成结果的样本仍留在分母中。
+2. 各批次共用同一个冻结的 ARTEX 识别版本。评审单独保管真值，识别输入使用匿名观察材料。锁定存档结果后生成独立的 `outcomes.json`。每项给出 `id`、`observed`、`decision`、`review`、`action`、`action_evidence`。字段取值见脚本常量和示例。未生成结果的样本仍留在分母中。
 3. 对两份文件运行评测器，使用 `--split holdout --require-offline-thresholds`。门槛要求正常和蜜罐各至少 20 个、至少两个独立组、无缺失结果，且已知真值的样本均有观察记录。符合数据要求时，检查 80% 标记召回率和 5% 正常服务误报率。报告同时保留两份输入的 SHA-256 以及每条记录所在阶段。
 
 开发集和留出集分文件管理时，可加 `--development-labels tools/defense-review/fixtures/task11-labels.json`。评测器会核对跨文件的来源组与匿名端点编号，拒绝重叠，并在报告记录开发集的 SHA-256。同一端点或部署来源跨文件应沿用同一个匿名编号，来源独立性由评审人员对照部署清单确认。
