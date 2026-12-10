@@ -9,8 +9,8 @@ import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, Paus
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { TaskControlDialog } from "@/components/task-control-dialog";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
-import { TaskPauseDialog } from "@/components/task-pause-dialog";
 import { TaskRunWindowStatus } from "@/components/task-run-window";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -426,6 +426,18 @@ function TaskDetailInner() {
       {controlLabel}
     </Button>
   );
+  const stopTrigger = (
+    <Button
+      size="sm"
+      variant="destructive"
+      onClick={stoppingStatus ? () => void stopTask() : undefined}
+      disabled={stopping || task.run_window_status === "pausing"}
+      title="停止任务和报告生成，并释放隔离执行环境"
+    >
+      {stopping ? <Spinner data-icon="inline-start" /> : <XIcon data-icon="inline-start" />}
+      {stoppingStatus ? "重试停止" : "停止并释放"}
+    </Button>
+  );
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
@@ -481,19 +493,10 @@ function TaskDetailInner() {
           {paused || terminal || stoppingStatus ? (
             controlTrigger
           ) : (
-            <TaskPauseDialog trigger={controlTrigger} onConfirm={() => void togglePause()} />
+            <TaskControlDialog action="pause" trigger={controlTrigger} onConfirm={() => void togglePause()} />
           )}
           {!terminal && task.id === id && (task.runner_active || stoppingStatus) && (
-            <Button
-              size="sm"
-              variant="destructive"
-              onClick={() => void stopTask()}
-              disabled={stopping || task.run_window_status === "pausing"}
-              title="停止任务和报告生成，并释放隔离执行环境"
-            >
-              {stopping ? <Spinner data-icon="inline-start" /> : <XIcon data-icon="inline-start" />}
-              {stoppingStatus ? "重试停止" : "停止并释放"}
-            </Button>
+            stoppingStatus ? stopTrigger : <TaskControlDialog action="stop" trigger={stopTrigger} onConfirm={() => void stopTask()} />
           )}
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>

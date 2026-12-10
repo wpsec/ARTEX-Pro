@@ -49,8 +49,8 @@ import { toast } from "sonner";
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
+import { TaskControlDialog } from "@/components/task-control-dialog";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
-import { TaskPauseDialog } from "@/components/task-pause-dialog";
 import { defaultRunWindow, TaskRunWindowFields, TaskRunWindowStatus } from "@/components/task-run-window";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
@@ -874,7 +874,8 @@ export default function TasksPage() {
                     取消选择
                   </Button>
                   {pausableTaskIDs.length > 0 && (
-                    <TaskPauseDialog
+                    <TaskControlDialog
+                      action="pause"
                       count={pausableTaskIDs.length}
                       onConfirm={() => void controlSelectedTasks("pause", pausableTaskIDs)}
                       trigger={
@@ -1222,9 +1223,7 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell className="font-medium">
         <div className="flex max-w-xs items-center gap-2">
-          <TaskNameEditor task={task} onRename={onRename} />
-          {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
-          {(task.honeypot_avoidance_enabled ?? task.anti_honeypot_enabled) && (
+          {(task.honeypot_avoidance_enabled ?? task.anti_honeypot_enabled) ? (
             <Tooltip>
               <TooltipTrigger asChild>
                 <span role="img" aria-label="已启用沙箱隔离与蜜罐识别" className="shrink-0 text-muted-foreground">
@@ -1233,7 +1232,11 @@ const TaskRow = React.memo(function TaskRow({
               </TooltipTrigger>
               <TooltipContent>已启用沙箱隔离与蜜罐识别</TooltipContent>
             </Tooltip>
+          ) : (
+            <span className="size-4 shrink-0" aria-hidden="true" />
           )}
+          <TaskNameEditor task={task} onRename={onRename} />
+          {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
         </div>
       </TableCell>
       <TableCell className="text-muted-foreground max-w-40">
@@ -1510,25 +1513,27 @@ function TaskStopAction({ task, onStop }: { task: Task; onStop: (id: string, act
 
   const label = retry ? "重试停止" : "停止任务";
   const description = retry ? label : "停止任务、报告生成，并释放沙箱";
-  return (
+  async function stop() {
+    setBusy(true);
+    try {
+      await onStop(task.id, "stop");
+    } finally {
+      setBusy(false);
+    }
+  }
+  const button = (
     <Button
       size="icon"
       variant="ghost"
       disabled={busy || !canStop}
       aria-label={`${label} #${task.id}`}
       title={canStop ? description : "该状态不可停止"}
-      onClick={async () => {
-        setBusy(true);
-        try {
-          await onStop(task.id, "stop");
-        } finally {
-          setBusy(false);
-        }
-      }}
+      onClick={retry ? () => void stop() : undefined}
     >
       {busy ? <Spinner /> : <SquareIcon />}
     </Button>
   );
+  return canStop && !retry ? <TaskControlDialog action="stop" trigger={button} onConfirm={() => void stop()} /> : button;
 }
 
 function TaskControlButton({
@@ -1563,7 +1568,7 @@ function TaskControlButton({
       {taskControlIcon(pending, action)}
     </Button>
   );
-  return action === "pause" ? <TaskPauseDialog trigger={button} onConfirm={() => void control()} /> : button;
+  return action === "pause" ? <TaskControlDialog action="pause" trigger={button} onConfirm={() => void control()} /> : button;
 }
 
 function archiveBlockReason(task: Task): string {

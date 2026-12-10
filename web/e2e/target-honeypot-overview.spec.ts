@@ -207,6 +207,10 @@ test("task details only offer Stop and release while the task has a Runner", asy
   await page.reload();
   await expect(stop).toBeVisible();
   await stop.click();
+  const confirmation = page.getByRole("alertdialog", { name: "停止任务？" });
+  await expect(confirmation).toBeVisible();
+  expect(actions).toEqual([]);
+  await confirmation.getByRole("button", { name: "确认停止", exact: true }).click();
   await expect(stop).toBeHidden();
   await expect(page.getByText("执行环境已释放", { exact: true })).toBeVisible();
   await expect(page.getByText("已停止", { exact: true })).toBeVisible();

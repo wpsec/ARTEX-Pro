@@ -22,20 +22,27 @@ function capacity(used: number, total: number) {
 
 export function SystemMonitor() {
   const [sample, setSample] = React.useState<SystemMonitorSample | null>(null);
+  const [refreshFailed, setRefreshFailed] = React.useState(false);
 
   React.useEffect(() => {
     let mounted = true;
-    let pending = false;
+    let pending: AbortController | null = null;
     const load = async () => {
       if (pending) return;
-      pending = true;
+      const request = new AbortController();
+      pending = request;
+      const timeout = window.setTimeout(() => request.abort(), 8000);
       try {
-        const next = await api.systemMonitor();
-        if (mounted) setSample(next);
+        const next = await api.systemMonitor(request.signal);
+        if (mounted) {
+          setSample(next);
+          setRefreshFailed(false);
+        }
       } catch {
-        if (mounted) setSample(null);
+        if (mounted) setRefreshFailed(true);
       } finally {
-        pending = false;
+        window.clearTimeout(timeout);
+        pending = null;
       }
     };
     void load();
@@ -43,6 +50,7 @@ export function SystemMonitor() {
     return () => {
       mounted = false;
       window.clearInterval(timer);
+      pending?.abort();
     };
   }, []);
 
@@ -59,7 +67,7 @@ export function SystemMonitor() {
       Icon: MemoryStickIcon,
     },
     {
-      label: "工作区",
+      label: "工作区磁盘",
       value: workspace ? capacity(workspace.used, workspace.total) : "—",
       hint: "所有任务共用的工作区所在文件系统，显示已用量与总容量",
       Icon: HardDriveIcon,
@@ -78,12 +86,17 @@ export function SystemMonitor() {
       <TooltipContent>{hint}</TooltipContent>
     </Tooltip>
   ));
+  let status = "";
+  if (refreshFailed) status = sample ? "更新延迟" : "采样暂不可用";
+  else if (!sample) status = "采集中";
+  const sampleStatus = status && <span className="whitespace-nowrap text-muted-foreground">{status}</span>;
 
   return (
     <>
       <fieldset className="hidden items-center gap-3 text-xs min-[1450px]:flex">
         <legend className="sr-only">系统监控</legend>
         {values}
+        {sampleStatus}
       </fieldset>
       <Popover>
         <PopoverTrigger asChild>
@@ -93,6 +106,7 @@ export function SystemMonitor() {
         </PopoverTrigger>
         <PopoverContent align="end" aria-label="系统监控" className="grid w-auto gap-3 text-xs min-[1450px]:hidden">
           {values}
+          {sampleStatus}
         </PopoverContent>
       </Popover>
     </>

@@ -107,9 +107,19 @@ test("task list removes the active star and stops a paused task", async ({ page 
   await expect(row.locator(".lucide-star")).toHaveCount(0);
   const protection = row.getByRole("img", { name: "已启用沙箱隔离与蜜罐识别" });
   await expect(protection).toBeVisible();
+  const iconPosition = await protection.boundingBox();
+  const taskNamePosition = await row.getByText(task.name, { exact: true }).boundingBox();
+  expect(iconPosition?.x).toBeLessThan(taskNamePosition?.x ?? 0);
   await protection.hover();
   await expect(page.getByRole("tooltip")).toContainText("已启用沙箱隔离与蜜罐识别");
-  await row.getByRole("button", { name: `停止任务 #${task.id}` }).click();
+  const stop = row.getByRole("button", { name: `停止任务 #${task.id}` });
+  const confirmation = page.getByRole("alertdialog", { name: "停止任务？" });
+  await stop.click();
+  await expect(confirmation).toContainText("任务停止后无法恢复");
+  await confirmation.getByRole("button", { name: "取消", exact: true }).click();
+  expect(actions).toEqual([]);
+  await stop.click();
+  await confirmation.getByRole("button", { name: "确认停止", exact: true }).click();
   await expect(row.getByText("已停止", { exact: true })).toBeVisible();
   await expect(row.getByRole("button", { name: `停止任务 #${task.id}` })).toBeDisabled();
   expect(actions).toEqual(["stop"]);
@@ -167,29 +177,37 @@ test("task pause requires confirmation from the list and detail", async ({ page 
 });
 
 test("system monitor stays in the global header and displays filesystem capacity", async ({ page }) => {
+  let failRefresh = false;
   await page.setViewportSize({ width: 1600, height: 900 });
   await page.route("**/api/health", (route) => route.fulfill({ json: { version: "0.3.21" } }));
-  await page.route("**/api/system-monitor", (route) => route.fulfill({
-    json: { cpu_percent: 23, memory: { used: 2e9, total: 8e9 }, workspace: { used: 73e9, total: 100e9 }, sandbox_count: 3 },
-  }));
+  await page.route("**/api/system-monitor", (route) => {
+    if (failRefresh) return route.fulfill({ status: 503, json: { error: "temporarily unavailable" } });
+    return route.fulfill({
+      json: { cpu_percent: 23, memory: { used: 2e9, total: 8e9 }, workspace: { used: 73e9, total: 100e9 }, sandbox_count: 3 },
+    });
+  });
   await page.route(`**/api/tasks/${task.id}`, (route) => route.fulfill({ json: task }));
   await page.goto("/function/tasks");
   const header = page.locator("header").first();
   const monitor = header.getByRole("group", { name: "系统监控" });
   await expect(monitor).toContainText("CPU 23%");
   await expect(monitor).toContainText("内存 2.0 / 8.0 GB");
-  await expect(monitor).toContainText("工作区 73.0 / 100.0 GB");
+  await expect(monitor).toContainText("工作区磁盘 73.0 / 100.0 GB");
   await expect(monitor).toContainText("沙箱 3");
   const monitorPosition = await monitor.boundingBox();
   const versionPosition = await header.getByText(/^版本 ·/).boundingBox();
   expect(monitorPosition?.x).toBeLessThan(versionPosition?.x ?? 0);
+  failRefresh = true;
+  await expect(monitor).toContainText("更新延迟", { timeout: 8000 });
+  await expect(monitor).toContainText("工作区磁盘 73.0 / 100.0 GB");
+  failRefresh = false;
 
   await page.goto(`/function/tasks/detail?id=${task.id}`);
   await expect(monitor).toContainText("沙箱 3");
   await expect(page.getByRole("group", { name: "系统监控" })).toHaveCount(1);
   await page.setViewportSize({ width: 390, height: 844 });
   await header.getByRole("button", { name: "系统监控" }).click();
-  await expect(page.getByRole("dialog", { name: "系统监控" })).toContainText("73.0 / 100.0 GB");
+  await expect(page.getByRole("dialog", { name: "系统监控" })).toContainText("工作区磁盘 73.0 / 100.0 GB");
 });
 
 test("a storage failure has a visible manual archive retry", async ({ page }) => {

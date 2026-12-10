@@ -146,6 +146,7 @@ type Server struct {
 	workerCommandRunner agent.WorkerCommandRunner
 	taskRunners         atomic.Pointer[taskRunnerSnapshot]
 	systemMonitor       atomic.Pointer[systemMonitorSample]
+	systemWorkspace     atomic.Pointer[systemWorkspaceSample]
 	taskBoundMu         sync.Mutex
 	taskBoundRuns       map[int64]map[*taskBoundRun]struct{}
 	// sandboxEgressPolicyToken authenticates only the separate egress gateway.
@@ -426,6 +427,7 @@ func NewWithOptions(ctx context.Context, m *Manager, skillDir string, dataDir st
 	}
 	s.goBackground(s.reconcileConcurrency)
 	s.goBackground(s.sampleSystemMonitor)
+	s.goBackground(s.sampleSystemWorkspace)
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s

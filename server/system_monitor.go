@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-const systemMonitorInterval = 3 * time.Second
+const (
+	systemMonitorInterval = 3 * time.Second
+	systemMonitorMaxAge   = 30 * time.Second
+)
 
 type resourceBytes struct {
 	Used  uint64 `json:"used"`
@@ -21,6 +24,11 @@ type systemMonitorSample struct {
 	Workspace    *resourceBytes `json:"workspace"`
 	SandboxCount *int           `json:"sandbox_count"`
 	ObservedAt   time.Time      `json:"observed_at"`
+}
+
+type systemWorkspaceSample struct {
+	usage      resourceBytes
+	observedAt time.Time
 }
 
 type cpuCounters struct {
@@ -103,10 +111,22 @@ func (s *Server) sampleSystemMonitor() {
 		if data, err := os.ReadFile("/proc/meminfo"); err == nil {
 			sample.Memory = readSystemMemory(string(data))
 		}
-		if disk, err := filesystemUsage(s.m.dir); err == nil {
-			sample.Workspace = &disk
-		}
 		s.systemMonitor.Store(sample)
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) sampleSystemWorkspace() {
+	ticker := time.NewTicker(systemMonitorInterval)
+	defer ticker.Stop()
+	for {
+		if usage, err := filesystemUsage(s.m.dir); err == nil {
+			s.systemWorkspace.Store(&systemWorkspaceSample{usage: usage, observedAt: time.Now()})
+		}
 		select {
 		case <-s.ctx.Done():
 			return
@@ -118,8 +138,14 @@ func (s *Server) sampleSystemMonitor() {
 func (s *Server) getSystemMonitor(w http.ResponseWriter, _ *http.Request) {
 	var sample systemMonitorSample
 	now := time.Now()
-	if latest := s.systemMonitor.Load(); latest != nil && now.Sub(latest.ObservedAt) <= 2*systemMonitorInterval {
+	if latest := s.systemMonitor.Load(); latest != nil && now.Sub(latest.ObservedAt) <= systemMonitorMaxAge {
 		sample = *latest
+	}
+	if disk := s.systemWorkspace.Load(); disk != nil && now.Sub(disk.observedAt) <= systemMonitorMaxAge {
+		sample.Workspace = &disk.usage
+		if disk.observedAt.After(sample.ObservedAt) {
+			sample.ObservedAt = disk.observedAt
+		}
 	}
 	if !s.antiHoneypotRunnerAvailable() {
 		count := 0
