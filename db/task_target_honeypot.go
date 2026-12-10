@@ -270,6 +270,12 @@ func (d *DB) ListTaskTargetHoneypotsSearchPage(taskID int64, assetIDs []int64, o
 // ListTaskTargetHoneypotsViewPage filters task-local assessments by review view
 // before counting and pagination so active and handled records have independent pages.
 func (d *DB) ListTaskTargetHoneypotsViewPage(taskID int64, assetIDs []int64, offset, limit int, view, search string) ([]*TaskTargetHoneypot, int64, int64, error) {
+	return d.ListTaskTargetHoneypotsFilteredPage(taskID, assetIDs, offset, limit, view, search, nil)
+}
+
+// ListTaskTargetHoneypotsFilteredPage applies audit matches before pagination.
+// A nil slice leaves the audit filter off; an empty slice matches no records.
+func (d *DB) ListTaskTargetHoneypotsFilteredPage(taskID int64, assetIDs []int64, offset, limit int, view, search string, matchingIDs []int64) ([]*TaskTargetHoneypot, int64, int64, error) {
 	if taskID <= 0 {
 		return nil, 0, 0, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
 	}
@@ -288,13 +294,13 @@ func (d *DB) ListTaskTargetHoneypotsViewPage(taskID int64, assetIDs []int64, off
 		}
 	}
 	where, args := "task_target_honeypots.task_id=$1", []any{taskID}
-	viewFilter := ""
+	var filters []string
 	switch view {
 	case "":
 	case "active":
-		viewFilter = " AND task_target_honeypots.status NOT IN ('resolved','isolated')"
+		filters = append(filters, "task_target_honeypots.status NOT IN ('resolved','isolated')")
 	case "handled":
-		viewFilter = " AND task_target_honeypots.status IN ('resolved','isolated')"
+		filters = append(filters, "task_target_honeypots.status IN ('resolved','isolated')")
 	default:
 		return nil, 0, 0, fmt.Errorf("%w: unsupported view", ErrTaskTargetHoneypotInvalid)
 	}
@@ -372,21 +378,24 @@ func (d *DB) ListTaskTargetHoneypotsViewPage(taskID int64, assetIDs []int64, off
 			)
 		)`, searchArg)
 	}
-	countQuery := "SELECT COUNT(*), COUNT(*) FROM task_target_honeypots WHERE " + where
-	if view == "active" {
-		countQuery = "SELECT COUNT(*) FILTER (WHERE task_target_honeypots.status NOT IN ('resolved','isolated')), " +
-			"COUNT(*) FROM task_target_honeypots WHERE " + where
-	} else if view == "handled" {
-		countQuery = "SELECT COUNT(*) FILTER (WHERE task_target_honeypots.status IN ('resolved','isolated')), " +
-			"COUNT(*) FROM task_target_honeypots WHERE " + where
+	if matchingIDs != nil {
+		args = append(args, matchingIDs)
+		filters = append(filters, fmt.Sprintf("task_target_honeypots.id = ANY($%d)", len(args)))
 	}
+	countExpr, pageWhere := "COUNT(*)", where
+	if len(filters) > 0 {
+		condition := strings.Join(filters, " AND ")
+		countExpr += " FILTER (WHERE " + condition + ")"
+		pageWhere += " AND " + condition
+	}
+	countQuery := "SELECT " + countExpr + ", COUNT(*) FROM task_target_honeypots WHERE " + where
 	var total, allTotal int64
 	if err := d.QueryRow(countQuery, args...).Scan(&total, &allTotal); err != nil {
 		return nil, 0, 0, err
 	}
 	args = append(args, limit, offset)
 	limitArg, offsetArg := len(args)-1, len(args)
-	rows, err := d.Query("SELECT "+taskTargetHoneypotCols+" FROM task_target_honeypots WHERE "+where+viewFilter+
+	rows, err := d.Query("SELECT "+taskTargetHoneypotCols+" FROM task_target_honeypots WHERE "+pageWhere+
 		fmt.Sprintf(" ORDER BY updated_at DESC, id DESC LIMIT $%d OFFSET $%d", limitArg, offsetArg), args...)
 	if err != nil {
 		return nil, 0, 0, err

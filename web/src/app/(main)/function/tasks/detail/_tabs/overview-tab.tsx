@@ -59,6 +59,7 @@ import type {
   TaskScopeRow,
   TaskSecurityEvent,
   TaskTargetHoneypot,
+  TaskTargetHoneypotFilter,
   TaskTargetHoneypotSummary,
   TaskTargetHoneypotTokenUsage,
 } from "@/lib/types";
@@ -445,6 +446,51 @@ const HONEYPOT_TOKEN_GROUP_LABELS: Record<TaskTargetHoneypotTokenUsage["group"],
   unattributed: "未归属执行意图",
 };
 
+const HONEYPOT_FILTERS = {
+  observed: "有记录",
+  candidates: "普通候选",
+  pending: "待核验",
+  inconclusive: "证据不足",
+  suspicious: "有疑点",
+  confirmed: "已确认",
+  avoided: "已规避",
+  isolated: "已隔离",
+  resolved: "已解除",
+  unmapped_records: "端点归属不明记录",
+} satisfies Record<TaskTargetHoneypotFilter, string>;
+
+const HONEYPOT_TOKEN_METRICS = [
+  ["input_tokens", "输入 Token"],
+  ["output_tokens", "输出 Token"],
+  ["cache_read_tokens", "缓存读"],
+  ["cache_write_tokens", "缓存写"],
+] as const;
+
+function HoneypotTokenUsage({ usage }: { usage: TaskTargetHoneypotTokenUsage[] }) {
+  return (
+    <details className="rounded-lg border border-border bg-muted/10">
+      <summary className="cursor-pointer px-3 py-2 text-sm font-medium">核验与任务 Token 用量</summary>
+      <div className="grid gap-3 px-3 pb-3 xl:grid-cols-2">
+        {usage.map((group) => (
+          <div key={group.group}>
+            <p className="mb-1.5 text-xs font-medium">{HONEYPOT_TOKEN_GROUP_LABELS[group.group]}</p>
+            <dl className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              {HONEYPOT_TOKEN_METRICS.map(([key, label]) => (
+                <div key={key} className="min-w-0 rounded-md border border-border bg-muted/20 px-2 py-1.5">
+                  <dt className="text-[11px] text-muted-foreground">{label}</dt>
+                  <dd className="font-semibold text-sm tabular-nums" title={group[key].toLocaleString()}>
+                    {fmtTokens(group[key])}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 function TaskTargetHoneypotsCard({
   taskId,
   risks,
@@ -456,9 +502,12 @@ function TaskTargetHoneypotsCard({
   size,
   total,
   showHandled,
+  filter,
+  loading,
   onPageChange,
   onSearch,
   onViewChange,
+  onFilterChange,
   onRefresh,
 }: {
   taskId: string;
@@ -470,10 +519,13 @@ function TaskTargetHoneypotsCard({
   size: number;
   total: number;
   showHandled: boolean;
+  filter: TaskTargetHoneypotFilter | null;
+  loading: boolean;
   search: string;
   onPageChange: (page: number) => void;
   onSearch: (search: string) => void;
   onViewChange: (showHandled: boolean) => void;
+  onFilterChange: (filter: TaskTargetHoneypotFilter | null) => void;
   onRefresh: (handled?: boolean) => Promise<void>;
 }) {
   const [currentRisks, setCurrentRisks] = React.useState(risks);
@@ -484,17 +536,16 @@ function TaskTargetHoneypotsCard({
   const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
   React.useEffect(() => setCurrentRisks(risks), [risks]);
 
-  const handledRisks = currentRisks.filter(
-    (risk) => risk.status === "resolved" || risk.status === "isolated",
-  );
-  const visibleRisks = showHandled
-    ? handledRisks
-    : currentRisks.filter((risk) => risk.status !== "resolved" && risk.status !== "isolated");
+  const visibleRisks = filter
+    ? currentRisks
+    : currentRisks.filter((risk) => (risk.status === "resolved" || risk.status === "isolated") === showHandled);
   let emptyHoneypotMessage = "当前任务未启用蜜罐识别与规避。";
   if (enabled) emptyHoneypotMessage = "当前任务尚无蜜罐识别线索。";
   if (search) emptyHoneypotMessage = "没有匹配的蜜罐资产线索。";
   let emptyVisibleMessage = emptyHoneypotMessage;
-  if (showHandled) {
+  if (filter) {
+    emptyVisibleMessage = `没有符合「${HONEYPOT_FILTERS[filter]}」的记录。`;
+  } else if (showHandled) {
     emptyVisibleMessage = "本页没有已处置记录。";
   } else if (currentRisks.length > 0) {
     emptyVisibleMessage = "本页没有待评估、可疑或正在规避的线索。已隔离及已解除记录可在上方查看并恢复。";
@@ -614,8 +665,8 @@ function TaskTargetHoneypotsCard({
           <Button
             type="button"
             size="sm"
-            variant={showHandled ? "outline" : "default"}
-            aria-pressed={!showHandled}
+            variant={!filter && !showHandled ? "default" : "outline"}
+            aria-pressed={!filter && !showHandled}
             onClick={() => onViewChange(false)}
           >
             当前线索
@@ -623,51 +674,48 @@ function TaskTargetHoneypotsCard({
           <Button
             type="button"
             size="sm"
-            variant={showHandled ? "default" : "outline"}
-            aria-pressed={showHandled}
+            variant={!filter && showHandled ? "default" : "outline"}
+            aria-pressed={!filter && showHandled}
             onClick={() => onViewChange(true)}
           >
             已处置记录
           </Button>
         </fieldset>
         {summary && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="text-muted-foreground">全任务端点</span>
-            <span className="rounded bg-muted px-2 py-1">有记录 {summary.observed}</span>
-            <span className="rounded bg-muted px-2 py-1">普通候选 {summary.candidates}</span>
-            <span className="rounded bg-muted px-2 py-1">待核验 {summary.pending}</span>
-            <span className="rounded bg-muted px-2 py-1">证据不足 {summary.inconclusive}</span>
-            <span className="rounded bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
-              有疑点 {summary.suspicious}
-            </span>
-            <span className="rounded bg-muted px-2 py-1">已确认 {summary.confirmed}</span>
-            <span className="rounded bg-muted px-2 py-1">已规避 {summary.avoided}</span>
-            <span className="rounded bg-muted px-2 py-1">已隔离 {summary.isolated}</span>
-            <span className="rounded bg-muted px-2 py-1">已解除 {summary.resolved}</span>
-            {summary.unmapped_records > 0 && (
-              <span className="rounded bg-muted px-2 py-1">端点归属不明记录 {summary.unmapped_records}</span>
-            )}
-          </div>
+          <fieldset className="flex flex-wrap items-center gap-1.5">
+            <legend className="sr-only">按全任务端点状态筛选</legend>
+            <span className="text-muted-foreground text-xs">全任务端点</span>
+            {(Object.keys(HONEYPOT_FILTERS) as TaskTargetHoneypotFilter[]).map((key) => {
+              if (key === "unmapped_records" && !summary[key] && filter !== key) return null;
+              const selected = filter === key;
+              return (
+                <Button
+                  key={key}
+                  type="button"
+                  size="xs"
+                  variant={selected ? "default" : "secondary"}
+                  className={
+                    key === "suspicious" && !selected ? "bg-amber-500/10 text-amber-700 dark:text-amber-300" : undefined
+                  }
+                  aria-pressed={selected}
+                  onClick={() => onFilterChange(selected ? null : key)}
+                >
+                  {HONEYPOT_FILTERS[key]} {summary[key]}
+                </Button>
+              );
+            })}
+          </fieldset>
         )}
-        {tokenUsage.length > 0 && (
-          <details className="text-muted-foreground text-xs">
-            <summary className="cursor-pointer">核验与任务 Token 用量</summary>
-            <dl className="mt-2 flex flex-col gap-1">
-              {tokenUsage.map((usage) => (
-                <div key={usage.group} className="flex flex-wrap gap-x-2">
-                  <dt className="text-foreground">{HONEYPOT_TOKEN_GROUP_LABELS[usage.group]}</dt>
-                  <dd>
-                    输入 {usage.input_tokens.toLocaleString()} · 输出 {usage.output_tokens.toLocaleString()} ·
-                    缓存读取 {usage.cache_read_tokens.toLocaleString()} · 缓存写入 {usage.cache_write_tokens.toLocaleString()}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </details>
+        {tokenUsage.length > 0 && <HoneypotTokenUsage usage={tokenUsage} />}
+        {loading && (
+          <p className="text-muted-foreground text-sm" role="status">
+            正在加载蜜罐线索…
+          </p>
         )}
-        {visibleRisks.length === 0 ? (
+        {!loading && visibleRisks.length === 0 && (
           <p className="text-muted-foreground text-sm">{emptyVisibleMessage}</p>
-        ) : (
+        )}
+        {!loading && visibleRisks.length > 0 && (
           <div className="flex flex-col gap-3">
             {visibleRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
@@ -1011,6 +1059,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [targetHoneypotSummary, setTargetHoneypotSummary] = React.useState<TaskTargetHoneypotSummary | null>(null);
   const [targetHoneypotTokenUsage, setTargetHoneypotTokenUsage] = React.useState<TaskTargetHoneypotTokenUsage[]>([]);
   const [targetHoneypotsHandled, setTargetHoneypotsHandled] = React.useState(false);
+  const [targetHoneypotFilter, setTargetHoneypotFilter] = React.useState<TaskTargetHoneypotFilter | null>(null);
+  const [targetHoneypotsLoading, setTargetHoneypotsLoading] = React.useState(true);
+  const targetHoneypotsRequest = React.useRef<AbortController | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
@@ -1052,7 +1103,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
 
   const refreshTargetHoneypots = React.useCallback(
-    async (resetPage = false, handled = targetHoneypotsHandled) => {
+    async (resetPage = false, handled = targetHoneypotsHandled, filter = targetHoneypotFilter) => {
+      targetHoneypotsRequest.current?.abort();
+      const controller = new AbortController();
+      targetHoneypotsRequest.current = controller;
+      setTargetHoneypotsLoading(true);
       try {
         const page = resetPage ? 0 : targetHoneypotsPage;
         if (resetPage && targetHoneypotsPage !== 0) setTargetHoneypotsPage(0);
@@ -1061,22 +1116,30 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           size: TASK_SECURITY_PAGE_SIZE,
           search: targetHoneypotsSearch,
           handled,
+          filter,
           includeSummary: true,
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) return;
         setTargetHoneypots(response.items);
         setTargetHoneypotsTotal(response.total);
         setTargetHoneypotsAllTotal(response.allTotal);
         setTargetHoneypotSummary(response.summary);
         setTargetHoneypotTokenUsage(response.tokenUsage);
       } catch (reason) {
-        toast.error(`蜜罐记录已更新，但列表刷新失败：${String((reason as Error)?.message ?? reason)}`);
+        if (!controller.signal.aborted) {
+          toast.error(`蜜罐记录加载失败：${reason instanceof Error ? reason.message : String(reason)}`);
+        }
+      } finally {
+        if (!controller.signal.aborted) setTargetHoneypotsLoading(false);
       }
     },
-    [taskId, targetHoneypotsPage, targetHoneypotsSearch, targetHoneypotsHandled],
+    [taskId, targetHoneypotsPage, targetHoneypotsSearch, targetHoneypotsHandled, targetHoneypotFilter],
   );
 
   React.useEffect(() => {
     void refreshTargetHoneypots();
+    return () => targetHoneypotsRequest.current?.abort();
   }, [refreshTargetHoneypots]);
 
   const loadTokens = React.useCallback(async () => {
@@ -1436,15 +1499,24 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           size={TASK_SECURITY_PAGE_SIZE}
           total={targetHoneypotsTotal}
           showHandled={targetHoneypotsHandled}
+          filter={targetHoneypotFilter}
+          loading={targetHoneypotsLoading}
           onPageChange={setTargetHoneypotsPage}
           onViewChange={(showHandled) => {
-            if (targetHoneypotsHandled === showHandled) return;
+            if (!targetHoneypotFilter && targetHoneypotsHandled === showHandled) return;
             setTargetHoneypotsHandled(showHandled);
+            setTargetHoneypotFilter(null);
             setTargetHoneypotsPage(0);
             setTargetHoneypots([]);
             setTargetHoneypotsTotal(0);
           }}
-          onRefresh={(handled) => refreshTargetHoneypots(true, handled)}
+          onFilterChange={(filter) => {
+            setTargetHoneypotFilter(filter);
+            setTargetHoneypotsPage(0);
+            setTargetHoneypots([]);
+            setTargetHoneypotsTotal(0);
+          }}
+          onRefresh={(handled) => refreshTargetHoneypots(true, handled, null)}
           onSearch={(search) => {
             setTargetHoneypotsSearch(search);
             setTargetHoneypotsPage(0);

@@ -14,6 +14,7 @@ test.beforeEach(async ({ context, baseURL }) => {
 test("task overview archives isolation and false-positive actions with a recovery path", async ({ page }) => {
   const writes: string[] = [];
   const requestedViews: string[] = [];
+  const requestedFilters: string[] = [];
   const securityEventSizes: Array<string | null> = [];
   const honeypotSizes: Array<string | null> = [];
   const requestedSummaries: Array<string | null> = [];
@@ -75,7 +76,9 @@ test("task overview archives isolation and false-positive actions with a recover
       response = { events: [], page: 0, size: Number(size), total: 0 };
     } else if (url.pathname === "/api/tasks/42/target-honeypots" && request.method() === "GET") {
       const view = url.searchParams.get("view");
-      requestedViews.push(view ?? "missing");
+      const filter = url.searchParams.get("filter");
+      if (filter) requestedFilters.push(filter);
+      else requestedViews.push(view ?? "missing");
       const handled = risk.status === "isolated" || risk.status === "resolved";
       const pageIndex = Number(url.searchParams.get("page") ?? "0");
       const requestedSize = url.searchParams.get("size");
@@ -85,6 +88,7 @@ test("task overview archives isolation and false-positive actions with a recover
       let viewItems = [...fillerRisks, risk];
       if (view === "active" && handled) viewItems = fillerRisks;
       if (view === "handled") viewItems = handled ? [risk] : [];
+      if (filter === "inconclusive") viewItems = !handled && writes.length === 0 ? [risk] : [];
       response = {
         enabled: true,
         honeypot_avoidance_enabled: true,
@@ -153,6 +157,17 @@ test("task overview archives isolation and false-positive actions with a recover
   await page.getByText("核验与任务 Token 用量", { exact: true }).click();
   await expect(page.getByText("核验子 Agent", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeHidden();
+
+  const inconclusiveFilter = page.getByRole("button", { name: "证据不足 1", exact: true });
+  await inconclusiveFilter.click();
+  await expect(inconclusiveFilter).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: /填充服务0/ })).toBeHidden();
+  await inconclusiveFilter.click();
+  await expect(inconclusiveFilter).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByText("第 1/2 页，共 6 条")).toBeVisible();
+  expect(requestedFilters).toContain("inconclusive");
+
   await page.getByRole("button", { name: "下一页", exact: true }).click();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
   await expect(page.getByText("有记录 6", { exact: true })).toBeVisible();

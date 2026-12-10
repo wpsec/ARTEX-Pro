@@ -103,6 +103,7 @@ import type {
   TaskScopeRow,
   TaskTargetHoneypot,
   TaskTargetHoneypotAvoidanceResult,
+  TaskTargetHoneypotFilter,
   TaskTargetHoneypotList,
   TaskTemplate,
   TokenTotal,
@@ -296,19 +297,31 @@ export const api = {
   },
   taskTargetHoneypots: (
     id: string,
-    input: { page?: number; size?: number; assetIds?: number[]; search?: string; handled?: boolean; includeSummary?: boolean } = {},
+    input: {
+      page?: number;
+      size?: number;
+      assetIds?: number[];
+      search?: string;
+      handled?: boolean;
+      filter?: TaskTargetHoneypotFilter | null;
+      includeSummary?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ) => {
     const page = input.page ?? 0;
     const size = input.size ?? 25;
     const query = new URLSearchParams({
       page: String(page),
       size: String(size),
-      view: input.handled ? "handled" : "active",
     });
+    if (input.filter) query.set("filter", input.filter);
+    else query.set("view", input.handled ? "handled" : "active");
     if (input.assetIds && input.assetIds.length > 0) query.set("asset_ids", input.assetIds.join(","));
     if (input.search?.trim()) query.set("q", input.search.trim());
     if (input.includeSummary) query.set("include_summary", "1");
-    return get<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots?${query}`).then((r) => ({
+    return http<TaskTargetHoneypotList>(`/tasks/${encodeURIComponent(id)}/target-honeypots?${query}`, {
+      signal: input.signal,
+    }).then((r) => ({
       enabled: Boolean(r.honeypot_avoidance_enabled ?? r.enabled),
       items: arr(r.items),
       page: r.page ?? page,

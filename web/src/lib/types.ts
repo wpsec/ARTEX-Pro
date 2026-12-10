@@ -202,6 +202,8 @@ export interface TaskTargetHoneypotSummary {
   unmapped_records: number;
 }
 
+export type TaskTargetHoneypotFilter = keyof TaskTargetHoneypotSummary;
+
 export interface TaskTargetHoneypotTokenUsage {
   group: "verification" | "other_intents" | "planner_shared" | "unattributed";
   input_tokens: number;

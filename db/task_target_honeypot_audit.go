@@ -68,10 +68,24 @@ func (d *DB) TaskTargetHoneypotTokenTotals(taskID int64) ([]TaskTargetHoneypotTo
 // TaskTargetHoneypotAudit reads the task-wide operator summary without changing
 // risk records, review dispatch, or containment decisions.
 func (d *DB) TaskTargetHoneypotAudit(taskID int64) (TaskTargetHoneypotSummary, map[int64]TaskTargetHoneypotReviewAudit, error) {
+	summary, reviews, _, err := d.TaskTargetHoneypotAuditFiltered(taskID, "")
+	return summary, reviews, err
+}
+
+// TaskTargetHoneypotAuditFiltered uses the same endpoint rules for counts and filters.
+func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskTargetHoneypotSummary, map[int64]TaskTargetHoneypotReviewAudit, []int64, error) {
 	var summary TaskTargetHoneypotSummary
+	var matchingIDs []int64
+	switch filter {
+	case "":
+	case "observed", "candidates", "pending", "inconclusive", "suspicious", "confirmed", "avoided", "isolated", "resolved", "unmapped_records":
+		matchingIDs = []int64{}
+	default:
+		return summary, nil, nil, ErrTaskTargetHoneypotInvalid
+	}
 	reviews, err := d.taskTargetHoneypotReviewAudits(taskID)
 	if err != nil {
-		return summary, nil, err
+		return summary, nil, nil, err
 	}
 	rows, err := d.Query(`
 		SELECT risk.id, risk.target_port, risk.target_scheme, risk.signal,
@@ -81,7 +95,7 @@ func (d *DB) TaskTargetHoneypotAudit(taskID int64) (TaskTargetHoneypotSummary, m
 		LEFT JOIN assets asset ON asset.id=risk.asset_id AND risk.task_id=ANY(asset.task_ids)
 		WHERE risk.task_id=$1`, taskID)
 	if err != nil {
-		return summary, nil, err
+		return summary, nil, nil, err
 	}
 	defer rows.Close()
 
@@ -91,6 +105,7 @@ func (d *DB) TaskTargetHoneypotAudit(taskID int64) (TaskTargetHoneypotSummary, m
 	}
 	type endpointStatus struct {
 		candidate, suspicious, pending, inconclusive, confirmed, avoided, isolated, resolved bool
+		candidateIDs                                                                         []int64
 	}
 	endpoints := make(map[endpoint]endpointStatus)
 	for rows.Next() {
@@ -100,7 +115,7 @@ func (d *DB) TaskTargetHoneypotAudit(taskID int64) (TaskTargetHoneypotSummary, m
 		var verified bool
 		var updatedAt time.Time
 		if err := rows.Scan(&id, &port, &scheme, &signal, &status, &verified, &updatedAt, &assetURL, &domain, &ip); err != nil {
-			return summary, nil, err
+			return summary, nil, nil, err
 		}
 		review, reviewed := reviews[id]
 		if reviewed && status == TaskTargetHoneypotStatusSuspected && review.ReviewedAt.Before(updatedAt) {
@@ -110,36 +125,56 @@ func (d *DB) TaskTargetHoneypotAudit(taskID int64) (TaskTargetHoneypotSummary, m
 		host := targetHoneypotAssetHostKey(assetURL, domain, ip)
 		if host == "" || !port.Valid || port.Int64 < 1 || port.Int64 > 65535 || scheme == "unknown" {
 			summary.Unmapped++
+			if filter == "unmapped_records" {
+				matchingIDs = append(matchingIDs, id)
+			}
 			continue
 		}
 		key := endpoint{host: host, scheme: scheme, port: port.Int64}
 		state := endpoints[key]
+		matches := filter == "observed" || (filter == "confirmed" && verified)
 		switch status {
 		case TaskTargetHoneypotStatusSuspected:
-			state.candidate = state.candidate || signal == "service_observation"
-			state.suspicious = state.suspicious || signal != "service_observation"
+			if signal == "service_observation" {
+				state.candidate = true
+				if filter == "candidates" {
+					state.candidateIDs = append(state.candidateIDs, id)
+				}
+			} else {
+				state.suspicious = true
+				matches = matches || filter == "suspicious"
+			}
 			if reviewed && review.Verdict == "inconclusive" {
 				state.inconclusive = true
+				matches = matches || filter == "inconclusive"
 			} else {
 				state.pending = true
+				matches = matches || filter == "pending"
 			}
 		case TaskTargetHoneypotStatusAvoided:
 			state.avoided = true
+			matches = matches || filter == "avoided"
 		case TaskTargetHoneypotStatusIsolated:
 			state.isolated = true
+			matches = matches || filter == "isolated"
 		case TaskTargetHoneypotStatusResolved:
 			state.resolved = true
+			matches = matches || filter == "resolved"
+		}
+		if matches {
+			matchingIDs = append(matchingIDs, id)
 		}
 		state.confirmed = state.confirmed || verified
 		endpoints[key] = state
 	}
 	if err := rows.Err(); err != nil {
-		return summary, nil, err
+		return summary, nil, nil, err
 	}
 	summary.Observed = len(endpoints)
 	for _, state := range endpoints {
 		if state.candidate && !state.suspicious {
 			summary.Candidates++
+			matchingIDs = append(matchingIDs, state.candidateIDs...)
 		}
 		if state.suspicious {
 			summary.Suspicious++
@@ -163,7 +198,7 @@ func (d *DB) TaskTargetHoneypotAudit(taskID int64) (TaskTargetHoneypotSummary, m
 			summary.Resolved++
 		}
 	}
-	return summary, reviews, nil
+	return summary, reviews, matchingIDs, nil
 }
 
 func (d *DB) taskTargetHoneypotReviewAudits(taskID int64) (map[int64]TaskTargetHoneypotReviewAudit, error) {

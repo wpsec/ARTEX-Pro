@@ -1750,7 +1750,23 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "蜜罐记录视图无效")
 		return
 	}
-	risks, total, allTotal, err := pg.ListTaskTargetHoneypotsViewPage(taskID, assetIDs, offset, size, view, search)
+	filter := r.URL.Query().Get("filter")
+	includeSummary := r.URL.Query().Get("include_summary") == "1"
+	var summary *db.TaskTargetHoneypotSummary
+	var reviews map[int64]db.TaskTargetHoneypotReviewAudit
+	var matchingIDs []int64
+	if includeSummary || filter != "" {
+		totals, audit, matches, err := pg.TaskTargetHoneypotAuditFiltered(taskID, filter)
+		if err != nil {
+			writeTaskTargetHoneypotError(w, err)
+			return
+		}
+		reviews, matchingIDs = audit, matches
+		if includeSummary {
+			summary = &totals
+		}
+	}
+	risks, total, allTotal, err := pg.ListTaskTargetHoneypotsFilteredPage(taskID, assetIDs, offset, size, view, search, matchingIDs)
 	if err != nil {
 		writeTaskTargetHoneypotError(w, err)
 		return
@@ -1771,16 +1787,8 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 	for _, asset := range assets {
 		assetLabels[asset.ID] = taskTargetHoneypotAssetLabel(asset)
 	}
-	var summary *db.TaskTargetHoneypotSummary
-	var reviews map[int64]db.TaskTargetHoneypotReviewAudit
 	var tokenUsage []db.TaskTargetHoneypotTokenUsage
-	if r.URL.Query().Get("include_summary") == "1" {
-		totals, audit, err := pg.TaskTargetHoneypotAudit(taskID)
-		if err != nil {
-			writeTaskTargetHoneypotError(w, err)
-			return
-		}
-		summary, reviews = &totals, audit
+	if includeSummary {
 		tokenUsage, err = pg.TaskTargetHoneypotTokenTotals(taskID)
 		if err != nil {
 			writeTaskTargetHoneypotError(w, err)
