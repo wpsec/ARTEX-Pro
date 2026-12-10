@@ -9,9 +9,59 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wpsec/ARTEX-local/llmrec"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/wpsec/ARTEX-local/llmrec"
 )
+
+func TestConnectionSendsOnlyTextRequests(t *testing.T) {
+	for _, mode := range []struct {
+		name   string
+		stream bool
+	}{
+		{name: "streaming", stream: true},
+		{name: "nonstreaming", stream: false},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Stream bool              `json:"stream"`
+					Tools  []json.RawMessage `json:"tools"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Errorf("decode provider request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if request.Stream != mode.stream || len(request.Tools) != 0 {
+					t.Errorf("expected a tool-free request with stream=%t, got stream=%t with %d tools", mode.stream, request.Stream, len(request.Tools))
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if request.Stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+			}))
+			defer srv.Close()
+
+			_, reply, err := TestConnection(context.Background(), Config{
+				Format: llm.FormatOpenAI, Model: "fixture-text", BaseURL: srv.URL, APIKey: t.Name(), Stream: mode.stream,
+			})
+			if err != nil || reply != "OK" {
+				t.Fatalf("connection test reply=%q err=%v, want OK", reply, err)
+			}
+		})
+	}
+}
 
 // End-to-end through a real norma provider: the Capture rides the context into
 // norma, survives its internal request building, and comes back holding the
