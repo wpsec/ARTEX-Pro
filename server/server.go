@@ -144,6 +144,7 @@ type Server struct {
 	// dedicated Runner endpoint. It is immutable after startup so a task's saved
 	// 蜜罐识别与规避策略不能在任务运行中切换执行边界。
 	workerCommandRunner agent.WorkerCommandRunner
+	taskRunners         atomic.Pointer[taskRunnerSnapshot]
 	// sandboxEgressPolicyToken authenticates only the separate egress gateway.
 	// It is neither a console credential nor available to task Runners.
 	sandboxEgressPolicyToken string
@@ -2092,8 +2093,8 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
-	if dto.Status == "paused" {
-		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && !isTerminalStatus(dto.Status) {
+		if dto.Status == "paused" {
 			released, metricErr := s.m.PG().TaskSandboxRunnerReleased(taskID)
 			if metricErr != nil {
 				log.Printf("[tasks] runner lifecycle task=%s: %v", t.ID, metricErr)
@@ -2101,6 +2102,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 				dto.RunnerReleased = released
 			}
 		}
+		dto.RunnerActive = !dto.RunnerReleased && s.taskRunnerActive(taskID, time.Now())
 	}
 	s.fillWindowDrainState(&dto, t)
 	if dto.Status == "paused" && dto.RunWindowStatus == "closed" {
@@ -3936,6 +3938,7 @@ func (s *Server) collectSandboxMetrics() {
 	if err := s.m.pg.UpsertTaskSandboxMetrics(inputs); err != nil {
 		log.Printf("[sandbox-metrics] 持久化隔离 Runner 指标失败: %v", err)
 	}
+	s.observeTaskRunners(metrics, time.Now())
 }
 
 // notifyPublicBaseURL 读推送回链用的外部地址。

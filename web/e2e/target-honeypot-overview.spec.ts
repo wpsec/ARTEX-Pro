@@ -3,20 +3,20 @@ import { expect, test } from "@playwright/test";
 import { authCookieName } from "../src/lib/auth-cookie";
 import { randomUUID } from "node:crypto";
 
-test("task overview archives isolation and false-positive actions with a recovery path", async ({
-  context,
-  page,
-  baseURL,
-}) => {
+test.beforeEach(async ({ context, baseURL }) => {
   if (!baseURL) throw new Error("Playwright baseURL is required");
 
   const token = randomUUID();
   await context.addCookies([{ name: authCookieName(new URL(baseURL).port), value: token, url: baseURL }]);
   await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
+});
 
+test("task overview archives isolation and false-positive actions with a recovery path", async ({ page }) => {
   const writes: string[] = [];
   const requestedViews: string[] = [];
-  const fillerRisks = Array.from({ length: 25 }, (_, index) => ({
+  const securityEventSizes: Array<string | null> = [];
+  const honeypotSizes: Array<string | null> = [];
+  const fillerRisks = Array.from({ length: 5 }, (_, index) => ({
     id: 300 + index,
     task_id: 42,
     asset_id: 100 + index,
@@ -69,21 +69,26 @@ test("task overview archives isolation and false-positive actions with a recover
     } else if (url.pathname === "/api/exploration/intents" || url.pathname === "/api/exploration/findings") {
       response = [];
     } else if (url.pathname === "/api/tasks/42/security-events") {
-      response = { events: [], page: 0, size: 25, total: 0 };
+      const size = url.searchParams.get("size");
+      securityEventSizes.push(size);
+      response = { events: [], page: 0, size: Number(size), total: 0 };
     } else if (url.pathname === "/api/tasks/42/target-honeypots" && request.method() === "GET") {
       const view = url.searchParams.get("view");
       requestedViews.push(view ?? "missing");
       const handled = risk.status === "isolated" || risk.status === "resolved";
       const pageIndex = Number(url.searchParams.get("page") ?? "0");
+      const requestedSize = url.searchParams.get("size");
+      honeypotSizes.push(requestedSize);
+      const size = Number(requestedSize ?? "25");
       let viewItems = [...fillerRisks, risk];
       if (view === "active" && handled) viewItems = fillerRisks;
       if (view === "handled") viewItems = handled ? [risk] : [];
       response = {
         enabled: true,
         honeypot_avoidance_enabled: true,
-        items: viewItems.slice(pageIndex * 25, (pageIndex + 1) * 25),
+        items: viewItems.slice(pageIndex * size, (pageIndex + 1) * size),
         page: pageIndex,
-        size: 25,
+        size,
         total: viewItems.length,
         total_all: fillerRisks.length + 1,
       };
@@ -123,6 +128,8 @@ test("task overview archives isolation and false-positive actions with a recover
   await page.goto("/function/tasks/detail?id=42");
   await page.getByRole("tab", { name: "总览" }).click();
   await expect(page.getByText("蜜罐识别与规避", { exact: false })).toBeVisible();
+  await expect(page.getByText("第 1/2 页，共 6 条")).toBeVisible();
+  await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeHidden();
   await page.getByRole("button", { name: "下一页", exact: true }).click();
   await expect(page.getByRole("link", { name: /合成服务:9443/ })).toBeVisible();
 
@@ -162,4 +169,43 @@ test("task overview archives isolation and false-positive actions with a recover
   expect(requestedViews).toContain("active");
   expect(requestedViews).toContain("handled");
   expect(requestedViews).not.toContain("missing");
+  expect(new Set(securityEventSizes)).toEqual(new Set(["5"]));
+  expect(new Set(honeypotSizes)).toEqual(new Set(["5"]));
+});
+
+test("task details only offer Stop and release while the task has a Runner", async ({ page }) => {
+  let runnerActive = false;
+  let runnerReleased = false;
+  const actions: string[] = [];
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/tasks/42/control") {
+      actions.push(route.request().postDataJSON().action);
+      runnerActive = false;
+      runnerReleased = true;
+    }
+    const task = {
+      id: "42",
+      name: "已暂停的合成任务",
+      status: "paused",
+      paused: true,
+      honeypot_avoidance_enabled: true,
+      runner_active: runnerActive,
+      runner_released: runnerReleased,
+    };
+    await route.fulfill({ json: ["/api/tasks/42", "/api/tasks/42/control"].includes(path) ? task : {} });
+  });
+
+  await page.goto("/function/tasks/detail?id=42");
+  await expect(page.getByRole("button", { name: "恢复", exact: true })).toBeVisible();
+  const stop = page.getByRole("button", { name: "停止并释放", exact: true });
+  await expect(stop).toBeHidden();
+
+  runnerActive = true;
+  await page.reload();
+  await expect(stop).toBeVisible();
+  await stop.click();
+  await expect(stop).toBeHidden();
+  await expect(page.getByText("执行环境已释放", { exact: true })).toBeVisible();
+  expect(actions).toEqual(["stop"]);
 });

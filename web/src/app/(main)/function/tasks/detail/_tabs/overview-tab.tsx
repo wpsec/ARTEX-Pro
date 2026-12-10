@@ -975,6 +975,8 @@ function ExpandableTaskText({ text }: { text: string }) {
   );
 }
 
+const TASK_SECURITY_PAGE_SIZE = 5;
+
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
   const [securityEvents, setSecurityEvents] = React.useState<TaskSecurityEvent[]>([]);
@@ -1034,6 +1036,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         if (resetPage && targetHoneypotsPage !== 0) setTargetHoneypotsPage(0);
         const response = await api.taskTargetHoneypots(taskId, {
           page,
+          size: TASK_SECURITY_PAGE_SIZE,
           search: targetHoneypotsSearch,
           handled,
         });
@@ -1268,6 +1271,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           api.findings(taskId),
           api.taskSecurityEvents(taskId, {
             page: securityEventsPage,
+            size: TASK_SECURITY_PAGE_SIZE,
             environmentOnly: true,
             search: securityEventsSearch,
           }).catch(() => null),
@@ -1379,12 +1383,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
         </CardContent>
       </Card>
-	  {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || securityEventsTotal > 0 || securityEventsSearch) && (
+      {((task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled) || securityEventsTotal > 0 || securityEventsSearch) && (
         <TaskSecurityEventsCard
           events={securityEvents}
           search={securityEventsSearch}
           page={securityEventsPage}
-          size={25}
+          size={TASK_SECURITY_PAGE_SIZE}
           total={securityEventsTotal}
           onPageChange={setSecurityEventsPage}
           onSearch={(search) => {
@@ -1402,7 +1406,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           search={targetHoneypotsSearch}
           enabled={task?.honeypot_avoidance_enabled ?? task?.anti_honeypot_enabled ?? false}
           page={targetHoneypotsPage}
-          size={25}
+          size={TASK_SECURITY_PAGE_SIZE}
           total={targetHoneypotsTotal}
           showHandled={targetHoneypotsHandled}
           onPageChange={setTargetHoneypotsPage}

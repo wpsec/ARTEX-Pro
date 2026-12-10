@@ -308,6 +308,7 @@ func WithRequiredToolChoice(ctx context.Context, name string) context.Context {
 // authentication failures, network errors, and server failures are excluded.
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+var tokenPlanQuotaExhausted = regexp.MustCompile(`\btoken[- ]plan quota (?:has been )?exhausted\b`)
 
 func IsQuotaExhaustedMessage(message string) bool {
 	message = strings.ToLower(message)
@@ -316,6 +317,12 @@ func IsQuotaExhaustedMessage(message string) bool {
 	if nonFailoverHTTPStatus.MatchString(message) {
 		return false
 	}
+	// Gateways can wrap an explicit billing or plan error in a generic 429
+	// rate-limit message. The explicit reason must take precedence.
+	if tokenPlanQuotaExhausted.MatchString(message) || strings.Contains(message, "insufficient_quota") ||
+		strings.Contains(message, "billing_hard_limit_reached") || strings.Contains(message, "billing_not_active") {
+		return true
+	}
 	// Provider APIs frequently describe an ordinary rate limit as "quota
 	// exceeded", especially Google-style responses containing a quota metric.
 	// These limits recover with time and must stay on the current provider.
@@ -323,23 +330,17 @@ func IsQuotaExhaustedMessage(message string) bool {
 		return false
 	}
 	markers := []string{
-		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
-		"exceeded your current quota", "billing_hard_limit_reached",
-		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
-		"insufficient balance", "balance is too low", "payment required", "status 402",
-		"余额不足", "额度不足", "额度已用尽", "欠费",
+		"quota_exceeded", "quota exceeded", "quota exhausted", "exceeded your current quota",
+		"billing hard limit", "credit balance", "insufficient credit", "insufficient balance",
+		"balance is too low", "payment required", "status 402", "余额不足", "额度不足", "额度已用尽", "欠费",
+		"resource_exhausted", // Also used for ordinary rate limiting, which is excluded above.
 	}
 	for _, marker := range markers {
 		if strings.Contains(message, marker) {
 			return true
 		}
 	}
-	// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
-	// request-rate limiting. Preserve it as an explicit exhaustion signal only
-	// when the same error does not identify a transient rate limit.
-	return strings.Contains(message, "resource_exhausted") &&
-		!strings.Contains(message, "rate limit") &&
-		!strings.Contains(message, "too many requests")
+	return false
 }
 
 // quotaAwareTransport preserves Norma's normal retry behavior except for a 429

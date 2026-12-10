@@ -28,6 +28,7 @@ export interface Task {
   last_activity_unix?: number; // unix seconds of the last activity (0/undef if none)
   paused?: boolean;
   queued?: boolean;
+  runner_active?: boolean;
   runner_released?: boolean;
   run_window?: TaskRunWindow;
   run_window_revision?: number;

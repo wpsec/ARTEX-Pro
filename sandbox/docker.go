@@ -722,9 +722,13 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 		}
 	}
 	s.mu.Unlock()
+	missing := make(map[int64]string)
 	for _, target := range targets {
 		output, err := s.command.Run(ctx, "docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}|{{.MemUsage}}", target.containerID)
 		if err != nil {
+			if dockerContainerNotFound(output, err) {
+				missing[target.taskID] = target.containerID
+			}
 			continue
 		}
 		cpu, memory, ok := parseDockerStats(string(output))
@@ -750,6 +754,9 @@ func (s *DockerSupervisor) SandboxMetrics(ctx context.Context) (runner.SandboxMe
 			continue
 		}
 		metric := entry.metric
+		if metric.DestroyedAt == nil && missing[metric.TaskID] != "" && missing[metric.TaskID] == entry.containerID {
+			continue
+		}
 		end := now
 		if metric.DestroyedAt != nil {
 			end = *metric.DestroyedAt

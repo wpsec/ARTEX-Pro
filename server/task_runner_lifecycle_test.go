@@ -4,10 +4,34 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/runner"
 )
+
+func TestTaskRunnerActiveUsesLatestSupervisorSnapshot(t *testing.T) {
+	t.Parallel()
+	s := &Server{}
+	now := time.Now()
+	if s.taskRunnerActive(29, now) {
+		t.Fatal("Supervisor 未返回快照时无法确认 Runner 存在")
+	}
+	s.observeTaskRunners(runner.SandboxMetrics{Tasks: []runner.SandboxTaskMetric{
+		{TaskID: 29},
+		{TaskID: 30, DestroyedAt: &now},
+	}}, now)
+	if !s.taskRunnerActive(29, now) || s.taskRunnerActive(30, now) || s.taskRunnerActive(31, now) {
+		t.Fatal("只有 Supervisor 仍在管理的任务 Runner 可以释放")
+	}
+	if s.taskRunnerActive(29, now.Add(3*sandboxMetricsPollInterval)) {
+		t.Fatal("过期快照无法确认 Runner 仍然存在")
+	}
+	s.observeTaskRunners(runner.SandboxMetrics{}, now.Add(time.Second))
+	if s.taskRunnerActive(29, now.Add(time.Second)) {
+		t.Fatal("Supervisor 返回空快照后应移除旧 Runner 状态")
+	}
+}
 
 type taskRunnerLifecycleFake struct {
 	agent.DirectWorkerCommandRunner

@@ -22,6 +22,9 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 	t.Parallel()
 	positive := []string{
 		`{"error":{"code":"insufficient_quota"}}`,
+		`status 429: rate limit error: Token Plan quota exhausted`,
+		`status 429: Too many requests: Token-Plan quota has been exhausted`,
+		`status 429: rate limit error: insufficient_quota`,
 		`RESOURCE_EXHAUSTED`,
 		`You exceeded your current quota, please check your plan and billing details.`,
 		`billing_not_active`,
@@ -36,6 +39,7 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 
 	negative := []string{
 		`status 429: rate limit exceeded`,
+		`status 429: Token Plan tokens per minute quota exceeded`,
 		`RESOURCE_EXHAUSTED: rate limit exceeded`,
 		`too many requests per minute`,
 		`quota exceeded for quota metric GenerateRequestsPerMinutePerProjectPerBaseModel`,
@@ -65,6 +69,7 @@ func TestQuotaAwareTransportOnlyNormalizesExplicitQuota429(t *testing.T) {
 		wantStatus int
 	}{
 		{name: "quota", status: http.StatusTooManyRequests, body: `{"code":"insufficient_quota"}`, wantStatus: http.StatusPaymentRequired},
+		{name: "token plan quota", status: http.StatusTooManyRequests, body: `{"message":"Too many requests: Token-Plan quota has been exhausted"}`, wantStatus: http.StatusPaymentRequired},
 		{name: "ordinary rate limit", status: http.StatusTooManyRequests, body: `{"message":"rate limit exceeded"}`, wantStatus: http.StatusTooManyRequests},
 		{name: "server error", status: http.StatusInternalServerError, body: `insufficient_quota`, wantStatus: http.StatusInternalServerError},
 	}

@@ -499,13 +499,25 @@ func TestTaskLLMTimeoutRetriesOnlyTheRequest(t *testing.T) {
 }
 
 func TestTaskLLMQuotaWithoutTaskChainStillPauses(t *testing.T) {
-	err := &taskLLMError{taskID: "7", pauseKind: "quota_exhausted", cause: errors.New("billing credits exhausted")}
-	if retryableWorkerModelError(harness.ReasonModelError, err) {
-		t.Fatal("额度耗尽不应继续重放整条意图")
-	}
-	kind, ok := taskLLMPauseKind(err)
-	if !ok || kind != "quota_exhausted" {
-		t.Fatalf("全局或绑定 LLM 的额度耗尽应暂停，得到 %q,%v", kind, ok)
+	t.Parallel()
+	providerErr := errors.New("status 429: Too many requests: Token-Plan quota has been exhausted")
+	for _, streaming := range []bool{false, true} {
+		provider := &scriptedLLMProvider{err: providerErr}
+		hooks := taskLLMStreamHooks{current: func() (taskLLMSelection, error) {
+			return taskLLMSelection{provider: provider}, nil
+		}}
+		var err error
+		if streaming {
+			_, err = collectTaskLLMStream(streamTaskLLM(t.Context(), "7", llm.CompletionRequest{}, hooks))
+		} else {
+			_, _, _, err = completeTaskLLM(t.Context(), "7", llm.CompletionRequest{}, hooks)
+		}
+		if kind, ok := taskLLMPauseKind(err); !ok || kind != "quota_exhausted" {
+			t.Fatalf("streaming=%v：额度耗尽暂停分类=%q,%v，err=%v", streaming, kind, ok, err)
+		}
+		if provider.calls != 1 || retryableWorkerModelError(harness.ReasonModelError, err) {
+			t.Fatalf("streaming=%v：额度耗尽应终止重试，provider calls=%d", streaming, provider.calls)
+		}
 	}
 }
 

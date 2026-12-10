@@ -1081,6 +1081,28 @@ func TestDockerSupervisorIgnoresStatsFromReplacedRunner(t *testing.T) {
 	}
 }
 
+func TestDockerSupervisorMetricsExcludeMissingRunner(t *testing.T) {
+	t.Parallel()
+	fake := &fakeCommandRunner{run: func(_ string, _ ...string) ([]byte, error) {
+		return []byte("Error response from daemon: No such container"), errors.New("exit status 1")
+	}}
+	supervisor, err := newTestDockerSupervisor(t, testConfig(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.metrics[42] = &sandboxTaskMetric{
+		metric:      runner.SandboxTaskMetric{TaskID: 42, CreatedAt: time.Now()},
+		containerID: "old-runner-id",
+	}
+	metrics, err := supervisor.SandboxMetrics(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.ActiveRunners != 0 || len(metrics.Tasks) != 0 {
+		t.Fatalf("已不存在的 Runner 仍出现在 Supervisor 快照中：%+v", metrics)
+	}
+}
+
 func TestDockerSupervisorPrunesOnlyOldDestroyedMetrics(t *testing.T) {
 	supervisor, err := newTestDockerSupervisor(t, testConfig(), &fakeCommandRunner{})
 	if err != nil {

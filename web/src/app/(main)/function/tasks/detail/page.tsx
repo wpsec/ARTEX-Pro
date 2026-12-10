@@ -329,13 +329,15 @@ function TaskDetailInner() {
   }
 
   async function stopTask() {
-    if (!task || terminal || stopping) return;
+    if (task?.id !== id || !task.runner_active || terminal || stopping) return;
     setStopping(true);
     try {
       const result = await api.controlTask(id, "stop");
       setPaused(true);
       setTask((current) =>
-        current?.id === id ? { ...current, paused: true, runner_released: result.runner_released } : current,
+        current?.id === id
+          ? { ...current, paused: true, runner_active: false, runner_released: result.runner_released }
+          : current,
       );
       taskLoadInFlight.current = null;
       load();
@@ -468,7 +470,7 @@ function TaskDetailInner() {
             {controlIcon}
             {controlLabel}
           </Button>
-          {!terminal && !(paused && task.runner_released) && (
+          {!terminal && task.id === id && task.runner_active && (
             <Button
               size="sm"
               variant="destructive"

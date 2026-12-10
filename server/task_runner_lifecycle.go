@@ -5,9 +5,34 @@ import (
 	"time"
 
 	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/runner"
 )
 
 const taskRunnerCloseTimeout = 5 * time.Second
+
+type taskRunnerSnapshot struct {
+	observedAt time.Time
+	active     map[int64]struct{}
+}
+
+func (s *Server) observeTaskRunners(metrics runner.SandboxMetrics, observedAt time.Time) {
+	active := make(map[int64]struct{}, len(metrics.Tasks))
+	for _, metric := range metrics.Tasks {
+		if metric.DestroyedAt == nil {
+			active[metric.TaskID] = struct{}{}
+		}
+	}
+	s.taskRunners.Store(&taskRunnerSnapshot{observedAt: observedAt, active: active})
+}
+
+func (s *Server) taskRunnerActive(taskID int64, now time.Time) bool {
+	snapshot := s.taskRunners.Load()
+	if snapshot == nil || now.Sub(snapshot.observedAt) > 2*sandboxMetricsPollInterval {
+		return false
+	}
+	_, ok := snapshot.active[taskID]
+	return ok
+}
 
 // closeTaskRunner releases a task-owned Runner synchronously so an operator can
 // retry a failed explicit stop instead of assuming the execution boundary ended.
