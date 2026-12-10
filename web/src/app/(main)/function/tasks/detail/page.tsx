@@ -257,7 +257,7 @@ function TaskDetailInner() {
     if (taskLoadInFlight.current?.id === id) return;
     const request = { id };
     taskLoadInFlight.current = request;
-    Promise.all([api.task(id), api.stats(id).catch(() => null)])
+    return Promise.all([api.task(id), api.stats(id).catch(() => null)])
       .then(([task, s]) => {
         if (taskLoadInFlight.current !== request) return;
         const base = { ...task };
@@ -284,7 +284,7 @@ function TaskDetailInner() {
       });
   }, [id]);
   React.useEffect(() => {
-    load();
+    void load();
     const timer = setInterval(load, 5000);
     return () => clearInterval(timer);
   }, [load]);
@@ -309,7 +309,7 @@ function TaskDetailInner() {
     setPaused(updated.paused ?? false);
     // An earlier poll may still carry the old window revision.
     taskLoadInFlight.current = null;
-    load();
+    void load();
   }
 
   async function togglePause() {
@@ -317,17 +317,18 @@ function TaskDetailInner() {
     const next = !paused;
     setControlling(true);
     try {
-      const result = await api.controlTask(id, next ? "pause" : "resume");
+      await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
-      setTask((current) =>
-        current?.id === id ? { ...current, runner_released: next && !!result.runner_released } : current,
-      );
-      toast.success(next ? (result.runner_released ? "已暂停探索，执行环境已释放" : "已暂停探索") : "已恢复探索");
+      if (!next) {
+        setTask((current) => (current?.id === id ? { ...current, runner_released: false } : current));
+      }
+      toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
-      toast.error("操作失败：" + (e as Error).message);
+      toast.error(`操作失败：${(e as Error).message}`);
     } finally {
+      // A failed control request can still leave a newer persisted task state.
       taskLoadInFlight.current = null;
-      load();
+      await load();
       setControlling(false);
     }
   }
@@ -344,12 +345,12 @@ function TaskDetailInner() {
           : current,
       );
       taskLoadInFlight.current = null;
-      load();
+      void load();
       toast.success(result.runner_released ? "任务已停止，执行环境已释放" : "任务已停止");
     } catch (e) {
       toast.error(`停止并释放执行环境失败：${(e as Error).message}`);
       taskLoadInFlight.current = null;
-      load();
+      void load();
     } finally {
       setStopping(false);
     }

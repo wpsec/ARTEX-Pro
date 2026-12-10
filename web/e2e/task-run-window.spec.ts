@@ -155,3 +155,55 @@ test("a chat proposal saves one pause time and resumes without another confirmat
     { path: "/api/tasks/42/run-window", payload: { revision: 2, window: { ...editedWindow, end: "08:00" } } },
   ]);
 });
+
+for (const action of ["pause", "resume"] as const) {
+  test(`task detail refreshes the persisted state after a failed ${action}`, async ({ page }) => {
+    const startsPaused = action === "resume";
+    let currentTask = { ...task, status: startsPaused ? "paused" : "running", paused: startsPaused, runner_released: false };
+    const refresh = Promise.withResolvers<void>();
+    const releaseRefresh = Promise.withResolvers<void>();
+
+    await page.route("**/api/**", async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/tasks/42/control" && request.method() === "POST") {
+        expect(request.postDataJSON()).toEqual({ action });
+        currentTask = {
+          ...currentTask,
+          status: startsPaused ? "stopped" : "paused",
+          paused: !startsPaused,
+          runner_released: true,
+        };
+        await route.fulfill({ status: 500, json: { error: "合成状态更新故障" } });
+        return;
+      }
+      if (path === "/api/tasks/42") {
+        if (currentTask.runner_released) {
+          refresh.resolve();
+          await releaseRefresh.promise;
+        }
+        await route.fulfill({ json: currentTask });
+        return;
+      }
+      let response = {};
+      if (path === "/api/conversations") response = { conversations: [] };
+      if (path === "/api/llm/profiles") response = { profiles: [] };
+      await route.fulfill({ json: response });
+    });
+
+    await page.goto("/function/tasks/detail?id=42");
+    const control = page.getByRole("button", { name: startsPaused ? /^(Loading )?恢复$/ : /^(Loading )?暂停$/ });
+    await control.click();
+    if (!startsPaused) await page.getByRole("button", { name: "确认暂停" }).click();
+    try {
+      await refresh.promise;
+      await expect(control).toBeDisabled();
+    } finally {
+      releaseRefresh.resolve();
+    }
+    await expect(page.getByText("执行环境已释放", { exact: true })).toBeVisible();
+    const nextControl = page.getByRole("button", { name: startsPaused ? "已结束" : "恢复", exact: true });
+    if (startsPaused) await expect(nextControl).toBeDisabled();
+    else await expect(nextControl).toBeEnabled();
+  });
+}
