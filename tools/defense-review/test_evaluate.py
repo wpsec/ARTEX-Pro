@@ -3,7 +3,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from evaluate import EVIDENCED_OUTCOME_FIELDS, MISSING, OUTCOME_FIELDS, compare, evaluate, load_cases, review_gap
+from evaluate import (
+    EVIDENCED_OUTCOME_FIELDS, MISSING, OUTCOME_FIELDS, compare, evaluate, load_cases, review_gap,
+    validate_separate_development_labels,
+)
 
 
 def label(key, truth, group="group_a", split="development", source="operator_verified"):
@@ -45,6 +48,17 @@ class EvaluateTest(unittest.TestCase):
         labels = {"a": label("a", "honeypot"), "b": label("b", "normal", split="holdout")}
         with self.assertRaisesRegex(ValueError, "同时进入"):
             evaluate(labels, {}, "holdout")
+
+    def test_checks_separate_development_labels_for_group_and_endpoint_overlap(self):
+        development = {"a": label("a", "honeypot")}
+        with self.assertRaisesRegex(ValueError, "同时进入"):
+            validate_separate_development_labels(development, {"b": label("b", "normal", split="holdout")})
+        with self.assertRaisesRegex(ValueError, "重复端点编号"):
+            validate_separate_development_labels(development, {"a": label("a", "normal", "group_b", "holdout")})
+        labels = {**development, "b": label("b", "normal", "group_b", "holdout")}
+        validate_separate_development_labels(development, labels)
+        with self.assertRaisesRegex(ValueError, "只能包含开发记录"):
+            validate_separate_development_labels(labels, labels)
 
     def test_comparison_tracks_stage_changes_over_the_same_cases(self):
         labels = {"a": label("a", "honeypot"), "b": label("b", "normal")}

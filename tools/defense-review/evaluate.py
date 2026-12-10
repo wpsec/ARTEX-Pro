@@ -108,6 +108,15 @@ def validate(labels, outcomes):
             raise ValueError(f"{key} 的复核证据引用格式非法或重复")
 
 
+def validate_separate_development_labels(development, labels):
+    if not development or any(row["split"] != "development" for row in development.values()):
+        raise ValueError("单独提供的开发集必须包含开发记录，且只能包含开发记录")
+    holdout = {key: row for key, row in labels.items() if row["split"] == "holdout"}
+    if development.keys() & holdout.keys():
+        raise ValueError("开发集和留出集含重复端点编号")
+    validate({**development, **holdout}, {})
+
+
 def stage(row, missing=False):
     if missing:
         return "missing_outcome"
@@ -320,16 +329,25 @@ def main():
     parser.add_argument("labels", type=Path)
     parser.add_argument("outcomes", type=Path)
     parser.add_argument("--split", choices=SPLITS, default="holdout")
+    parser.add_argument("--development-labels", type=Path, help="与另存的开发集核对来源组和端点编号")
     parser.add_argument("--baseline-outcomes", type=Path, help="用相同的标签和分组比较上一版结果")
     parser.add_argument("--require-offline-thresholds", action="store_true")
     parser.add_argument("--require-confirmation-thresholds", action="store_true", help="要求达到带证据引用的确认召回门槛")
     args = parser.parse_args()
+    if args.development_labels and args.split != "holdout":
+        parser.error("--development-labels 仅用于留出集评测")
     try:
+        label_schemas = {1: LABEL_FIELDS}
         outcome_schemas = {1: OUTCOME_FIELDS, 2: EVIDENCED_OUTCOME_FIELDS}
-        labels, labels_hash = load_cases(args.labels, {1: LABEL_FIELDS})
+        labels, labels_hash = load_cases(args.labels, label_schemas)
         outcomes, outcomes_hash = load_cases(args.outcomes, outcome_schemas)
+        input_hashes = {"labels": labels_hash, "outcomes": outcomes_hash}
+        if args.development_labels:
+            development, development_hash = load_cases(args.development_labels, label_schemas)
+            validate_separate_development_labels(development, labels)
+            input_hashes["development_labels"] = development_hash
         report = evaluate(labels, outcomes, args.split)
-        report["inputs_sha256"] = {"labels": labels_hash, "outcomes": outcomes_hash}
+        report["inputs_sha256"] = input_hashes
         if args.baseline_outcomes:
             baseline, baseline_hash = load_cases(args.baseline_outcomes, outcome_schemas)
             report["inputs_sha256"]["baseline_outcomes"] = baseline_hash
