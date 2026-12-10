@@ -4,8 +4,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from evaluate import (
-    EVIDENCED_OUTCOME_FIELDS, MISSING, OUTCOME_FIELDS, compare, evaluate, load_cases, review_gap,
-    validate_separate_development_labels,
+    EVIDENCED_OUTCOME_FIELDS, LABEL_FIELDS, MISSING, OUTCOME_FIELDS, REVIEW_TRACE_FIELDS,
+    attach_review_trace, compare, evaluate, load_cases, review_gap, validate_separate_development_labels,
 )
 
 
@@ -232,6 +232,36 @@ class EvaluateTest(unittest.TestCase):
                 outcomes = {"a": outcome("a", observed=True, review_evidence_refs=refs)}
                 with self.assertRaisesRegex(ValueError, "复核证据引用"):
                     evaluate(labels, outcomes, "development")
+
+    def test_task11_review_trace_joins_frozen_outcomes_without_changing_scores(self):
+        directory = Path(__file__).with_name("fixtures")
+        labels, _ = load_cases(directory / "task11-labels.json", {1: LABEL_FIELDS})
+        outcomes, digest = load_cases(directory / "task11-outcomes.json", {1: OUTCOME_FIELDS})
+        trace_path = directory / "task11-review-trace.json"
+        trace, _ = load_cases(trace_path, {2: REVIEW_TRACE_FIELDS}, bound_outcomes_sha256=digest)
+        report = evaluate(labels, outcomes, "development")
+        attach_review_trace(report, trace, outcomes)
+        self.assertEqual(report["review_trace_summary"], {
+            "traced_endpoints": 66,
+            "completed_with_facts_without_review_call": 47,
+            "subsequent_planner_result": 47,
+            "subsequent_review_activity": 46,
+        })
+        self.assertEqual(report["honeypot_confirmation_recall"], {"count": 0, "total": 66, "rate": 0.0})
+        self.assertEqual(sum("review_trace" in row for row in report["cases_detail"]), 66)
+        with self.assertRaisesRegex(ValueError, "结果快照摘要不匹配"):
+            load_cases(trace_path, {2: REVIEW_TRACE_FIELDS}, bound_outcomes_sha256="0" * 64)
+
+    def test_review_trace_rejects_more_paired_results_than_calls(self):
+        outcomes = {"a": outcome("a", observed=True)}
+        report = evaluate({"a": label("a", "honeypot")}, outcomes, "development")
+        trace = {"a": {
+            "id": "a", "verification_attempts": 1, "latest_verification_state": "done",
+            "latest_verification_facts": 1, "review_calls": 0, "paired_review_results": 1,
+            "later_planner_result": True, "later_review_tool_use": False,
+        }}
+        with self.assertRaisesRegex(ValueError, "复核追踪计数或状态不一致"):
+            attach_review_trace(report, trace, outcomes)
 
 
 if __name__ == "__main__":

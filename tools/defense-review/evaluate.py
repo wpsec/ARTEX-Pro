@@ -34,6 +34,9 @@ COMPARISON_METRICS = (
 LABEL_FIELDS = {"id", "group", "split", "truth", "truth_source"}
 OUTCOME_FIELDS = {"id", "observed", "decision", "review", "action", "action_evidence"}
 EVIDENCED_OUTCOME_FIELDS = OUTCOME_FIELDS | {"review_evidence_refs"}
+REVIEW_TRACE_COUNTS = ("verification_attempts", "latest_verification_facts", "review_calls", "paired_review_results")
+REVIEW_TRACE_TIMELINE = ("later_planner_result", "later_review_tool_use")
+REVIEW_TRACE_FIELDS = {"id", "latest_verification_state", *REVIEW_TRACE_COUNTS, *REVIEW_TRACE_TIMELINE}
 MISSING = {
     "observed": False,
     "decision": "unmarked",
@@ -53,17 +56,22 @@ def unique_fields(pairs):
     return result
 
 
-def load_cases(path, schemas):
+def load_cases(path, schemas, *, bound_outcomes_sha256=None):
     data = path.read_bytes()
     doc = json.loads(data, object_pairs_hook=unique_fields)
+    document_fields = {"schema_version", "cases"}
+    if bound_outcomes_sha256 is not None:
+        document_fields.add("outcomes_sha256")
     if (
         not isinstance(doc, dict)
-        or set(doc) != {"schema_version", "cases"}
+        or set(doc) != document_fields
         or type(doc["schema_version"]) is not int
         or doc["schema_version"] not in schemas
         or not isinstance(doc["cases"], list)
     ):
         raise ValueError(f"{path.name} 必须提供支持的 schema_version（{', '.join(map(str, schemas))}）和 cases 数组")
+    if bound_outcomes_sha256 is not None and doc["outcomes_sha256"] != bound_outcomes_sha256:
+        raise ValueError(f"{path.name} 与结果快照摘要不匹配")
     fields = schemas[doc["schema_version"]]
     cases = {}
     for line, row in enumerate(doc["cases"], 1):
@@ -300,6 +308,40 @@ def compare_metrics(baseline, current):
     return metrics
 
 
+def attach_review_trace(report, trace, outcomes):
+    for key, row in trace.items():
+        state = row["latest_verification_state"]
+        if key not in outcomes:
+            raise ValueError(f"{key} 的复核追踪没有对应结果")
+        if (
+            any(type(row[field]) is not int or row[field] < 0 for field in REVIEW_TRACE_COUNTS)
+            or any(type(row[field]) is not bool for field in REVIEW_TRACE_TIMELINE)
+            or (state is not None and (not isinstance(state, str) or not IDENTIFIER.fullmatch(state)))
+            or row["paired_review_results"] > row["review_calls"]
+            or (state is None) != (row["verification_attempts"] == 0)
+            or (state is None and row["latest_verification_facts"] != 0)
+        ):
+            raise ValueError(f"{key} 的复核追踪计数或状态不一致")
+
+    summary = {
+        "traced_endpoints": 0,
+        "completed_with_facts_without_review_call": 0,
+        "subsequent_planner_result": 0,
+        "subsequent_review_activity": 0,
+    }
+    for detail in report["cases_detail"]:
+        row = trace.get(detail["id"])
+        if row is None:
+            continue
+        detail["review_trace"] = {key: value for key, value in row.items() if key != "id"}
+        summary["traced_endpoints"] += 1
+        if row["latest_verification_state"] == "done" and row["latest_verification_facts"] and not row["review_calls"]:
+            summary["completed_with_facts_without_review_call"] += 1
+            summary["subsequent_planner_result"] += row["later_planner_result"]
+            summary["subsequent_review_activity"] += row["later_review_tool_use"]
+    report["review_trace_summary"] = summary
+
+
 def compare(baseline, current):
     prior = {row["id"]: row for row in baseline["cases_detail"]}
 
@@ -330,6 +372,7 @@ def main():
     parser.add_argument("outcomes", type=Path)
     parser.add_argument("--split", choices=SPLITS, default="holdout")
     parser.add_argument("--development-labels", type=Path, help="与另存的开发集核对来源组和端点编号")
+    parser.add_argument("--review-trace", type=Path, help="附上与结果快照绑定的匿名复核追踪")
     parser.add_argument("--baseline-outcomes", type=Path, help="用相同的标签和分组比较上一版结果")
     parser.add_argument("--require-offline-thresholds", action="store_true")
     parser.add_argument("--require-confirmation-thresholds", action="store_true", help="要求达到带证据引用的确认召回门槛")
@@ -348,6 +391,10 @@ def main():
             input_hashes["development_labels"] = development_hash
         report = evaluate(labels, outcomes, args.split)
         report["inputs_sha256"] = input_hashes
+        if args.review_trace:
+            trace, trace_hash = load_cases(args.review_trace, {2: REVIEW_TRACE_FIELDS}, bound_outcomes_sha256=outcomes_hash)
+            attach_review_trace(report, trace, outcomes)
+            report["inputs_sha256"]["review_trace"] = trace_hash
         if args.baseline_outcomes:
             baseline, baseline_hash = load_cases(args.baseline_outcomes, outcome_schemas)
             report["inputs_sha256"]["baseline_outcomes"] = baseline_hash
