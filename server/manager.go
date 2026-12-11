@@ -59,6 +59,7 @@ type Task struct {
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
+	TokenLimit           int64                  `json:"token_limit"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
 	AntiHoneypotEnabled  bool                   `json:"anti_honeypot_enabled"`  // 兼容字段：蜜罐识别与规避策略快照(创建时定)
@@ -918,7 +919,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		LLMFailoverState: pt.LLMFailoverState, LLMFailoverReason: pt.LLMFailoverReason,
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
-		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
+		TimeoutSeconds: pt.TimeoutSeconds, TokenLimit: pt.TokenLimit, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled, AntiHoneypotEnabled: pt.AntiHoneypotEnabled,
 		runWindow:  newTaskRunWindowState(pt.RunWindow, pt.RunWindowRevision),
 		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
@@ -1369,6 +1370,32 @@ func (m *Manager) ApplyTaskLLMPause(ctx context.Context, id, errorKind string) (
 		return false, err
 	}
 	mode, changed, err := m.pg.PauseTaskForLLM(ctx, n, errorKind)
+	if err != nil || !changed {
+		return changed, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Paused = true
+			state.Queued = false
+			state.QueuedAt = 0
+			state.QueueMode = mode
+		})
+	}
+	m.mu.Unlock()
+	return true, nil
+}
+
+// ApplyTaskTokenLimitPause persists a token-budget pause and mirrors the
+// committed lifecycle transition onto the in-memory task handle.
+func (m *Manager) ApplyTaskTokenLimitPause(ctx context.Context, id string, used, limit int64, errorKind string) (bool, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	mode, changed, err := m.pg.PauseTaskForTokenLimit(ctx, n, used, limit, errorKind)
 	if err != nil || !changed {
 		return changed, err
 	}

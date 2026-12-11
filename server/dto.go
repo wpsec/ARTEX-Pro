@@ -50,6 +50,7 @@ type TaskDTO struct {
 	RunnerActive        bool               `json:"runner_active,omitempty"`
 	RunnerReleased      bool               `json:"runner_released,omitempty"`
 	Tokens              TokenTotalDTO      `json:"tokens"` // whole-task token consumption
+	TokenLimit          int64              `json:"token_limit"`
 	GoalsTotal          int                `json:"goals_total"`
 	GoalsMet            int                `json:"goals_met"`
 	InFlight            int                `json:"in_flight"`                // 运行中 Worker 数（state=running 的意图）
@@ -159,6 +160,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:       sourceIDs,
 		CompanyIDs:          lifecycle.CompanyIDs,
 		CoverageEnabled:     t.CoverageEnabled,
+		TokenLimit:          t.TokenLimit,
 		HoneypotAvoidance:   t.AntiHoneypotEnabled,
 		AntiHoneypotEnabled: t.AntiHoneypotEnabled,
 		RunWindow:           window.policy,

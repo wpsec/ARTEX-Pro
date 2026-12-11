@@ -33,7 +33,7 @@ func TestDeliveryReportReadableLayoutAndLegacyCompatibility(t *testing.T) {
 		{"Burp packet is not reported as sent", strings.Replace(report, "请求包本身不代表已发送或验证。", "已在 Burp Repeater 中发送并验证该请求。", 1), false},
 		{"missing execution tool is allowed", report, true},
 		{"internal jargon is reviewed as content", strings.Replace(report, "数据敏感性未验证", "W07 数据敏感性未验证", 1), true},
-		{"non-http burp note", strings.Replace(report, "以下请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已发送或验证。\n\n步骤 1：读取其他账号记录\n\n目标地址：https://report-fixture.example.test/records/fixture\n\n```http\nGET /records/fixture HTTP/1.1\nHost: report-fixture.example.test\n```", "Burp 不适用：本地命令验证。", 1), true},
+		{"non-http requires a Python PoC", strings.Replace(report, "以下请求包供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已发送或验证。\n\n步骤 1：读取其他账号记录\n\n目标地址：https://report-fixture.example.test/records/fixture\n\n```http\nGET /records/fixture HTTP/1.1\nHost: report-fixture.example.test\n```", "Burp 不适用：本地命令验证。\n\n### PoC 脚本（Python）\n\n```python\nfrom pathlib import Path\n\nprint(Path('/tmp/report-eval/backups/customer-notes.txt').read_text(encoding='utf-8'))\n```", 1), true},
 		{"hidden tree cannot satisfy format", strings.Replace(report, "~~~text\n已登录用户", "<!--\n~~~text\n已登录用户", 1) + "\n-->", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

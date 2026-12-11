@@ -713,7 +713,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.WrapWithUsageObserver(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
 	s.cfgMu.Lock()
@@ -854,7 +854,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	// Wrap with recorder, tagged with this profile's name.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.WrapWithUsageObserver(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
 	s.provCacheMu.Lock()
@@ -1801,6 +1801,7 @@ type createTaskReq struct {
 	SourceTaskIDs            []string `json:"source_task_ids,omitempty"`            // 仅直接、只读继承的来源任务
 	CompanyIDs               []int64  `json:"company_ids,omitempty"`                // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
 	TimeoutSeconds           int      `json:"timeout_seconds"`                      // 任务级超时(秒);0/省略=不限时
+	TokenLimit               int64    `json:"token_limit"`                          // 任务 Token 上限;0/省略=不限
 	PlanHeartbeatSeconds     int      `json:"plan_heartbeat_seconds"`               // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
 	SeedFirstIntent          *bool    `json:"seed_first_intent,omitempty"`          // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled          *bool    `json:"coverage_enabled,omitempty"`           // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
@@ -1890,6 +1891,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
+	if req.TokenLimit < 0 {
+		writeErr(w, http.StatusBadRequest, "Token 上限不能为负数")
+		return
+	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
 		writeErr(w, 400, fmt.Sprintf("关联任务最多选择 %d 个", db.MaxTaskSourceCount))
 		return
@@ -1923,7 +1928,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	t, err := s.createTaskWithOptions(r.Context(), req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
-		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
+		TimeoutSeconds: req.TimeoutSeconds, TokenLimit: req.TokenLimit, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled:                  req.CoverageEnabled,
 		AntiHoneypotEnabledOverride:      req.HoneypotAvoidanceEnabled,
 		InterceptRules:                   interceptRules,

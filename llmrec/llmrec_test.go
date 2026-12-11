@@ -6,10 +6,10 @@ import (
 	"os"
 	"testing"
 
-	"github.com/wpsec/ARTEX-local/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/google/uuid"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 type completeProvider struct{}
@@ -121,5 +121,49 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 		if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
 			t.Fatalf("early=%v: count=%d usage=%d/%d worker=%q status=%q", early, count, input, output, worker, status)
 		}
+	}
+}
+
+func TestUsageObserverRunsAfterTaskUsageIsPersisted(t *testing.T) {
+	dsn := os.Getenv("ARTEX_PG_DSN")
+	if dsn == "" {
+		t.Skip("requires isolated ARTEX_PG_DSN")
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close()
+	if err := pg.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+
+	taskID := "usage-observer-" + uuid.NewString()
+	profile := "usage-observer-" + uuid.NewString()
+	t.Cleanup(func() {
+		if _, err := pg.Exec(`DELETE FROM llm_usage WHERE profile_name=$1`, profile); err != nil {
+			t.Errorf("delete observer usage row: %v", err)
+		}
+	})
+
+	observed := false
+	recorder := WrapWithUsageObserver(completeProvider{}, pg, "fixture", profile, "", "", func() bool { return false }, func(id string, recordErr error) {
+		observed = true
+		if id != taskID || recordErr != nil {
+			t.Errorf("observer received task=%q err=%v", id, recordErr)
+			return
+		}
+		total, err := pg.TaskLLMTokenTotal(id)
+		if err != nil {
+			t.Errorf("read usage from observer: %v", err)
+		} else if total != 10 {
+			t.Errorf("observer ran before usage was persisted: total=%d want 10", total)
+		}
+	})
+	if _, _, _, err := recorder.Complete(WithTaskID(context.Background(), taskID), llm.CompletionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if !observed {
+		t.Fatal("usage observer was not called")
 	}
 }

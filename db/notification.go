@@ -328,6 +328,53 @@ func (d *DB) PauseTaskForLLM(ctx context.Context, taskID int64, errorKind string
 	return queueMode, true, nil
 }
 
+// PauseTaskForTokenLimit atomically pauses a task after its persisted LLM usage
+// reaches the configured budget and records the task alert in the same transaction.
+func (d *DB) PauseTaskForTokenLimit(ctx context.Context, taskID, used, limit int64, errorKind string) (queueMode string, changed bool, err error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback() //nolint:errcheck // commit 后为 no-op
+
+	err = tx.QueryRowContext(ctx, `UPDATE tasks
+		SET paused=true, queued=false, queued_at=NULL
+		WHERE id=$1 AND deleted_at IS NULL AND paused=false
+		  AND status NOT IN ('done','failed','timeout','stopping','stopped')
+		RETURNING COALESCE(queue_mode,'')`, taskID).Scan(&queueMode)
+	if errors.Is(err, sql.ErrNoRows) {
+		if commitErr := tx.Commit(); commitErr != nil {
+			return "", false, commitErr
+		}
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+
+	summary := "任务 Token 用量已达到设置上限，任务已自动暂停。"
+	name := fmt.Sprintf("任务 #%d 达到 Token 上限后暂停", taskID)
+	if errorKind == "token_limit_reached" {
+		summary = fmt.Sprintf("任务已用 %d 个输入与输出 Token，达到设置上限 %d，任务已自动暂停。", used, limit)
+	} else if errorKind == "token_usage_unavailable" {
+		name = fmt.Sprintf("任务 #%d 因 Token 用量无法确认而暂停", taskID)
+		summary = "无法确认任务 Token 用量，任务已自动暂停。请检查用量记录后再继续。"
+	}
+	RecordTaskNotificationEventTx(ctx, tx, notify.EventTaskLLMError, notify.Snapshot{
+		Kind:         notify.EventTaskLLMError,
+		TaskID:       taskID,
+		Name:         name,
+		VulnClass:    "Token 上限",
+		Severity:     "high",
+		Summary:      summary,
+		LLMErrorKind: errorKind,
+	})
+	if err := tx.Commit(); err != nil {
+		return "", false, err
+	}
+	return queueMode, true, nil
+}
+
 // FanOutPendingEvents 把尚未分派的漏洞事件按当前启用的渠道展开成投递任务，
 // 返回本轮处理的事件数与新建的投递数。
 //

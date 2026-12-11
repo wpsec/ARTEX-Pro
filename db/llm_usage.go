@@ -78,6 +78,16 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 	return err
 }
 
+// TaskLLMTokenTotal returns the billable input + output token count from the
+// always-on ledger. Cache tokens are subsets of input tokens and must not be added
+// again.
+func (d *DB) TaskLLMTokenTotal(taskID string) (int64, error) {
+	var total int64
+	err := d.QueryRow(`SELECT COALESCE(SUM(input_tokens::bigint + output_tokens::bigint),0)
+FROM llm_usage WHERE COALESCE(task_id,'')=$1`, taskID).Scan(&total)
+	return total, err
+}
+
 // TokenByModel aggregates a task's LLM token usage grouped by model, most-used
 // first, from the always-on llm_usage ledger. taskID is the task registry id.
 // Accurate even with per-agent model bindings, pool rotation/failover, and

@@ -30,10 +30,10 @@ import type {
   CoverageGraphData,
   CyberspaceAssetObservation,
   CyberspaceAssetPreview,
+  CyberspaceDiscoveryRun,
   CyberspaceProductFingerprintMode,
   CyberspaceSearchConfig,
   CyberspaceSearchProvider,
-	CyberspaceDiscoveryRun,
   CyberspaceTaskCandidatePage,
   CyberspaceTaskEvidence,
   CyberspaceTaskReview,
@@ -89,7 +89,6 @@ import type {
   SSTask,
   Stats,
   Task,
-  TaskSecurityEventPage,
   TaskArchive,
   TaskArchivePage,
   TaskAssetMutation,
@@ -101,6 +100,7 @@ import type {
   TaskNode,
   TaskRunWindow,
   TaskScopeRow,
+  TaskSecurityEventPage,
   TaskTargetHoneypot,
   TaskTargetHoneypotAvoidanceResult,
   TaskTargetHoneypotFilter,
@@ -367,6 +367,7 @@ export const api = {
     cyberspaceProviderIDs?: string[];
     cyberspaceSearchEnabled?: boolean;
     timeoutSeconds?: number;
+    tokenLimit?: number;
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
@@ -385,6 +386,7 @@ export const api = {
       cyberspace_provider_ids: input.cyberspaceProviderIDs,
       cyberspace_search_enabled: input.cyberspaceSearchEnabled ?? false,
       timeout_seconds: input.timeoutSeconds ?? 0,
+      token_limit: input.tokenLimit ?? 0,
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能

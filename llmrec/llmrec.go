@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wpsec/ARTEX-local/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 type taskIDContextKey struct{}
@@ -72,6 +72,7 @@ type Recorder struct {
 	thinkingType    string
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
+	usageObserver   func(taskID string, recordErr error)
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -79,9 +80,15 @@ type Recorder struct {
 // reasoningEffort are the config-level thinking params actually sent to the API
 // (empty = not sent). A nil enabled predicate records unconditionally.
 func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool) *Recorder {
+	return WrapWithUsageObserver(inner, pg, model, profName, thinkingType, reasoningEffort, enabled, nil)
+}
+
+// WrapWithUsageObserver also reports each task-scoped metering write so callers
+// can enforce task budgets from the durable usage ledger.
+func WrapWithUsageObserver(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, observer func(taskID string, recordErr error)) *Recorder {
 	return &Recorder{
 		inner: inner, pg: pg, model: model, prof: profName,
-		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
+		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled, usageObserver: observer,
 	}
 }
 
@@ -287,6 +294,9 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 	})
 	if err != nil {
 		log.Printf("[llmusage] insert: %v", err)
+	}
+	if r.usageObserver != nil && taskID != "" {
+		r.usageObserver(taskID, err)
 	}
 }
 

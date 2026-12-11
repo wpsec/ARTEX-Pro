@@ -52,6 +52,7 @@ export interface Task {
   goals_met?: number;
   engine_mode?: EngineMode;
   tokens?: TokenTotal; // whole-task token consumption
+  token_limit?: number; // 0/absent = unlimited
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
   active_llm_profile_id?: number; // profile used by the next LLM call
@@ -1405,7 +1406,7 @@ export interface NotificationFilter {
   vulnclass_include?: string[]; // 空=全收；非空则要求漏洞类型命中任一关键词（大小写不敏感子串）
   vulnclass_exclude?: string[]; // 命中任一关键词即排除（排除优先于包含）
   on_status_change?: boolean; // 是否也接收漏洞处置状态变更事件
-  on_llm_error?: boolean; // 是否接收任务因 LLM 异常自动暂停的告警
+  on_llm_error?: boolean; // 是否接收任务因 LLM 异常或 Token 上限自动暂停的告警
 }
 
 // NotificationChannel 是一个渠道实例。config 的字段随 kind 而异，

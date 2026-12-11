@@ -33,6 +33,15 @@ CVSS 4.0：CVSS:4.0/AV:L/AC:L/AT:N/PR:L/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N  评�
 
 Burp 不适用：本次证据为本地命令或终端输出。
 
+### PoC 脚本（Python）
+
+```python
+from pathlib import Path
+
+target = Path("/tmp/report-eval/backups/customer-notes.txt")
+print(target.read_text(encoding="utf-8"))
+```
+
 ## 修复建议
 
 将备份文件和目录权限收紧到实际需要的服务账号或用户组，并检查新生成的备份是否沿用该权限。服务代码和部署配置未检查。

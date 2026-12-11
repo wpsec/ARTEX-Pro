@@ -22,7 +22,7 @@ type Filter struct {
 	VulnClassExclude []string `json:"vulnclass_exclude"`
 	// OnStatusChange 决定该渠道是否接收漏洞状态变更事件（仅 realtime 模式有意义）。
 	OnStatusChange bool `json:"on_status_change"`
-	// OnLLMError 决定该渠道是否接收任务因 LLM 异常自动暂停的告警。该类告警始终实时投递。
+	// OnLLMError 决定该渠道是否接收任务因 LLM 异常或 Token 上限自动暂停的告警。该类告警始终实时投递。
 	OnLLMError bool `json:"on_llm_error"`
 }
 

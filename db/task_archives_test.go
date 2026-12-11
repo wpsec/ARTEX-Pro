@@ -135,7 +135,7 @@ func TestTaskArchiveDatabaseRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	task, err := d.CreateTaskWithOptions("archive database roundtrip", "restore exact graph", TaskCreateOptions{
-		Name: "cold task", CyberspaceProviderIDs: []string{"shodan", "zoomeye"},
+		Name: "cold task", TokenLimit: 12_345, CyberspaceProviderIDs: []string{"shodan", "zoomeye"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -309,6 +309,15 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err != nil || claimed == nil || claimed.State != Restoring {
 		t.Fatalf("restore claim = %+v, %v", claimed, err)
 	}
+	archivedTasks, err := decodeArchiveRows(snapshot.Tables["tasks"])
+	if err != nil || len(archivedTasks) != 1 {
+		t.Fatalf("decode archived task row: rows=%d err=%v", len(archivedTasks), err)
+	}
+	delete(archivedTasks[0], "token_limit")
+	snapshot.Tables["tasks"], err = json.Marshal(archivedTasks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	warnings, err := d.RestoreTaskArchiveWithLLMRecords(
 		archive.ID, snapshot, int64((10 * time.Minute).Seconds()), bytes.NewReader(llmRecords.Bytes()),
 	)
@@ -387,6 +396,13 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	if restoredCompanyID != nil {
 		t.Fatalf("deleted legacy company restored as %v", *restoredCompanyID)
+	}
+	var restoredTokenLimit int64
+	if err := d.QueryRow(`SELECT token_limit FROM tasks WHERE id=$1`, task.ID).Scan(&restoredTokenLimit); err != nil {
+		t.Fatal(err)
+	}
+	if restoredTokenLimit != 0 {
+		t.Fatalf("legacy archive without token_limit must restore as unlimited, got %d", restoredTokenLimit)
 	}
 	if err := d.QueryRow(`SELECT status,COALESCE(last_error,''),exhausted_at,created_at FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2`,
 		task.ID, llmProfileID).Scan(&restoredStatus, &restoredError, &restoredExhaustedAt, &restoredCreatedAt); err != nil {
