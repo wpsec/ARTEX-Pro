@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion                          = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v32"
+	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v33"
 	targetHoneypotLLMTimeout                              = 60 * time.Second
 	targetHoneypotLLMConcurrency                          = 3
 	targetHoneypotLLMMaxOutputTokens                      = 2048
@@ -1189,11 +1189,19 @@ func parseTargetHoneypotLLMOutput(text string, summary targetHoneypotLLMSummary)
 		return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出长度无效")
 	}
 	valid := make(map[string]targetHoneypotLLMOutput)
+	var bestErr error
 	for _, candidate := range targetHoneypotLLMJSONCandidates(text) {
 		output, err := parseTargetHoneypotLLMJSONObject(candidate, summary)
 		if err == nil {
 			valid[candidate] = output
+			continue
 		}
+		if bestErr == nil || strings.Contains(bestErr.Error(), "不是受限 JSON") && !strings.Contains(err.Error(), "不是受限 JSON") {
+			bestErr = err
+		}
+	}
+	if len(valid) == 0 && bestErr != nil {
+		return targetHoneypotLLMOutput{}, bestErr
 	}
 	if len(valid) != 1 {
 		return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出不是唯一的受限 JSON")
