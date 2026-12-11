@@ -20,14 +20,14 @@ func TestTaskLLMTokenTotalUsesInputAndOutputWithoutDoubleCountingCache(t *testin
 		t.Fatal(err)
 	}
 	taskID := strconv.FormatInt(task.ID, 10)
-	t.Cleanup(func() {
+	defer func() {
 		if _, err := d.Exec(`DELETE FROM llm_usage WHERE task_id=$1`, taskID); err != nil {
 			t.Errorf("delete test usage rows: %v", err)
 		}
 		if err := d.DeleteTask(task.ID); err != nil {
 			t.Errorf("delete test task: %v", err)
 		}
-	})
+	}()
 
 	for _, usage := range []*LLMUsage{
 		{TaskID: taskID, InputTokens: 12, OutputTokens: 5, CacheRead: 10, CacheWrite: 2, Status: "ok"},

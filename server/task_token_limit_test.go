@@ -49,7 +49,7 @@ func TestTaskTokenBudgetPausesAndCreatesAlertAtLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	defer func() {
 		if _, err := m.pg.Exec(`DELETE FROM notification_events WHERE snapshot->>'task_id'=$1`, task.ID); err != nil {
 			t.Errorf("delete task notification: %v", err)
 		}
@@ -59,7 +59,7 @@ func TestTaskTokenBudgetPausesAndCreatesAlertAtLimit(t *testing.T) {
 		if err := m.pg.DeleteTask(taskID); err != nil {
 			t.Errorf("delete task: %v", err)
 		}
-	})
+	}()
 
 	for _, usage := range []*db.LLMUsage{
 		{TaskID: task.ID, ExplorationID: task.ExpID, InputTokens: 2, OutputTokens: 2, CacheRead: 2, Status: "ok"},

@@ -140,11 +140,11 @@ func TestUsageObserverRunsAfterTaskUsageIsPersisted(t *testing.T) {
 
 	taskID := "usage-observer-" + uuid.NewString()
 	profile := "usage-observer-" + uuid.NewString()
-	t.Cleanup(func() {
+	defer func() {
 		if _, err := pg.Exec(`DELETE FROM llm_usage WHERE profile_name=$1`, profile); err != nil {
 			t.Errorf("delete observer usage row: %v", err)
 		}
-	})
+	}()
 
 	observed := false
 	recorder := WrapWithUsageObserver(completeProvider{}, pg, "fixture", profile, "", "", func() bool { return false }, func(id string, recordErr error) {

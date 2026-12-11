@@ -93,11 +93,11 @@ func TestTaskTokenLimitRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	defer func() {
 		if err := d.DeleteTask(task.ID); err != nil {
 			t.Errorf("delete task: %v", err)
 		}
-	})
+	}()
 
 	got, err := d.GetTask(task.ID)
 	if err != nil {
