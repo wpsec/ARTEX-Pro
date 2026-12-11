@@ -252,12 +252,14 @@ func toolsExcept(tools []actool.CoreTool, exclude ...string) []actool.CoreTool {
 }
 
 func targetHoneypotVerificationTools(tools []actool.CoreTool) []actool.CoreTool {
+	var selected []actool.CoreTool
 	for _, tool := range tools {
-		if tool.Name() == "record_fact" {
-			return []actool.CoreTool{tool}
+		switch tool.Name() {
+		case "record_fact", "probe_target_honeypot_services":
+			selected = append(selected, tool)
 		}
 	}
-	return nil
+	return selected
 }
 
 func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }

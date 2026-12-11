@@ -79,6 +79,26 @@ func (f *fakeEgressPolicy) ReportTargetHoneypot(_ context.Context, report Egress
 	return nil
 }
 
+func TestEgressAcceptsMaliciousFileDeliverySignals(t *testing.T) {
+	for _, confidence := range []string{"low", "high"} {
+		t.Run(confidence, func(t *testing.T) {
+			policy := &fakeEgressPolicy{}
+			proxy := newTestEgressProxy(t, policy)
+			request := httptest.NewRequest(http.MethodPost, "/v1/honeypot", strings.NewReader(`{"signal":"malicious_file_delivery","confidence":"`+confidence+`"}`))
+			response := httptest.NewRecorder()
+			proxy.serveAuthorizedHoneypotReport(response, request, sandboxProxyTokenClaims{
+				TaskID: 42, IntentID: 9, Host: "192.0.2.10", Port: 80, Scheme: "http", DetectHoneypot: true,
+			})
+			if response.Code != http.StatusNoContent {
+				t.Fatalf("honeypot report status = %d, body=%s", response.Code, response.Body.String())
+			}
+			if len(policy.honeypots) != 1 || policy.honeypots[0].Signal != "malicious_file_delivery" || policy.honeypots[0].Confidence != confidence {
+				t.Fatalf("honeypot report was not forwarded: %+v", policy.honeypots)
+			}
+		})
+	}
+}
+
 func (f *fakeEgressPolicy) Ready(context.Context) error { return f.readyErr }
 
 func (f *fakeEgressPolicy) Authorize(_ context.Context, request EgressPolicyRequest) (EgressPolicyResponse, error) {

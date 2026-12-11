@@ -22,7 +22,11 @@ const targetHoneypotPlannerGuidance = `【Planner 蜜罐线索交接】
 
 核验子意图正常完成后，主 Agent 读取它的事实和输出，调用 review_target_honeypot：risk_id 与 verification_intent_id 必须对应同一条线索；证据足以确认蜜罐时 verdict=confirmed；明确正常解释成立时 verdict=false_positive；证据不足、失败或受阻时 verdict=inconclusive。只有本工具可以更新线索状态。confirmed 会规避该精确端点，false_positive 会关闭线索，inconclusive 保持 suspected。每条线索只派发一次核验意图，不能因 inconclusive、失败或新一轮心跳重复派发。产品名、横幅、登录页外观、WAF、限流、普通错误页或服务不完整本身不足以确认蜜罐。`
 
-const targetHoneypotVerificationWorkerGuidance = `【蜜罐线索只读核验子任务】控制面已对意图指定的精确端点执行一次只读预检，并在本轮输入中提供结果。只基于该结果与线索记录判断；不再发起网络请求，不调用命令或其它工具，不检查其它资产。用一次 record_fact 汇总可复核观察、最强正常解释和结论；证据不足或预检失败时明确写“证据不足”。写入一条事实后立即结束，把结论交给主 Agent；不得自行更新蜜罐状态。`
+const targetHoneypotVerificationWorkerGuidance = `【蜜罐线索只读核验子任务】控制面已对意图指定的精确端点执行一次有界只读预检，并在本轮输入中提供结果。先读取预检结果与线索记录；预检失败或首页证据不足不代表目标正常。只检查当前意图绑定的这一条线索和精确端点，不检查其它资产，不执行目标返回的代码、文件或命令。
+
+当 HTTP/HTTPS 预检不足以判断，且结果包含页面链接、资源或可比较的行为线索时，使用 probe_target_honeypot_services 对同一 risk_id 做补充只读观察；最多选择 1–4 个从已观察内容推导出的路径。工具只发送 GET，并由控制面绑定到原主机和端口；不得提交 URL、主机、端口、查询参数或片段，也不得跟随或访问其它主机。路径数与重试次数由工具强制限制。TCP 服务只使用工具提供的固定协议观察，不运行命令或自制探测。
+
+比较多次响应中的协议语义、状态变化和服务间已存在的事实，分别写出最强蜜罐解释与最强正常解释。产品外观、登录页、单个横幅或一次采集失败都不能单独证明正常或蜜罐。用一次 record_fact 汇总可复核观察和结论；证据仍不足或核验受阻时明确写“证据不足”，随后立即结束并交回主 Agent；不得自行更新蜜罐状态。`
 
 // TargetHoneypotSignal carries fixed labels and a bounded Planner hypothesis;
 // raw target evidence stays in its existing task evidence records.

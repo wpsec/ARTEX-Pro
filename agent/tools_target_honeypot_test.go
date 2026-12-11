@@ -140,8 +140,8 @@ func TestTargetHoneypotWorkerGuidanceDistinguishesStrongAndAmbiguousClues(t *tes
 	}
 }
 
-func TestTargetHoneypotVerificationGuidanceIsSinglePass(t *testing.T) {
-	for _, phrase := range []string{"一次只读预检", "不再发起网络请求", "一次 record_fact", "立即结束", "不得自行更新蜜罐状态"} {
+func TestTargetHoneypotVerificationGuidanceAllowsBoundedEvidenceCollection(t *testing.T) {
+	for _, phrase := range []string{"一次有界只读预检", "不代表目标正常", "probe_target_honeypot_services", "最多选择 1–4 个", "只发送 GET", "一次 record_fact", "立即结束", "不得自行更新蜜罐状态"} {
 		if !strings.Contains(targetHoneypotVerificationWorkerGuidance, phrase) {
 			t.Errorf("核验子任务提示缺少规则 %q", phrase)
 		}
@@ -154,9 +154,15 @@ func TestTargetHoneypotVerificationGuidanceIsSinglePass(t *testing.T) {
 	tools.SetTargetHoneypotServiceProbe(func(context.Context, db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
 		return map[string]any{}, nil
 	})
+	tools.SetTargetHoneypotVerificationRiskID(8)
 	names := toolNames(targetHoneypotVerificationTools(tools.WorkerTools()))
-	if len(names) != 1 || names[0] != "record_fact" {
-		t.Fatalf("核验子任务可用工具=%v，期望只有 record_fact", names)
+	hasFact, hasProbe := false, false
+	for _, name := range names {
+		hasFact = hasFact || name == "record_fact"
+		hasProbe = hasProbe || name == "probe_target_honeypot_services"
+	}
+	if !hasFact || !hasProbe || len(names) != 2 {
+		t.Fatalf("核验子任务可用工具=%v，期望只包含 record_fact 和精确端点只读探测", names)
 	}
 }
 

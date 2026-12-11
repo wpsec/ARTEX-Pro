@@ -803,7 +803,7 @@ func TestDeliveryNonHTTPBurpSectionRemovesFabricatedRequest(t *testing.T) {
 	}, "\n")
 
 	got := ensureDeliveryBurpSection(content, "non_http", false)
-	if !strings.Contains(got, "Burp 不适用：本次证据为本地命令或终端输出。") {
+	if !strings.Contains(got, "Burp 不适用：本次为非 HTTP 测试。") {
 		t.Fatalf("non-HTTP report is missing the required boundary: %s", got)
 	}
 	if strings.Contains(got, "```http") || strings.Contains(got, "/fabricated") {

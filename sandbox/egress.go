@@ -1721,7 +1721,8 @@ func (p *EgressProxy) serveAuthorizedEgressRuleReport(w http.ResponseWriter, r *
 }
 
 func validEgressHoneypotClassification(classification egressHoneypotClassification) bool {
-	validSignal := classification.Signal == "deception_fingerprint" || classification.Signal == "interaction_trap" || classification.Signal == "inconsistent_service"
+	validSignal := classification.Signal == "deception_fingerprint" || classification.Signal == "interaction_trap" ||
+		classification.Signal == "malicious_file_delivery" || classification.Signal == "inconsistent_service"
 	validConfidence := classification.Confidence == "low" || classification.Confidence == "medium" || classification.Confidence == "high"
 	if !validSignal || !validConfidence || len(classification.Redirects) > 8 ||
 		(len(classification.Redirects) > 0 && (classification.Signal != "interaction_trap" || classification.Confidence != "medium")) {
