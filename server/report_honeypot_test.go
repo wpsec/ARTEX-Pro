@@ -8,7 +8,88 @@ import (
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/db"
+	"github.com/wpsec/ARTEX-local/report"
 )
+
+func TestTargetHoneypotReportSeparatesWeakAndFailedObservations(t *testing.T) {
+	cases := []struct {
+		name       string
+		risk       *db.TaskTargetHoneypot
+		assessment *db.TaskTargetHoneypotLLMAssessment
+		want       string
+	}{
+		{
+			name: "failed service observation",
+			risk: &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", ProbeStatus: "failed"},
+			want: "【采集失败】",
+		},
+		{
+			name: "ordinary service response",
+			risk: &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", ProbeStatus: "observed"},
+			want: "【弱线索】",
+		},
+		{
+			name: "high confidence service observation",
+			risk: &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "high", ProbeStatus: "observed"},
+			want: "【疑似蜜罐】",
+		},
+		{
+			name:       "LLM suspected service",
+			risk:       &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", ProbeStatus: "failed"},
+			assessment: &db.TaskTargetHoneypotLLMAssessment{Assessment: "suspected"},
+			want:       "【疑似蜜罐】",
+		},
+		{
+			name: "inconsistent service behavior",
+			risk: &db.TaskTargetHoneypot{Signal: "inconsistent_service", Confidence: "medium", ProbeStatus: "observed"},
+			want: "【疑似蜜罐】",
+		},
+		{
+			name:       "inconclusive service assessment",
+			risk:       &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", ProbeStatus: "observed"},
+			assessment: &db.TaskTargetHoneypotLLMAssessment{Assessment: "inconclusive"},
+			want:       "【证据不足】",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := targetHoneypotReportLabel(tc.risk, tc.assessment); got != tc.want {
+				t.Fatalf("label=%q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTargetHoneypotReasonMatchesHighConfidenceObservation(t *testing.T) {
+	risk := &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "high", ProbeStatus: "observed"}
+	if got, want := targetHoneypotReason(risk, nil), "普通服务观察达到高置信度疑似门槛；仍需复核"; got != want {
+		t.Fatalf("reason=%q, want %q", got, want)
+	}
+}
+
+func TestDeduplicateTaskHoneypotReportSignalsKeepsEvidenceAndBestProbe(t *testing.T) {
+	endpoint := "资产 #1 · http/9200"
+	got := deduplicateTaskHoneypotReportSignals([]report.HoneypotSignal{
+		{Label: "【弱线索】", Endpoint: endpoint, Signal: "候选端点原始服务观测", Source: "worker", Confidence: "low", ProbeStatus: "failed", ProbeAttempts: 2, ProbeErrorClass: "runner_error"},
+		{Label: "【疑似蜜罐】", Endpoint: endpoint, Signal: "服务行为偏离预期", Source: "detector", Confidence: "medium", ProbeStatus: "observed", ProbeAttempts: 1},
+		{Label: "【证据不足】", Endpoint: "资产 #1 · http/9190", Signal: "命中诱饵指纹", Source: "detector", Confidence: "low"},
+	})
+	if len(got) != 2 {
+		t.Fatalf("got %d endpoint rows, want 2", len(got))
+	}
+	merged := got[0]
+	if merged.Endpoint != endpoint || merged.Label != "【疑似蜜罐】" {
+		t.Fatalf("merged endpoint classification = %#v", merged)
+	}
+	for _, expected := range []string{"候选端点原始服务观测", "服务行为偏离预期"} {
+		if !strings.Contains(merged.Signal, expected) {
+			t.Fatalf("merged signals %q omit %q", merged.Signal, expected)
+		}
+	}
+	if merged.Source != "detector、worker" || merged.ProbeStatus != "observed" || merged.ProbeAttempts != 2 || merged.ProbeErrorClass != "" {
+		t.Fatalf("merged source or probe state = %#v", merged)
+	}
+}
 
 func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")

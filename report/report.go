@@ -27,14 +27,17 @@ type Input struct {
 }
 
 type HoneypotSignal struct {
-	Label      string
-	Endpoint   string
-	Signal     string
-	Source     string
-	Confidence string
-	Status     string
-	Reason     string
-	UpdatedAt  time.Time
+	Label           string
+	Endpoint        string
+	Signal          string
+	Source          string
+	Confidence      string
+	Status          string
+	ProbeStatus     string
+	ProbeAttempts   int
+	ProbeErrorClass string
+	Reason          string
+	UpdatedAt       time.Time
 }
 
 type HoneypotCapture struct {
@@ -184,10 +187,30 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 	if len(signals) == 0 {
 		b.WriteString("_未发现需要报告的蜜罐线索。普通服务观察保留在资产库存中。_\n\n")
 	} else {
+		suspected, failed := 0, 0
+		for _, signal := range signals {
+			if signal.Label == "【蜜罐】" || signal.Label == "【疑似蜜罐】" {
+				suspected++
+			}
+			if signal.ProbeStatus == "failed" {
+				failed++
+			}
+		}
+		fmt.Fprintf(b, "按服务端点去重：**%d** 个；标记为蜜罐或疑似蜜罐：**%d** 个；核验采集失败：**%d** 个。弱线索和证据不足项仍保留。\n\n", len(signals), suspected, failed)
 		for _, signal := range signals {
 			fmt.Fprintf(b, "### %s%s\n\n", signal.Label, signal.Endpoint)
 			fmt.Fprintf(b, "- **特征**：%s\n", signal.Signal)
 			fmt.Fprintf(b, "- **来源 / 置信度 / 状态**：%s / %s / %s\n", nz(signal.Source, "未知"), nz(signal.Confidence, "未知"), nz(signal.Status, "未知"))
+			if signal.ProbeStatus != "" {
+				fmt.Fprintf(b, "- **核验采集**：%s", honeypotProbeStatusLabel(signal.ProbeStatus))
+				if signal.ProbeAttempts > 0 {
+					fmt.Fprintf(b, "（尝试 %d 次）", signal.ProbeAttempts)
+				}
+				if signal.ProbeErrorClass != "" {
+					fmt.Fprintf(b, "；错误类别：%s", signal.ProbeErrorClass)
+				}
+				b.WriteString("\n")
+			}
 			fmt.Fprintf(b, "- **判定依据**：%s\n", nz(signal.Reason, "尚无可用的正常行为解释"))
 			if !signal.UpdatedAt.IsZero() {
 				fmt.Fprintf(b, "- **线索时间**：%s\n", signal.UpdatedAt.Format("2006-01-02 15:04:05 -07:00"))
@@ -227,6 +250,21 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 			}
 			fmt.Fprintf(b, "- **请求路径**：%s\n\n", strings.Join(paths, "、"))
 		}
+	}
+}
+
+func honeypotProbeStatusLabel(status string) string {
+	switch status {
+	case "observed":
+		return "已收到服务响应"
+	case "failed":
+		return "采集失败，不能作为正常或蜜罐的判定依据"
+	case "pending":
+		return "等待核验"
+	case "running":
+		return "核验中"
+	default:
+		return "状态未知"
 	}
 }
 
