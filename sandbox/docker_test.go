@@ -404,6 +404,36 @@ func TestDockerSupervisorRegistersPrivateRunnerIPWithEgressGateway(t *testing.T)
 	}
 }
 
+func TestDockerSupervisorReRegistersCachedRunnerAfterEgressRestart(t *testing.T) {
+	t.Parallel()
+	egress := &recordingEgressAdmin{}
+	supervisor, err := newDockerSupervisorWithEgress(testConfig(), &fakeCommandRunner{}, egress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := "http://192.0.2.12:8790"
+	supervisor.endpoints[42] = endpoint
+
+	got, err := supervisor.Ensure(context.Background(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != endpoint {
+		t.Fatalf("Ensure endpoint = %q, want %q", got, endpoint)
+	}
+	if want := []struct {
+		taskID int64
+		ip     string
+	}{{42, "192.0.2.12"}}; !reflect.DeepEqual(egress.registered, want) {
+		t.Fatalf("egress registrations = %#v, want %#v", egress.registered, want)
+	}
+
+	egress.err = errors.New("gateway unavailable")
+	if got, err := supervisor.Ensure(context.Background(), 42); err == nil || got != "" {
+		t.Fatalf("Ensure with failed registration = (%q, %v), want empty endpoint and error", got, err)
+	}
+}
+
 func TestDockerSupervisorDisconnectsSandboxNetworkWhenEgressRevocationFails(t *testing.T) {
 	t.Parallel()
 	fake := &fakeCommandRunner{output: []byte("runner-42-id|worker-runner|artex-supervisor|42\n")}

@@ -634,6 +634,11 @@ func (s *DockerSupervisor) Ensure(ctx context.Context, taskID int64) (string, er
 		return "", fmt.Errorf("task sandbox cleanup is pending")
 	}
 	if endpoint := s.endpoints[taskID]; endpoint != "" {
+		// The gateway keeps registrations in memory, so a gateway restart can
+		// leave this cached Runner without an authorized egress identity.
+		if err := s.registerEgressLocked(ctx, taskID, endpoint); err != nil {
+			return "", err
+		}
 		return endpoint, nil
 	}
 	name, err := s.sandboxName(taskID)
