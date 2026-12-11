@@ -81,6 +81,8 @@ type Server struct {
 
 	targetHoneypotFactLocksMu sync.Mutex
 	targetHoneypotFactLocks   map[int64]*targetHoneypotFactLock
+	targetHoneypotLLMSlotsMu  sync.Once
+	targetHoneypotLLMSlots    chan struct{}
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM

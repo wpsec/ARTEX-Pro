@@ -27,7 +27,8 @@ import (
 const (
 	targetHoneypotLLMRuleVersion                          = "target-honeypot-rules-v2"
 	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v31"
-	targetHoneypotLLMTimeout                              = 20 * time.Second
+	targetHoneypotLLMTimeout                              = 60 * time.Second
+	targetHoneypotLLMConcurrency                          = 3
 	targetHoneypotLLMMaxOutputTokens                      = 2048
 	targetHoneypotLLMMaxInputBytes                        = 256 << 10
 	targetHoneypotLLMRequestBodyLimit                     = 64 << 10
@@ -1696,14 +1697,20 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 	if s == nil || s.m == nil || s.m.pg == nil || record == nil {
 		return
 	}
+	base := s.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	releaseSlot, acquired := s.acquireTargetHoneypotLLMSlot(base)
+	if !acquired {
+		s.failTargetHoneypotLLMAssessment(record, "provider_error", 0)
+		return
+	}
+	defer releaseSlot()
 	provider, cfg, ok := s.targetHoneypotLLMProvider(record.TaskID)
 	if !ok || provider == nil {
 		s.failTargetHoneypotLLMAssessment(record, "provider_unavailable", 0)
 		return
-	}
-	base := s.ctx
-	if base == nil {
-		base = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(base, targetHoneypotLLMTimeout)
 	defer cancel()
@@ -1743,6 +1750,24 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 	}
 	if assessment != nil && assessment.State == db.TaskTargetHoneypotLLMAssessmentDisplayed {
 		s.applyTargetHoneypotLLMOutcome(record.TaskID, output.Assessment, isolation)
+	}
+}
+
+func (s *Server) acquireTargetHoneypotLLMSlot(ctx context.Context) (func(), bool) {
+	if s == nil || ctx == nil {
+		return nil, false
+	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	s.targetHoneypotLLMSlotsMu.Do(func() {
+		s.targetHoneypotLLMSlots = make(chan struct{}, targetHoneypotLLMConcurrency)
+	})
+	select {
+	case s.targetHoneypotLLMSlots <- struct{}{}:
+		return func() { <-s.targetHoneypotLLMSlots }, true
+	case <-ctx.Done():
+		return nil, false
 	}
 }
 

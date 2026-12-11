@@ -28,6 +28,38 @@ type honeypotResponseSequenceProvider struct {
 	requests   []llm.CompletionRequest
 }
 
+func TestTargetHoneypotLLMAssessmentSlotsBoundConcurrency(t *testing.T) {
+	t.Parallel()
+	server := &Server{}
+	releases := make([]func(), 0, targetHoneypotLLMConcurrency)
+	for i := 0; i < targetHoneypotLLMConcurrency; i++ {
+		release, acquired := server.acquireTargetHoneypotLLMSlot(context.Background())
+		if !acquired {
+			t.Fatalf("slot %d was unexpectedly unavailable", i+1)
+		}
+		releases = append(releases, release)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if release, acquired := server.acquireTargetHoneypotLLMSlot(ctx); acquired {
+		release()
+		t.Fatal("assessment exceeded the configured concurrency limit")
+	}
+	releases[0]()
+	if release, acquired := server.acquireTargetHoneypotLLMSlot(ctx); acquired {
+		release()
+		t.Fatal("assessment acquired a slot with an already-canceled context")
+	}
+	if release, acquired := server.acquireTargetHoneypotLLMSlot(context.Background()); !acquired {
+		t.Fatal("released slot was not reusable")
+	} else {
+		release()
+	}
+	for _, release := range releases[1:] {
+		release()
+	}
+}
+
 func (p *honeypotResponseSequenceProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(func(llm.StreamEvent, error) bool) {}
 }
