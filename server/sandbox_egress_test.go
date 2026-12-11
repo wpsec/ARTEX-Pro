@@ -49,6 +49,33 @@ func TestSandboxEgressTunnelCannotBypassBlockedURL(t *testing.T) {
 	}
 }
 
+func TestSandboxEgressPortAllowlistIsExactAcrossProtocols(t *testing.T) {
+	allow := []db.AssetInterceptRule{{
+		Enabled: true,
+		Action:  "allow",
+		Kind:    "fuzzy_url",
+		Pattern: "//192.168.10.205:18001",
+	}}
+	for _, scheme := range []string{"http", "https", "tcp"} {
+		request := sandbox.EgressPolicyRequest{TaskID: 19, Host: "192.168.10.205", Port: 18001, Scheme: scheme}
+		if decision := sandboxEgressAssetGate(nil, allow, nil, nil, nil, request); !decision.Allowed {
+			t.Errorf("authorized %s port was denied: %+v", scheme, decision)
+		}
+	}
+	for _, test := range []struct {
+		host string
+		port int
+	}{
+		{host: "192.168.10.205", port: 18002},
+		{host: "192.168.10.205.attacker.example", port: 18001},
+	} {
+		request := sandbox.EgressPolicyRequest{TaskID: 19, Host: test.host, Port: test.port, Scheme: "tcp"}
+		if decision := sandboxEgressAssetGate(nil, allow, nil, nil, nil, request); decision.Allowed {
+			t.Errorf("out-of-scope endpoint %s:%d was allowed", test.host, test.port)
+		}
+	}
+}
+
 func TestNormalizeSandboxEgressHost(t *testing.T) {
 	t.Parallel()
 	valid, err := normalizeSandboxEgressHost("Target.Example.Test.")
