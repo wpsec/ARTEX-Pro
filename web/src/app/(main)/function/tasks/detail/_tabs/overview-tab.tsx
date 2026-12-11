@@ -483,6 +483,23 @@ function targetHoneypotAssessmentLabel(risk: TaskTargetHoneypot): string | null 
   }
 }
 
+function targetHoneypotAssessmentFailureLabel(risk: TaskTargetHoneypot): string {
+  switch (risk.llm_assessment?.failure_class) {
+    case "provider_unavailable":
+      return "模型供应商不可用";
+    case "timeout":
+      return "模型评估超时";
+    case "provider_error":
+      return "模型请求失败";
+    case "invalid_output":
+      return "模型输出未通过格式校验";
+    case "verdict_action_failed":
+      return "评估结论应用失败";
+    default:
+      return "原因未记录";
+  }
+}
+
 function targetHoneypotSignalBadgeLabel(risk: TaskTargetHoneypot): string {
   if (
     risk.signal === "service_observation" &&
@@ -737,6 +754,19 @@ function TaskTargetHoneypotsCard({
     }
   };
 
+  const retryAssessment = async (risk: TaskTargetHoneypot) => {
+    setBusyRiskID(risk.id);
+    try {
+      await api.retryTaskTargetHoneypotAssessment(taskId, risk.id);
+      toast.success("已重新提交蜜罐评估");
+      await onRefresh(showHandled);
+    } catch (reason) {
+      toast.error(`重试失败：${reason instanceof Error ? reason.message : String(reason)}`);
+    } finally {
+      setBusyRiskID(null);
+    }
+  };
+
   const resolveActionIsFalsePositive = resolveRisk?.status === "suspected";
   let restoreConfirmLabel = restoreRisk ? targetHoneypotRestoreLabel(restoreRisk) : "恢复待复核";
   if (busyRiskID != null) restoreConfirmLabel = "恢复中";
@@ -875,6 +905,17 @@ function TaskTargetHoneypotsCard({
                           {risk.llm_assessment.adversarial_analysis}
                         </p>
                       )}
+                      {risk.llm_assessment?.state === "failed" && (
+                        <p>
+                          <span className="text-foreground">模型评估：</span>
+                          失败（{targetHoneypotAssessmentFailureLabel(risk)}）
+                        </p>
+                      )}
+                      {risk.llm_assessment?.state === "shadow" && (
+                        <p>
+                          <span className="text-foreground">模型评估：</span>处理中
+                        </p>
+                      )}
                       {risk.application_protocol ? (
                         <p>
                           <span className="text-foreground">应用协议：</span>
@@ -914,6 +955,16 @@ function TaskTargetHoneypotsCard({
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
+                    {risk.llm_assessment_retryable && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyRiskID === risk.id}
+                        onClick={() => void retryAssessment(risk)}
+                      >
+                        {busyRiskID === risk.id ? "提交中" : "重试评估"}
+                      </Button>
+                    )}
                     {legacy &&
                       risk.status !== "resolved" &&
                       (risk.block_rule_id != null ? (

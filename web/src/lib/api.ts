@@ -105,6 +105,7 @@ import type {
   TaskTargetHoneypotAvoidanceResult,
   TaskTargetHoneypotFilter,
   TaskTargetHoneypotList,
+  TaskTargetHoneypotLLMAssessment,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
@@ -348,6 +349,10 @@ export const api = {
       confidence: TaskTargetHoneypot["confidence"];
     },
   ) => post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots`, input),
+  retryTaskTargetHoneypotAssessment: (id: string, riskID: number) =>
+    post<{ assessment: TaskTargetHoneypotLLMAssessment }>(
+      `/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/retry-assessment`,
+    ),
   isolateTaskTargetHoneypot: (id: string, riskID: number) =>
     post<TaskTargetHoneypotAvoidanceResult>(`/tasks/${encodeURIComponent(id)}/target-honeypots/${riskID}/isolate`),
   resolveTaskTargetHoneypot: (id: string, riskID: number) =>

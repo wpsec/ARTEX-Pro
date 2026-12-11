@@ -31,9 +31,10 @@ type taskTargetHoneypotReq struct {
 
 type taskTargetHoneypotDTO struct {
 	*db.TaskTargetHoneypot
-	AssetLabel    string                              `json:"asset_label"`
-	ReviewAudit   *db.TaskTargetHoneypotReviewAudit   `json:"review_audit,omitempty"`
-	LLMAssessment *db.TaskTargetHoneypotLLMAssessment `json:"llm_assessment,omitempty"`
+	AssetLabel             string                              `json:"asset_label"`
+	ReviewAudit            *db.TaskTargetHoneypotReviewAudit   `json:"review_audit,omitempty"`
+	LLMAssessment          *db.TaskTargetHoneypotLLMAssessment `json:"llm_assessment,omitempty"`
+	LLMAssessmentRetryable bool                                `json:"llm_assessment_retryable"`
 }
 
 func targetHoneypotLLMAssessmentRetryable(enabled bool, risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) bool {
@@ -1830,6 +1831,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 			item.ReviewAudit = &audit
 		}
 		item.LLMAssessment = assessments[risk.ID]
+		item.LLMAssessmentRetryable = targetHoneypotLLMAssessmentRetryable(task.AntiHoneypotEnabled, risk, item.LLMAssessment)
 		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1871,12 +1873,13 @@ func (s *Server) retryTaskTargetHoneypotLLMAssessment(w http.ResponseWriter, r *
 		writeTaskTargetHoneypotError(w, db.ErrTaskTargetHoneypotNotFound)
 		return
 	}
-	if previous.State != db.TaskTargetHoneypotLLMAssessmentFailed {
-		writeErr(w, http.StatusConflict, "该蜜罐线索没有可重试的失败 LLM 评估")
+	risk, err := pg.TaskTargetHoneypotByID(taskID, riskID)
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
 		return
 	}
-	if previous.PromptVersion == targetHoneypotLLMPromptVersion {
-		writeErr(w, http.StatusConflict, "当前 LLM 评估版本已尝试完成，请先检查供应商状态")
+	if !targetHoneypotLLMAssessmentRetryable(task.AntiHoneypotEnabled, risk, previous) {
+		writeErr(w, http.StatusConflict, "该蜜罐线索当前没有可重试的失败 LLM 评估")
 		return
 	}
 	payload, err := pg.TaskTargetHoneypotLLMAssessmentInput(taskID, previous.ID)
