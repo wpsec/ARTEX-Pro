@@ -8,6 +8,13 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 )
 
+func TestMarkdownUsesGeneralSecurityReportTitle(t *testing.T) {
+	got := Markdown(Input{Title: "蜜罐识别复测"})
+	if !strings.HasPrefix(got, "# 安全测试报告 — 蜜罐识别复测\n") {
+		t.Fatalf("report uses an inaccurate task type")
+	}
+}
+
 func TestMarkdownMarksSuspectedHoneypotFinding(t *testing.T) {
 	got := Markdown(Input{
 		GeneratedAt: time.Date(2026, time.December, 6, 0, 0, 0, 0, time.UTC),
