@@ -350,6 +350,8 @@ func TestDeliveryReportCompletionSystemIncludesEvidenceGuardrails(t *testing.T) 
 		"合成样本不能直接发往真实目标，也不能要求把样本值替换成真实凭据",
 		"所有 HTTP 报告都必须有独立的 Burp 复现章节，并完整保留利用链中的每一段原始 HTTP 请求",
 		"原始请求不完整时不能保存交付报告",
+		"非 HTTP、TCP、UDP 或其他原生协议测试仍必须提供独立可执行的 Python PoC",
+		"非 HTTP PoC 不要求 BURP_PROXY、Burp 回退或 HTTP 请求",
 		"必须保留采集到的 Authorization、Cookie、Token、会话标识、业务参数和响应内容原值",
 		"随后写“验证步骤：”“验证结果：”",
 		"无身份、真假条件等独立对照放在独立分支，不接在主流程之后造成因果暗示",

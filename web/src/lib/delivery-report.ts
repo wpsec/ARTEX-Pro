@@ -1027,7 +1027,7 @@ export function prepareDeveloperDeliveryReport(
   ];
   if (embeddedPoC && !placeholderCount) {
     python.push(
-      "该 PoC 按报告中已记录的加密过程生成运行时请求；默认通过本机 Burp（`http://127.0.0.1:8080`）发送，代理不可用时直连继续运行。",
+      "该 PoC 使用报告记录的协议和操作验证问题，并输出实际结果；运行前确认目标与测试范围。",
       `\`\`\`python\n${embeddedPoC}\n\`\`\``,
     );
   } else if (replayRequests.length) {
@@ -1056,6 +1056,8 @@ export function prepareDeveloperDeliveryReport(
     if (replayRequests.some((request) => request.bodyBase64)) {
       issues.push("留存请求正文为二进制，无法直接复制使用");
     }
+  } else if (!embeddedPoC || placeholderCount) {
+    issues.push("非 HTTP 报告缺少可运行 PoC 脚本");
   }
 
   const markdown = [

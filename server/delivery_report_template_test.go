@@ -128,7 +128,26 @@ func TestValidateDeliveryReportTemplate(t *testing.T) {
 		{"Burp HTTP code block cannot contain multiple requests", strings.Replace(valid, "Host: report-fixture.example.test\n~~~", "Host: report-fixture.example.test\n\nPOST /other HTTP/1.1\nHost: report-fixture.example.test\n~~~", 1), false},
 		{"Burp payload markup is preserved", strings.Replace(valid, "Host: report-fixture.example.test\n~~~", "Host: report-fixture.example.test\nContent-Type: application/json\n\n{\"payload\":\"<svg onload=alert(1)>\"}\n~~~", 1), true},
 		{"attack chain covers every Burp request", strings.Replace(valid, "GET /test：请求结果和业务影响未验证", "GET /other：请求结果和业务影响未验证", 1), false},
-		{"non-HTTP Burp note", strings.Replace(valid, "~~~http\nGET /test HTTP/1.1\nHost: report-fixture.example.test\n~~~", "Burp 不适用：本地命令验证。", 1), true},
+		{"non-HTTP report requires a PoC", strings.Replace(valid, "~~~http\nGET /test HTTP/1.1\nHost: report-fixture.example.test\n~~~", "Burp 不适用：本次为非 HTTP 测试。", 1), false},
+		{"native-protocol PoC does not require Burp proxy", strings.Replace(valid, "~~~http\nGET /test HTTP/1.1\nHost: report-fixture.example.test\n~~~", strings.Join([]string{
+			"Burp 不适用：本次为非 HTTP 测试。",
+			"",
+			"### PoC 脚本（Python）",
+			"",
+			"```python",
+			"import argparse",
+			"import socket",
+			"",
+			"parser = argparse.ArgumentParser()",
+			"parser.add_argument(\"--host\", required=True)",
+			"parser.add_argument(\"--port\", required=True, type=int)",
+			"parser.add_argument(\"--timeout\", type=float, default=3.0)",
+			"args = parser.parse_args()",
+			"with socket.create_connection((args.host, args.port), args.timeout) as connection:",
+			"    connection.sendall(b\"*1\\r\\n$4\\r\\nPING\\r\\n\")",
+			"    print(connection.recv(128).decode(\"ascii\", \"replace\").strip())",
+			"```",
+		}, "\n"), 1), true},
 		{"repeated CVSS in body", strings.Replace(valid, "重复请求的实际影响未验证。", "CVSS 4.0："+vector, 1), false},
 		{"risk rationale in body", strings.Replace(valid, "重复请求的实际影响未验证。", "当前材料支持低危判断，重复请求的其他影响未验证。", 1), true},
 		{"SQL remediation quality is reviewed as content", strings.Replace(strings.Replace(valid, "重复请求的实际影响未验证。", "SQL 注入结论待核实。", 1), "现有材料不足以定位具体实现，需结合源码确认修复位置。", "对 name 字段进行输入校验与过滤。", 1), true},
@@ -150,6 +169,22 @@ func TestValidateDeliveryReportTemplate(t *testing.T) {
 				t.Fatalf("valid=%v, error=%v", tc.valid, err)
 			}
 		})
+	}
+}
+
+func TestEnsureDeliveryNonHTTPBurpSectionPreservesPoC(t *testing.T) {
+	content := strings.Join([]string{
+		"Burp 不适用：本次为非 HTTP 测试。",
+		"",
+		"### PoC 脚本（Python）",
+		"",
+		"```python",
+		"print(\"probe result\")",
+		"```",
+	}, "\n")
+	got := ensureDeliveryBurpSection(content, "non-http", false)
+	if !strings.Contains(got, "Burp 不适用：本次为非 HTTP 测试。") || !strings.Contains(got, "### PoC 脚本（Python）") || !strings.Contains(got, "print(\"probe result\")") {
+		t.Fatalf("non-HTTP normalization discarded the PoC: %s", got)
 	}
 }
 

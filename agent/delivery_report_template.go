@@ -119,7 +119,9 @@ HTTP 报告提供完整利用链中的每个原始请求。每个请求先写“
 // Structured draft generation has a JSON contract, while Reporter writes a
 // complete Markdown report. Keeping those formats separate avoids competing
 // output instructions in the same system prompt.
-const DeliveryReportDraftRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportNarrativeQualityGuidance + DeliveryReportDraftNarrativeGuidance + DeliveryReportToneGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + `
+const DeliveryReportNonHTTPPoCGuidance = `非 HTTP、TCP、UDP 或其他原生协议测试仍必须提供独立可执行的 Python PoC；PoC 是代码实现，不依赖 Burp。burp_reproduction 先写“Burp 不适用：本次为非 HTTP 测试。”，再以“### PoC 脚本（Python）”单独提供完整 python 代码块。按已验证证据选择对应协议实现；优先使用 Python 标准库，支持通过命令行传入目标主机、端口和超时，打印可核对的验证结果。PoC 默认只读、低影响，不得加入证据未验证的写入、删除、持久化或后续利用，也不得用占位符或把命令行记录冒充 PoC。非 HTTP PoC 不要求 BURP_PROXY、Burp 回退或 HTTP 请求；Burp 的限制只适用于 HTTP/S 请求包。`
+
+const DeliveryReportDraftRules = DeliveryReportRuntimeGuidance + DeliveryReportChainGuidance + DeliveryReportEvidenceGuidance + DeliveryReportNarrativeQualityGuidance + DeliveryReportDraftNarrativeGuidance + DeliveryReportToneGuidance + DeliveryReportTraceabilityGuidance + DeliveryReportFinalCheckGuidance + DeliveryReportOccurrenceGuidance + DeliveryReportNonHTTPPoCGuidance + `
 
 本次只生成交付报告内容，不调用工具。平台生成标题、含完整向量、分数和等级的 CVSS 4.0 评分行和五节标题；Burp 原始请求只从 burp_reproduction 原文生成，不附加或关联 HTTP 流量。五个正文标题固定按“描述、攻击链路、测试过程、Burp 复现、修复建议”排序。回复必须是单个可由标准 JSON 解析器直接解析的对象：不要添加 Markdown 围栏、解释、前言、推理过程或尾注；字段值均为非空字符串，换行使用 JSON 字符串中的 \\n 转义：
 {"cvss_vector":"","description":"","attack_chain":"","test_process":"","burp_reproduction":"","remediation":""}

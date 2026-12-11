@@ -25,7 +25,6 @@ var (
 	deliveryPlaceholderTerm      = regexp.MustCompile(`(?i)(?:普通用户|管理员|该账号|当前账号|自建|上述|下述|真实|有效|待替换|替换|填写|填入|捕获|会话(?:获取)?|JWT|Token|UID|Base64|AES|SQL|密钥|密码|角色\s*ID|资源\s*ID|用户\s*ID)`)
 	deliveryPlaceholderLiteral   = regexp.MustCompile(`(?i)(?:\breplace(?:[_ -]?with)(?:[_ -][a-z0-9]+)*|\bplaceholder(?:[_ -][a-z0-9]+)*|\bchange[_ -]?me\b|\btodo\b|\bredacted\b|\byour[_ -]?(?:jwt|token|cookie|id|key)\b)`)
 	deliveryHTTPPacketLine       = regexp.MustCompile(`(?mi)^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE)\s+\S+\s+HTTP/\d(?:\.\d)?\s*$`)
-	deliveryPoCProxyFallback     = regexp.MustCompile(`(?is)BURP_PROXY.*127\.0\.0\.1:8080.*except\s+(?:OSError|\([^\n)]*OSError[^\n)]*\)).*return\s+None`)
 	deliveryPoCEncryptFunction   = regexp.MustCompile(`(?im)^\s*def\s+encrypt(?:_|\b)`)
 	deliveryEncryptionAlgorithm  = regexp.MustCompile(`(?im)^\s*(?:[-*+]\s*)?(?:算法(?:与模式)?|加密算法)[：:]\s*\S+`)
 	deliveryEncryptionKeySource  = regexp.MustCompile(`(?im)^\s*(?:[-*+]\s*)?(?:密钥材料(?:来源(?:或派生)?|派生)?|密钥(?:来源(?:或派生)?|派生)?|IV(?:来源(?:或派生)?|派生)?|Nonce(?:来源(?:或派生)?|派生)?)[：:]\s*\S+`)
@@ -588,13 +587,17 @@ func validateDeliveryReportTemplate(report, expectedVector string) error {
 	if problem == "" && burpBodyStart >= 0 {
 		burpBody := report[burpBodyStart:burpBodyEnd]
 		burpNotApplicable := strings.Contains(burpBody, "Burp 不适用")
-		if !burpNotApplicable {
+		if burpNotApplicable {
+			if err := validateDeliveryBurpSupplement(burpBody, true); err != nil {
+				problem = "非 HTTP 测试必须提供可运行的 Python PoC：" + err.Error()
+			}
+		} else {
 			requests, err := validateDeliveryBurpReproduction(report)
 			if err != nil {
 				problem = "“Burp 复现”必须提供完整、可复制的 HTTP 请求：" + err.Error()
 			} else if err := validateDeliveryAttackChainReproduction(report, requests); err != nil {
 				problem = "“攻击链路”必须覆盖 Burp 复现的完整利用顺序：" + err.Error()
-			} else if err := validateDeliveryBurpSupplement(burpBody); err != nil {
+			} else if err := validateDeliveryBurpSupplement(burpBody, false); err != nil {
 				problem = "“Burp 复现”中的加密说明或 PoC 无法复现：" + err.Error()
 			} else if deliveryBurpClaimsActualSend(burpBody) {
 				problem = "Burp 请求仅供工程师复现或复测，不得描述为已通过 Burp 发送或验证"
@@ -614,15 +617,15 @@ func deliveryBurpSubheadingAllowed(heading string) bool {
 	return heading == deliveryEncryptionHeading || heading == deliveryPoCScriptHeading
 }
 
-func validateDeliveryBurpSupplement(burpBody string) error {
+func validateDeliveryBurpSupplement(burpBody string, requirePoC bool) error {
 	sections, err := deliveryBurpSupplementSections(burpBody)
 	if err != nil {
 		return err
 	}
 	encryption, hasEncryption := sections[deliveryEncryptionHeading]
 	poc, hasPoC := sections[deliveryPoCScriptHeading]
-	if hasEncryption && !hasPoC {
-		return fmt.Errorf("记录了加密过程但缺少 Python PoC 脚本")
+	if (requirePoC || hasEncryption) && !hasPoC {
+		return fmt.Errorf("缺少必需的 Python PoC 脚本")
 	}
 	if hasEncryption {
 		if err := validateDeliveryEncryptionProcess(encryption); err != nil {
@@ -711,9 +714,6 @@ func validateDeliveryPoCScript(poc string, requiresEncryption bool) error {
 	script, ok := deliveryPythonCodeBlock(poc)
 	if !ok || strings.TrimSpace(script) == "" {
 		return fmt.Errorf("缺少完整的 Python 代码块")
-	}
-	if !deliveryPoCProxyFallback.MatchString(script) {
-		return fmt.Errorf("PoC 必须默认使用 http://127.0.0.1:8080，并在 Burp 不可用时直连")
 	}
 	if requiresEncryption && (!deliveryPoCEncryptFunction.MatchString(script) || strings.Count(script, "encrypt(") < 2) {
 		return fmt.Errorf("加密场景的 PoC 必须包含并调用 encrypt 函数")

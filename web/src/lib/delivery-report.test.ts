@@ -8,6 +8,58 @@ import test from "node:test";
 
 const cvssVector = "CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N";
 
+test("non-HTTP reports retain a standalone PoC without Burp proxy requirements", () => {
+  const script = [
+    "import argparse",
+    "import socket",
+    "",
+    "parser = argparse.ArgumentParser()",
+    "parser.add_argument('--host', required=True)",
+    "parser.add_argument('--port', required=True, type=int)",
+    "args = parser.parse_args()",
+    "with socket.create_connection((args.host, args.port), timeout=3) as connection:",
+    "    connection.sendall(b'*1\\r\\n$4\\r\\nPING\\r\\n')",
+    "    print(connection.recv(128).decode('ascii', 'replace').strip())",
+  ].join("\n");
+  const source = [
+    "# Redis 未授权访问",
+    `CVSS 4.0：${cvssVector} 8.7（高危）`,
+    "## 漏洞描述",
+    "Redis 服务允许未认证读取配置和键元数据。",
+    "## 攻击链路",
+    "```text",
+    "Redis 端口开放",
+    "   └─ PING 返回 PONG",
+    "```",
+    "## 测试过程",
+    "验证步骤：发送只读 PING 请求。",
+    "验证结果：服务返回 PONG。",
+    "## Burp 复现",
+    "Burp 不适用：本次为非 HTTP 测试。",
+    "### PoC 脚本（Python）",
+    "```python",
+    script,
+    "```",
+    "## 修复建议",
+    "为 Redis 启用认证并限制访问来源。",
+  ].join("\n");
+  const result = prepareDeveloperDeliveryReport(source, {
+    cvssVector,
+    hasDetailedReport: true,
+    reportEvidenceVersion: 1,
+    currentEvidenceVersion: 1,
+  });
+
+  assert.match(result.markdown, /## Burp 复现\n\nBurp 不适用：本次为非 HTTP 测试。/);
+  assert.match(result.markdown, /### PoC 脚本（Python）[\s\S]*```python[\s\S]*PING[\s\S]*```/);
+  assert.doesNotMatch(result.markdown, /默认通过本机 Burp/);
+  assert.doesNotMatch(result.issues.join("\n"), /缺少可运行 PoC/);
+
+  const withoutPoC = source.replace(`### PoC 脚本（Python）\n\`\`\`python\n${script}\n\`\`\`\n`, "");
+  const missing = prepareDeveloperDeliveryReport(withoutPoC, { cvssVector });
+  assert.ok(missing.issues.includes("非 HTTP 报告缺少可运行 PoC 脚本"));
+});
+
 test("HTTP/2 report packets use HTTP/1.1 editor text and retain the source protocol", () => {
   const source = [
     "# 下载接口复核",

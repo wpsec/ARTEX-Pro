@@ -422,7 +422,7 @@ func stripRedundantDeliveryDraftSubheading(content, section string) string {
 func ensureDeliveryBurpSection(content, evidenceTransport string, synthetic bool) string {
 	isNonHTTP := evidenceTransport == "non-http" || evidenceTransport == "non_http"
 	if isNonHTTP || strings.Contains(content, "Burp 不适用") {
-		return ensureDeliveryNonHTTPBurpSection()
+		return ensureDeliveryNonHTTPBurpSection(content)
 	}
 
 	var section strings.Builder
@@ -461,8 +461,18 @@ func deliveryBurpEnsureHostHeader(packet string) (string, bool) {
 	return strings.Join(lines, "\r\n"), true
 }
 
-func ensureDeliveryNonHTTPBurpSection() string {
-	return "Burp 不适用：本次证据为本地命令或终端输出。"
+func ensureDeliveryNonHTTPBurpSection(content string) string {
+	parts := []string{"Burp 不适用：本次为非 HTTP 测试。"}
+	supplements, err := deliveryBurpSupplementSections(content)
+	if err != nil {
+		return strings.Join(append(parts, strings.TrimSpace(content)), "\n\n")
+	}
+	for _, heading := range []string{deliveryEncryptionHeading, deliveryPoCScriptHeading} {
+		if supplement := strings.TrimSpace(supplements[heading]); supplement != "" {
+			parts = append(parts, "### "+heading+"\n\n"+supplement)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func ensureDeliverySyntheticBoundary(content string) string {
