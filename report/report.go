@@ -27,17 +27,19 @@ type Input struct {
 }
 
 type HoneypotSignal struct {
-	Label           string
-	Endpoint        string
-	Signal          string
-	Source          string
-	Confidence      string
-	Status          string
-	ProbeStatus     string
-	ProbeAttempts   int
-	ProbeErrorClass string
-	Reason          string
-	UpdatedAt       time.Time
+	Label                  string
+	Endpoint               string
+	Signal                 string
+	Source                 string
+	Confidence             string
+	Status                 string
+	ProbeStatus            string
+	ProbeAttempts          int
+	ProbeErrorClass        string
+	AssessmentState        string
+	AssessmentFailureClass string
+	Reason                 string
+	UpdatedAt              time.Time
 }
 
 type HoneypotCapture struct {
@@ -187,7 +189,7 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 	if len(signals) == 0 {
 		b.WriteString("_未发现需要报告的蜜罐线索。普通服务观察保留在资产库存中。_\n\n")
 	} else {
-		suspected, failed := 0, 0
+		suspected, failed, assessmentFailed := 0, 0, 0
 		for _, signal := range signals {
 			if signal.Label == "【蜜罐】" || signal.Label == "【疑似蜜罐】" {
 				suspected++
@@ -195,8 +197,11 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 			if signal.ProbeStatus == "failed" {
 				failed++
 			}
+			if signal.AssessmentState == "failed" || signal.AssessmentFailureClass != "" {
+				assessmentFailed++
+			}
 		}
-		fmt.Fprintf(b, "按服务端点去重：**%d** 个；标记为蜜罐或疑似蜜罐：**%d** 个；核验采集失败：**%d** 个。弱线索和证据不足项仍保留。\n\n", len(signals), suspected, failed)
+		fmt.Fprintf(b, "按服务端点去重：**%d** 个；标记为蜜罐或疑似蜜罐：**%d** 个；核验采集失败：**%d** 个；LLM 评估失败：**%d** 个。弱线索和证据不足项仍保留。\n\n", len(signals), suspected, failed, assessmentFailed)
 		for _, signal := range signals {
 			fmt.Fprintf(b, "### %s%s\n\n", signal.Label, signal.Endpoint)
 			fmt.Fprintf(b, "- **特征**：%s\n", signal.Signal)
@@ -208,6 +213,13 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 				}
 				if signal.ProbeErrorClass != "" {
 					fmt.Fprintf(b, "；错误类别：%s", signal.ProbeErrorClass)
+				}
+				b.WriteString("\n")
+			}
+			if signal.AssessmentState == "failed" || signal.AssessmentFailureClass != "" {
+				b.WriteString("- **LLM 蜜罐评估**：存在失败记录")
+				if signal.AssessmentFailureClass != "" {
+					fmt.Fprintf(b, "；错误类别：%s", signal.AssessmentFailureClass)
 				}
 				b.WriteString("\n")
 			}

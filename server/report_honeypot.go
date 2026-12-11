@@ -43,13 +43,22 @@ func (s *Server) taskHoneypotReportData(taskID int64) ([]report.HoneypotSignal, 
 		if risk.ProbeErrorClass != "" {
 			probeErrorClass = safeHoneypotReportLabel(risk.ProbeErrorClass)
 		}
+		assessmentState, assessmentFailureClass := "", ""
+		if assessment != nil {
+			assessmentState = assessment.State
+			if assessment.FailureClass != "" {
+				assessmentFailureClass = safeHoneypotReportLabel(assessment.FailureClass)
+			}
+		}
 		signals = append(signals, report.HoneypotSignal{
 			Label: targetHoneypotReportLabel(risk, assessment), Endpoint: fmt.Sprintf("资产 #%d · %s/%d", risk.AssetID, risk.Scheme, *risk.Port),
 			Signal: targetHoneypotSignalLabel(risk.Signal), Source: safeHoneypotReportLabel(risk.Source),
 			Confidence: safeHoneypotReportLabel(risk.Confidence), Status: targetHoneypotStatusLabel(risk.Status),
 			ProbeStatus: risk.ProbeStatus, ProbeAttempts: risk.ProbeAttempts,
-			ProbeErrorClass: probeErrorClass,
-			Reason:          targetHoneypotReason(risk, assessment), UpdatedAt: risk.UpdatedAt,
+			ProbeErrorClass:        probeErrorClass,
+			AssessmentState:        assessmentState,
+			AssessmentFailureClass: assessmentFailureClass,
+			Reason:                 targetHoneypotReason(risk, assessment), UpdatedAt: risk.UpdatedAt,
 		})
 	}
 	signals = deduplicateTaskHoneypotReportSignals(signals)
@@ -75,6 +84,12 @@ func targetHoneypotReportLabel(risk *db.TaskTargetHoneypot, assessment *db.TaskT
 	if risk.Signal != "service_observation" || risk.Confidence == "high" ||
 		(assessment != nil && assessment.Assessment == "suspected") {
 		return "【疑似蜜罐】"
+	}
+	if assessment != nil && assessment.State == "failed" {
+		if risk.ProbeStatus == "failed" {
+			return "【采集失败】"
+		}
+		return "【评估失败】"
 	}
 	if assessment != nil && (assessment.Assessment == "inconclusive" || assessment.Assessment == "needs_verification") {
 		return "【证据不足】"
@@ -103,7 +118,7 @@ func reportHoneypotLabelPriority(label string) int {
 		return 2
 	case "【待核验】", "【核验中】":
 		return 1
-	case "【采集失败】":
+	case "【采集失败】", "【评估失败】":
 		return 0
 	default:
 		return 0
@@ -143,6 +158,7 @@ func deduplicateTaskHoneypotReportSignals(signals []report.HoneypotSignal) []rep
 	indexes := make(map[string]int, len(signals))
 	labels := make(map[string]map[string]struct{}, len(signals))
 	sources := make(map[string]map[string]struct{}, len(signals))
+	assessmentFailureClasses := make(map[string]map[string]struct{}, len(signals))
 	for _, candidate := range signals {
 		key := candidate.Endpoint
 		index, exists := indexes[key]
@@ -150,14 +166,25 @@ func deduplicateTaskHoneypotReportSignals(signals []report.HoneypotSignal) []rep
 			indexes[key] = len(entries)
 			labels[key] = map[string]struct{}{candidate.Signal: {}}
 			sources[key] = map[string]struct{}{candidate.Source: {}}
+			assessmentFailureClasses[key] = make(map[string]struct{})
+			if candidate.AssessmentFailureClass != "" {
+				assessmentFailureClasses[key][candidate.AssessmentFailureClass] = struct{}{}
+			}
 			entries = append(entries, candidate)
 			continue
 		}
 		current := entries[index]
 		labels[key][candidate.Signal] = struct{}{}
 		sources[key][candidate.Source] = struct{}{}
+		if candidate.AssessmentFailureClass != "" {
+			assessmentFailureClasses[key][candidate.AssessmentFailureClass] = struct{}{}
+		}
 		mergedSignals := sortedReportLabels(labels[key])
 		mergedSources := sortedReportLabels(sources[key])
+		assessmentState := current.AssessmentState
+		if reportHoneypotAssessmentPriority(candidate.AssessmentState) > reportHoneypotAssessmentPriority(assessmentState) {
+			assessmentState = candidate.AssessmentState
+		}
 		better := reportHoneypotLabelPriority(candidate.Label) > reportHoneypotLabelPriority(current.Label) ||
 			(reportHoneypotLabelPriority(candidate.Label) == reportHoneypotLabelPriority(current.Label) &&
 				reportHoneypotConfidencePriority(candidate.Confidence) > reportHoneypotConfidencePriority(current.Confidence)) ||
@@ -186,6 +213,8 @@ func deduplicateTaskHoneypotReportSignals(signals []report.HoneypotSignal) []rep
 		}
 		current.Signal = strings.Join(mergedSignals, "；")
 		current.Source = strings.Join(mergedSources, "、")
+		current.AssessmentState = assessmentState
+		current.AssessmentFailureClass = strings.Join(sortedReportLabels(assessmentFailureClasses[key]), "、")
 		current.ProbeStatus = probeStatus
 		current.ProbeErrorClass = probeErrorClass
 		current.ProbeAttempts = probeAttempts
@@ -193,6 +222,17 @@ func deduplicateTaskHoneypotReportSignals(signals []report.HoneypotSignal) []rep
 		entries[index] = current
 	}
 	return entries
+}
+
+func reportHoneypotAssessmentPriority(state string) int {
+	switch state {
+	case "displayed":
+		return 2
+	case "failed":
+		return 1
+	default:
+		return 0
+	}
 }
 
 func sortedReportLabels(values map[string]struct{}) []string {
@@ -245,6 +285,15 @@ func targetHoneypotStatusLabel(status string) string {
 func targetHoneypotReason(risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) string {
 	if risk.Status == db.TaskTargetHoneypotStatusAvoided || risk.Status == db.TaskTargetHoneypotStatusIsolated {
 		return "蜜罐规避或隔离已生效"
+	}
+	if assessment != nil && assessment.State == "failed" {
+		if risk.Signal == "service_observation" && risk.ProbeStatus == "failed" {
+			return "服务采集与蜜罐评估均失败；不能据此判断正常服务或蜜罐"
+		}
+		if risk.Signal == "service_observation" {
+			return "服务响应已采集，但蜜罐评估失败；不能据此判断正常服务或蜜罐"
+		}
+		return "已有蜜罐线索保留，但 LLM 评估失败，需要复核"
 	}
 	if risk.Signal == "service_observation" && assessment == nil {
 		switch risk.ProbeStatus {

@@ -50,6 +50,12 @@ func TestTargetHoneypotReportSeparatesWeakAndFailedObservations(t *testing.T) {
 			assessment: &db.TaskTargetHoneypotLLMAssessment{Assessment: "inconclusive"},
 			want:       "【证据不足】",
 		},
+		{
+			name:       "failed LLM assessment",
+			risk:       &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", ProbeStatus: "observed"},
+			assessment: &db.TaskTargetHoneypotLLMAssessment{State: "failed", FailureClass: "timeout"},
+			want:       "【评估失败】",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,6 +63,14 @@ func TestTargetHoneypotReportSeparatesWeakAndFailedObservations(t *testing.T) {
 				t.Fatalf("label=%q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTargetHoneypotReasonSeparatesFailedLLMAssessment(t *testing.T) {
+	risk := &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", ProbeStatus: "observed"}
+	assessment := &db.TaskTargetHoneypotLLMAssessment{State: "failed", FailureClass: "timeout"}
+	if got, want := targetHoneypotReason(risk, assessment), "服务响应已采集，但蜜罐评估失败；不能据此判断正常服务或蜜罐"; got != want {
+		t.Fatalf("reason=%q, want %q", got, want)
 	}
 }
 
@@ -70,8 +84,8 @@ func TestTargetHoneypotReasonMatchesHighConfidenceObservation(t *testing.T) {
 func TestDeduplicateTaskHoneypotReportSignalsKeepsEvidenceAndBestProbe(t *testing.T) {
 	endpoint := "资产 #1 · http/9200"
 	got := deduplicateTaskHoneypotReportSignals([]report.HoneypotSignal{
-		{Label: "【弱线索】", Endpoint: endpoint, Signal: "候选端点原始服务观测", Source: "worker", Confidence: "low", ProbeStatus: "failed", ProbeAttempts: 2, ProbeErrorClass: "runner_error"},
-		{Label: "【疑似蜜罐】", Endpoint: endpoint, Signal: "服务行为偏离预期", Source: "detector", Confidence: "medium", ProbeStatus: "observed", ProbeAttempts: 1},
+		{Label: "【弱线索】", Endpoint: endpoint, Signal: "候选端点原始服务观测", Source: "worker", Confidence: "low", ProbeStatus: "failed", ProbeAttempts: 2, ProbeErrorClass: "runner_error", AssessmentState: "failed", AssessmentFailureClass: "timeout"},
+		{Label: "【疑似蜜罐】", Endpoint: endpoint, Signal: "服务行为偏离预期", Source: "detector", Confidence: "medium", ProbeStatus: "observed", ProbeAttempts: 1, AssessmentState: "displayed"},
 		{Label: "【证据不足】", Endpoint: "资产 #1 · http/9190", Signal: "命中诱饵指纹", Source: "detector", Confidence: "low"},
 	})
 	if len(got) != 2 {
@@ -86,7 +100,7 @@ func TestDeduplicateTaskHoneypotReportSignalsKeepsEvidenceAndBestProbe(t *testin
 			t.Fatalf("merged signals %q omit %q", merged.Signal, expected)
 		}
 	}
-	if merged.Source != "detector、worker" || merged.ProbeStatus != "observed" || merged.ProbeAttempts != 2 || merged.ProbeErrorClass != "" {
+	if merged.Source != "detector、worker" || merged.ProbeStatus != "observed" || merged.ProbeAttempts != 2 || merged.ProbeErrorClass != "" || merged.AssessmentState != "displayed" || merged.AssessmentFailureClass != "timeout" {
 		t.Fatalf("merged source or probe state = %#v", merged)
 	}
 }

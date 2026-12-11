@@ -80,13 +80,14 @@ func TestMarkdownReportsHoneypotProbeStatusAndUniqueEndpointCounts(t *testing.T)
 		HoneypotSignals: []HoneypotSignal{{
 			Label: "【采集失败】", Endpoint: "资产 #1 · http/9200", Signal: "候选端点原始服务观测",
 			Source: "worker", Confidence: "low", Status: "待复核", ProbeStatus: "failed",
-			ProbeAttempts: 2, ProbeErrorClass: "runner_error", Reason: "核验采集失败，不作为蜜罐判定",
+			ProbeAttempts: 2, ProbeErrorClass: "runner_error", AssessmentState: "failed",
+			AssessmentFailureClass: "timeout", Reason: "核验采集失败，不作为蜜罐判定",
 		}},
 	})
 	for _, expected := range []string{
-		"按服务端点去重：**1** 个；标记为蜜罐或疑似蜜罐：**0** 个；核验采集失败：**1** 个",
+		"按服务端点去重：**1** 个；标记为蜜罐或疑似蜜罐：**0** 个；核验采集失败：**1** 个；LLM 评估失败：**1** 个",
 		"【采集失败】资产 #1 · http/9200", "采集失败，不能作为正常或蜜罐的判定依据（尝试 2 次）",
-		"错误类别：runner_error", "核验采集失败，不作为蜜罐判定",
+		"错误类别：runner_error", "LLM 蜜罐评估**：存在失败记录；错误类别：timeout", "核验采集失败，不作为蜜罐判定",
 	} {
 		if !strings.Contains(got, expected) {
 			t.Errorf("report omits %q: %s", expected, got)
