@@ -108,6 +108,7 @@ export interface TaskTargetHoneypotLLMAssessment {
     | "fixed_signals_conflict"
     | "prioritize_independent_verification"
     | "confirmed_honeypot_evidence"
+    | "suspicious_behavior"
     | "normal_behavior_explained"
     | "evidence_inconclusive";
   summary_hash: string;
@@ -156,6 +157,11 @@ export interface TaskTargetHoneypot {
     | "service_observation";
   confidence: "low" | "medium" | "high";
   status: "suspected" | "avoided" | "isolated" | "resolved";
+  probe_status?: "not_applicable" | "pending" | "running" | "observed" | "no_response" | "failed";
+  probe_attempts?: number;
+  probe_started_at?: string;
+  probe_completed_at?: string;
+  probe_error_class?: "runner_error";
   verified: boolean;
   verification_basis?:
     | "direct_interaction"

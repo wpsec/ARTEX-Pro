@@ -902,7 +902,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		tools = append(tools, t.reportTargetHoneypotSignal())
 	}
 	if t.targetHoneypotServiceProbe != nil {
-		tools = append(tools, t.probeTargetHoneypotServices())
+		if t.targetHoneypotVerificationRiskID > 0 {
+			tools = append(tools, t.probeTargetHoneypotServices())
+		}
 	}
 	if len(t.approvedServices) > 0 {
 		tools = append(tools, t.approvedServiceRequest(), t.wafw00fProbe())

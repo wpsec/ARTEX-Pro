@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/honeypotrules"
 	"github.com/wpsec/ARTEX-local/runner"
 )
@@ -54,18 +55,20 @@ type sandboxProxyTokenClaims struct {
 	Method         string `json:"method"`
 	HTTPHost       string `json:"http_host,omitempty"`
 	DetectHoneypot bool   `json:"detect_honeypot,omitempty"`
+	TargetAsset    bool   `json:"target_asset,omitempty"`
 	Expires        int64  `json:"expires"`
 }
 
-// EgressPolicyRequest contains only the task identity and connection facts. The
-// gateway intentionally never forwards command text, request bodies, or Runner
-// capabilities to the control-plane policy endpoint.
+// EgressPolicyRequest contains task identity, destination authority, and a
+// sanitized HTTP path. Command text, request bodies, and Runner capabilities
+// never reach the control-plane policy endpoint.
 type EgressPolicyRequest struct {
-	TaskID   int64  `json:"task_id"`
-	IntentID int64  `json:"intent_id,omitempty"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Scheme   string `json:"scheme"`
+	TaskID     int64  `json:"task_id"`
+	IntentID   int64  `json:"intent_id,omitempty"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	Scheme     string `json:"scheme"`
+	TargetPath string `json:"target_path,omitempty"`
 }
 
 // EgressPolicyResponse is deliberately narrow so a denied connection cannot
@@ -74,18 +77,20 @@ type EgressPolicyResponse struct {
 	Allowed        bool   `json:"allowed"`
 	Reason         string `json:"reason,omitempty"`
 	DetectHoneypot bool   `json:"detect_honeypot,omitempty"`
+	TargetAsset    bool   `json:"target_asset,omitempty"`
 }
 
 // EgressHoneypotReport contains only a fixed classifier result and the authority
 // bound by the short-lived egress capability.
 type EgressHoneypotReport struct {
-	TaskID     int64  `json:"task_id"`
-	IntentID   int64  `json:"intent_id,omitempty"`
-	Host       string `json:"host"`
-	Port       int    `json:"port"`
-	Scheme     string `json:"scheme"`
-	Signal     string `json:"signal"`
-	Confidence string `json:"confidence"`
+	TaskID     int64                                `json:"task_id"`
+	IntentID   int64                                `json:"intent_id,omitempty"`
+	Host       string                               `json:"host"`
+	Port       int                                  `json:"port"`
+	Scheme     string                               `json:"scheme"`
+	Signal     string                               `json:"signal"`
+	Confidence string                               `json:"confidence"`
+	Redirects  []runner.HoneypotRedirectDestination `json:"redirects,omitempty"`
 }
 
 type EgressNetworkPoolRequest struct {
@@ -853,17 +858,17 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
 		return
 	}
-	_, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), taskID, intentID, host, port, scheme)
+	targetPath := ""
+	if r.Method != http.MethodConnect {
+		targetPath = egressRequestTargetPath(r)
+	}
+	_, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), taskID, intentID, host, port, scheme, targetPath)
 	if err != nil {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
 		return
 	}
 	if r.Method == http.MethodConnect {
-		if rule, matched := honeypotrules.MatchHost(host); matched {
-			p.denyHoneypotRule(w, taskID, intentID, host, port, "", rule)
-			return
-		}
-		token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, DetectHoneypot: decision.DetectHoneypot})
+		token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, DetectHoneypot: decision.DetectHoneypot, TargetAsset: decision.TargetAsset})
 		if err != nil {
 			http.Error(w, "sandbox egress request could not be authorized", http.StatusInternalServerError)
 			return
@@ -882,27 +887,11 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 	}
 	requestURL := cloneURL(r.URL)
 	requestURL.Scheme = scheme
-	ruleHost, rulePort := host, port
-	rule, matched := honeypotrules.MatchURL(requestURL.String())
-	if !matched && httpHost != r.URL.Host {
-		requestURL.Host = httpHost
-		rule, matched = honeypotrules.MatchURL(requestURL.String())
-		if matched {
-			ruleHost, rulePort, _ = splitEgressHostPort(httpHost, port)
-		}
-	}
-	if matched {
-		if ruleHost == "" || rulePort < 1 {
-			ruleHost, rulePort = host, port
-		}
-		p.denyHoneypotRule(w, taskID, intentID, ruleHost, rulePort, requestURL.EscapedPath(), rule)
-		return
-	}
 	if !markEstablished() {
 		http.Error(w, "sandbox egress registration was revoked", http.StatusForbidden)
 		return
 	}
-	token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, HTTPHost: httpHost, DetectHoneypot: decision.DetectHoneypot || hostDetection})
+	token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, HTTPHost: httpHost, DetectHoneypot: decision.DetectHoneypot || hostDetection, TargetAsset: decision.TargetAsset})
 	if err != nil {
 		http.Error(w, "sandbox egress request could not be authorized", http.StatusInternalServerError)
 		return
@@ -1074,10 +1063,10 @@ func (p *EgressProxy) checkDestination(ctx context.Context, taskID int64, host s
 }
 
 func (p *EgressProxy) checkDestinationWithPolicy(ctx context.Context, taskID int64, host string, port int, scheme string) (netip.Addr, EgressPolicyResponse, error) {
-	return p.checkDestinationWithIntentPolicy(ctx, taskID, 0, host, port, scheme)
+	return p.checkDestinationWithIntentPolicy(ctx, taskID, 0, host, port, scheme, "")
 }
 
-func (p *EgressProxy) checkDestinationWithIntentPolicy(ctx context.Context, taskID, intentID int64, host string, port int, scheme string) (netip.Addr, EgressPolicyResponse, error) {
+func (p *EgressProxy) checkDestinationWithIntentPolicy(ctx context.Context, taskID, intentID int64, host string, port int, scheme, targetPath string) (netip.Addr, EgressPolicyResponse, error) {
 	addresses, err := p.resolveAddresses(ctx, host)
 	if err != nil {
 		return netip.Addr{}, EgressPolicyResponse{}, err
@@ -1097,7 +1086,7 @@ func (p *EgressProxy) checkDestinationWithIntentPolicy(ctx context.Context, task
 	}
 	policyCtx, cancel := context.WithTimeout(ctx, egressPolicyTimeout)
 	defer cancel()
-	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme})
+	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme, TargetPath: targetPath})
 	if err != nil {
 		return netip.Addr{}, EgressPolicyResponse{}, err
 	}
@@ -1125,7 +1114,7 @@ func (p *EgressProxy) authorizeHTTPHostWithIntent(ctx context.Context, taskID, i
 	}
 	policyCtx, cancel := context.WithTimeout(ctx, egressPolicyTimeout)
 	defer cancel()
-	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme})
+	decision, err := p.policy.Authorize(policyCtx, EgressPolicyRequest{TaskID: taskID, IntentID: intentID, Host: host, Port: port, Scheme: scheme, TargetPath: egressRequestTargetPath(r)})
 	if err != nil {
 		return false, err
 	}
@@ -1133,6 +1122,17 @@ func (p *EgressProxy) authorizeHTTPHostWithIntent(ctx context.Context, taskID, i
 		return false, errors.New("HTTP Host is outside task authorization")
 	}
 	return decision.DetectHoneypot, nil
+}
+
+func egressRequestTargetPath(r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
+	path := r.URL.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	return db.SanitizeEgressTargetPath(path)
 }
 
 func (p *EgressProxy) reportHardDeny(taskID, intentID int64, category, ruleID, host string, port int, targetPath string) {
@@ -1164,6 +1164,7 @@ func (p *EgressProxy) reportHardDeny(taskID, intentID int64, category, ruleID, h
 	if err := reporter.ReportDenied(ctx, EgressDenyReport{TaskID: taskID, IntentID: intentID, Category: category, RuleID: ruleID, Host: host, Port: port, TargetPath: targetPath}); err != nil {
 		// Network enforcement already occurred; retry would only let a malicious
 		// Runner amplify control-plane writes when its target is consistently denied.
+		log.Printf("[sandbox-egress] task %d 记录出口拒绝事件失败，分类 %s：%v", taskID, category, err)
 		return
 	}
 }
@@ -1243,7 +1244,6 @@ func (p *EgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request, token st
 	// flow for honeypot correlation after policy authorization.
 	request.Header.Del(sandboxHoneypotHeader)
 	request.Header.Del(honeypotrules.ProxyRuleBlockingHeader)
-	request.Header.Set(honeypotrules.ProxyRuleBlockingHeader, "enabled")
 	if detectHoneypot {
 		request.Header.Set(sandboxHoneypotHeader, "enabled")
 	}
@@ -1400,7 +1400,6 @@ func (p *EgressProxy) dialTrafficProxyTunnel(ctx context.Context, target, token 
 	}
 	request := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
 	request.Header.Set("Proxy-Authorization", sandboxProxyAuthorization(token))
-	request.Header.Set(honeypotrules.ProxyRuleBlockingHeader, "enabled")
 	if detectHoneypot {
 		request.Header.Set(sandboxHoneypotHeader, "enabled")
 	}
@@ -1506,7 +1505,7 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 		http.Error(w, "sandbox egress HTTP host does not match its authorization", http.StatusForbidden)
 		return
 	}
-	address, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), claims.TaskID, claims.IntentID, claims.Host, claims.Port, claims.Scheme)
+	address, decision, err := p.checkDestinationWithIntentPolicy(r.Context(), claims.TaskID, claims.IntentID, claims.Host, claims.Port, claims.Scheme, egressRequestTargetPath(r))
 	if err != nil {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
 		return
@@ -1514,21 +1513,6 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 	hostDetection, err := p.authorizeHTTPHostWithIntent(r.Context(), claims.TaskID, claims.IntentID, r, claims.Host, claims.Port, claims.Scheme)
 	if err != nil {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
-		return
-	}
-	matchURL := cloneURL(r.URL)
-	matchURL.Scheme = claims.Scheme
-	ruleHost, rulePort := claims.Host, claims.Port
-	rule, matched := honeypotrules.MatchURL(matchURL.String())
-	if !matched && requestHost != r.URL.Host {
-		matchURL.Host = requestHost
-		rule, matched = honeypotrules.MatchURL(matchURL.String())
-		if matched {
-			ruleHost, rulePort, _ = splitEgressHostPort(requestHost, claims.Port)
-		}
-	}
-	if matched {
-		p.denyHoneypotRule(w, claims.TaskID, claims.IntentID, ruleHost, rulePort, r.URL.EscapedPath(), rule)
 		return
 	}
 	if !markEstablished() {
@@ -1595,8 +1579,9 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 }
 
 type egressHoneypotClassification struct {
-	Signal     string `json:"signal"`
-	Confidence string `json:"confidence"`
+	Signal     string                               `json:"signal"`
+	Confidence string                               `json:"confidence"`
+	Redirects  []runner.HoneypotRedirectDestination `json:"redirects,omitempty"`
 }
 
 func (p *EgressProxy) serveAuthorizedHoneypotReport(w http.ResponseWriter, r *http.Request, claims sandboxProxyTokenClaims) {
@@ -1665,7 +1650,16 @@ func (p *EgressProxy) serveAuthorizedEgressRuleReport(w http.ResponseWriter, r *
 func validEgressHoneypotClassification(classification egressHoneypotClassification) bool {
 	validSignal := classification.Signal == "deception_fingerprint" || classification.Signal == "interaction_trap" || classification.Signal == "inconsistent_service"
 	validConfidence := classification.Confidence == "low" || classification.Confidence == "medium" || classification.Confidence == "high"
-	return validSignal && validConfidence
+	if !validSignal || !validConfidence || len(classification.Redirects) > 8 ||
+		(len(classification.Redirects) > 0 && (classification.Signal != "interaction_trap" || classification.Confidence != "medium")) {
+		return false
+	}
+	for _, destination := range classification.Redirects {
+		if strings.TrimSpace(destination.Host) == "" || destination.Port < 1 || destination.Port > 65535 {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *EgressProxy) reportHoneypot(ctx context.Context, taskID, intentID int64, host string, port int, scheme string, signal *runner.HoneypotSignal) error {
@@ -1699,10 +1693,6 @@ func (p *EgressProxy) serveAuthorizedConnect(w http.ResponseWriter, r *http.Requ
 	address, err := p.checkDestination(r.Context(), claims.TaskID, claims.Host, claims.Port, claims.Scheme)
 	if err != nil {
 		http.Error(w, "sandbox egress denied", http.StatusForbidden)
-		return
-	}
-	if rule, matched := honeypotrules.MatchHost(claims.Host); matched {
-		p.denyHoneypotRule(w, claims.TaskID, claims.IntentID, claims.Host, claims.Port, "", rule)
 		return
 	}
 	upstream, err := p.dialer.DialContext(r.Context(), "tcp", net.JoinHostPort(address.String(), strconv.Itoa(claims.Port)))

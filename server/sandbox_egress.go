@@ -101,6 +101,11 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "请求目标无效"})
 		return
 	}
+	safeTargetPath := db.SanitizeEgressTargetPath(request.TargetPath)
+	if (request.TargetPath != "" && safeTargetPath != request.TargetPath) || (request.Scheme != "http" && request.TargetPath != "") {
+		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "请求路径无效"})
+		return
+	}
 	request.Host = host
 	task, taskFound := s.m.Task(strconv.FormatInt(request.TaskID, 10))
 	if !taskFound || task == nil || db.IsTaskStopState(task.lifecycleSnapshot().Status) {
@@ -144,9 +149,54 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
 		return
 	}
+	targetAsset := false
+	if task.AntiHoneypotEnabled {
+		at := time.Now()
+		intentID := request.IntentID
+		if intentID > 0 && (request.Scheme == "http" || request.Scheme == "https") {
+			targetURL := request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port)) + "/"
+			_, matchedTargetAsset, err := s.m.Assets().MatchIntentTargetURL(request.TaskID, intentID, targetURL)
+			if err != nil {
+				log.Printf("[sandbox-egress] task %d intent %d 目标端点关联失败: %v", request.TaskID, intentID, err)
+			} else {
+				targetAsset = matchedTargetAsset
+			}
+		}
+		if !targetAsset {
+			activities, err := s.m.PG().TaskEgressActivityMatches(request.TaskID, request.Host, request.Port, at)
+			var direct db.TaskEgressActivityMatch
+			var hasDirect bool
+			if err != nil {
+				log.Printf("[sandbox-egress] task %d Worker 请求关联失败: %v", request.TaskID, err)
+			} else if direct, hasDirect = db.DirectTaskEgressWorkerRequest(activities, at, intentID); hasDirect {
+				if intentID == 0 {
+					intentID = direct.NodeID
+				}
+				if intentID > 0 && request.Scheme != "tcp" {
+					targetURL := request.Scheme + "://" + net.JoinHostPort(request.Host, strconv.Itoa(request.Port)) + "/"
+					_, targetAsset, err = s.m.Assets().MatchIntentTargetURL(request.TaskID, intentID, targetURL)
+					if err != nil {
+						log.Printf("[sandbox-egress] task %d intent %d 目标端点关联失败: %v", request.TaskID, intentID, err)
+						targetAsset = false
+					}
+				}
+			}
+			if hasDirect && intentID > 0 && !targetAsset && request.Scheme == "http" && request.TargetPath != "" && direct.Path == request.TargetPath {
+				induced, err := s.m.PG().TaskEgressDestinationInducedByTargetResponse(request.TaskID, intentID, direct.Worker, request.Host, request.Port, request.TargetPath, at)
+				if err != nil {
+					log.Printf("[sandbox-egress] task %d intent %d 目标诱导关联失败: %v", request.TaskID, intentID, err)
+				} else if induced {
+					s.writeSandboxEgressDenied(request.TaskID, intentID, "target_induced_external", "", request.Host, request.Port, request.TargetPath)
+					writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "蜜罐目标响应诱导访问该外部服务，出口已阻止"})
+					return
+				}
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{
 		Allowed:        true,
 		DetectHoneypot: task.AntiHoneypotEnabled,
+		TargetAsset:    targetAsset,
 	})
 }
 
@@ -193,8 +243,8 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 	}
 	if !matched {
 		if _, err := s.m.PG().AppendTaskSecurityEvent(db.TaskSecurityEventInput{
-			TaskID: report.TaskID, Source: "target_asset", EventType: "target_honeypot_unmapped", Severity: "warning",
-			Detail: "classification=" + report.Signal + "; confidence=" + report.Confidence,
+			TaskID: report.TaskID, IntentID: report.IntentID, Source: "target_asset", EventType: "target_honeypot_unmapped", Severity: "warning",
+			Detail: "classification=" + report.Signal + "/confidence=" + report.Confidence,
 		}); err != nil {
 			log.Printf("[target-honeypot] task %d 保存未匹配检测事件失败: %v", report.TaskID, err)
 			writeErr(w, http.StatusServiceUnavailable, "蜜罐检测事件保存失败")
@@ -261,7 +311,7 @@ func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	safePath := ""
-	if report.Category != "honeypot_rule" && report.TargetPath != "" {
+	if report.Category != "honeypot_rule" && report.Category != "target_induced_external" && report.TargetPath != "" {
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
 		return
 	}
@@ -300,6 +350,8 @@ func validSandboxEgressDenyReport(report sandbox.EgressDenyReport) bool {
 		}
 		_, ok := honeypotrules.Lookup(report.RuleID)
 		return ok
+	case "target_induced_external":
+		return report.RuleID == "" && report.Host != "" && report.Port >= 1 && report.Port <= 65535
 	default:
 		return false
 	}
@@ -345,6 +397,8 @@ func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, rule
 			return false
 		}
 		detail += "/rule_id=" + ruleID
+	}
+	if category == "honeypot_rule" || category == "target_induced_external" {
 		if safePath := db.SanitizeEgressTargetPath(targetPath); safePath != "" {
 			detail += "/path_b64=" + base64.RawURLEncoding.EncodeToString([]byte(safePath))
 		}

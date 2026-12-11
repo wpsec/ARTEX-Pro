@@ -272,7 +272,7 @@ func TestRemoteRunnerReportsRuntimeIntegritySignal(t *testing.T) {
 	}
 }
 
-func TestRemoteRunnerReportsHTTPHoneypotDetection(t *testing.T) {
+func TestRemoteRunnerReportsSelfDeclaredHTTPExchangeToAssessment(t *testing.T) {
 	base := t.TempDir()
 	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
 	if err != nil {
@@ -314,7 +314,7 @@ func TestRemoteRunnerReportsHTTPHoneypotDetection(t *testing.T) {
 	}
 	select {
 	case detection := <-detections:
-		if detection.TaskID != run.TaskID || detection.IntentID != run.IntentID || detection.TargetURL != target.URL || detection.Signal != "deception_fingerprint" || detection.Confidence != "high" {
+		if detection.TaskID != run.TaskID || detection.IntentID != run.IntentID || detection.TargetURL != target.URL || detection.Signal != "service_observation" || detection.Confidence != "low" {
 			t.Fatalf("detection=%+v", detection)
 		}
 	case <-time.After(time.Second):
@@ -322,7 +322,7 @@ func TestRemoteRunnerReportsHTTPHoneypotDetection(t *testing.T) {
 	}
 }
 
-func TestRemoteRunnerReportsBehavioralHTTPHoneypotSignal(t *testing.T) {
+func TestRemoteRunnerLeavesServiceMismatchForAssessment(t *testing.T) {
 	base := t.TempDir()
 	signer, err := runnerpkg.LoadOrCreateSigner(filepath.Join(base, "control", "private.key"), filepath.Join(base, "public", "runner.pub"))
 	if err != nil {
@@ -366,8 +366,8 @@ func TestRemoteRunnerReportsBehavioralHTTPHoneypotSignal(t *testing.T) {
 	if response.HoneypotAvoided {
 		t.Fatal("a single response signal must not avoid the endpoint")
 	}
-	if len(detections) != 1 || detections[0].Signal != "inconsistent_service" || detections[0].Confidence != "low" {
-		t.Fatalf("detections=%+v, want one review-only classification", detections)
+	if len(detections) != 1 || detections[0].Signal != "service_observation" || detections[0].Confidence != "low" {
+		t.Fatalf("detections=%+v, want one raw service observation for the assessment engine", detections)
 	}
 }
 

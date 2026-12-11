@@ -400,7 +400,7 @@ func TestHoneypotServiceToolReplaysPreflightResponseWithoutAnotherRequest(t *tes
 	tools.SetTaskID(12)
 	tools.SetOwnerNode(34)
 	tools.as = &db.AssetStore{}
-	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8080, Scheme: "http"}
+	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, CoverageRiskIDs: []int64{7}, AssetID: 9, Host: "192.0.2.4", Port: 8080, Scheme: "http"}
 	tools.targetHoneypotServiceTargets = func(taskID, intentID int64, limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
 		if taskID != 12 || intentID != 34 || limit != 64 {
 			t.Fatalf("candidate lookup escaped the task intent: task=%d intent=%d limit=%d", taskID, intentID, limit)
@@ -411,7 +411,7 @@ func TestHoneypotServiceToolReplaysPreflightResponseWithoutAnotherRequest(t *tes
 	probeCalls := 0
 	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, got db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
 		probeCalls++
-		if got != target {
+		if !reflect.DeepEqual(got, target) {
 			t.Fatalf("preflight probe target=%+v, want %+v", got, target)
 		}
 		return map[string]any{
@@ -423,7 +423,6 @@ func TestHoneypotServiceToolReplaysPreflightResponseWithoutAnotherRequest(t *tes
 	if completed, failed, err := tools.preflightTargetHoneypotServices(context.Background()); err != nil || completed != 1 || failed != 0 {
 		t.Fatalf("preflight=(%d completed, %d failed), err=%v; want (1, 0)", completed, failed, err)
 	}
-
 	tool := tools.probeTargetHoneypotServices()
 	for _, input := range []string{`{}`, `{"risk_id":7}`} {
 		result, err := tool.Call(context.Background(), []byte(input), nil)
@@ -470,7 +469,7 @@ func TestTargetHoneypotServicePathProbesAreBoundedAndRetryable(t *testing.T) {
 		}
 		return map[string]any{"risk_id": target.RiskID, "http_status": 200}, nil
 	})
-	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8443, Scheme: "https"}
+	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, CoverageRiskIDs: []int64{7}, AssetID: 9, Host: "192.0.2.4", Port: 8443, Scheme: "https"}
 
 	results, completed, failed := tools.runTargetHoneypotServicePathProbes(context.Background(), target, []string{"/login", "/retry", "/login", "/../blocked"})
 	if completed != 1 || failed != 2 || len(results) != 3 {
@@ -532,7 +531,7 @@ func TestHoneypotPathToolOnlyProbesCurrentIntentRisk(t *testing.T) {
 	tools.SetTaskID(12)
 	tools.SetOwnerNode(34)
 	tools.as = &db.AssetStore{}
-	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8443, Scheme: "https"}
+	target := db.TaskTargetHoneypotProbeTarget{RiskID: 7, CoverageRiskIDs: []int64{7}, AssetID: 9, Host: "192.0.2.4", Port: 8443, Scheme: "https"}
 	tools.targetHoneypotServiceTargets = func(taskID, intentID int64, limit int) ([]db.TaskTargetHoneypotProbeTarget, error) {
 		if taskID != 12 || intentID != 34 || limit != 64 {
 			t.Fatalf("candidate lookup escaped the task intent: task=%d intent=%d limit=%d", taskID, intentID, limit)
@@ -544,7 +543,7 @@ func TestHoneypotPathToolOnlyProbesCurrentIntentRisk(t *testing.T) {
 	})
 	var probed []string
 	tools.setTargetHoneypotServicePathProbe(func(_ context.Context, got db.TaskTargetHoneypotProbeTarget, path string) (map[string]any, error) {
-		if got != target {
+		if !reflect.DeepEqual(got, target) {
 			t.Fatalf("probe target=%+v, want %+v", got, target)
 		}
 		probed = append(probed, path)

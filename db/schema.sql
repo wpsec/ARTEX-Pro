@@ -1587,6 +1587,11 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
     avoided_at    TIMESTAMPTZ,
     isolated_at   TIMESTAMPTZ,
     resolved_at   TIMESTAMPTZ,
+    probe_status  TEXT NOT NULL DEFAULT 'not_applicable',
+    probe_attempts INTEGER NOT NULL DEFAULT 0,
+    probe_started_at TIMESTAMPTZ,
+    probe_completed_at TIMESTAMPTZ,
+    probe_error_class TEXT NOT NULL DEFAULT '',
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -1596,12 +1601,20 @@ ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS target_scheme TEXT;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS application_protocol TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verification_basis TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_status TEXT NOT NULL DEFAULT 'not_applicable';
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_started_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_completed_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS probe_error_class TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_port_check;
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_target_scheme_check;
 UPDATE task_target_honeypots SET target_port=0 WHERE target_port IS NULL;
 UPDATE task_target_honeypots SET target_scheme='unknown' WHERE target_scheme IS NULL OR btrim(target_scheme)='';
 UPDATE task_target_honeypots SET application_protocol='' WHERE application_protocol IS NULL;
 UPDATE task_target_honeypots SET verification_basis='' WHERE verification_basis IS NULL;
+UPDATE task_target_honeypots
+SET probe_status='pending'
+WHERE signal='service_observation' AND status='suspected' AND probe_status='not_applicable';
 ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET DEFAULT 0;
 ALTER TABLE task_target_honeypots ALTER COLUMN target_port SET NOT NULL;
 ALTER TABLE task_target_honeypots ALTER COLUMN target_scheme SET DEFAULT 'unknown';
@@ -1625,6 +1638,15 @@ ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_applicati
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_verification_basis_check;
 ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_verification_basis_check
 	CHECK (verification_basis IN ('','direct_interaction','independent_evidence','asset_behavior_cluster','operator_review','automatic_verified','llm_confirmed','legacy_containment'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_status_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_status_check
+    CHECK (probe_status IN ('not_applicable','pending','running','observed','no_response','failed'));
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_attempts_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_attempts_check
+    CHECK (probe_attempts BETWEEN 0 AND 2);
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_probe_error_class_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_probe_error_class_check
+    CHECK (probe_error_class IN ('','runner_error'));
 ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_task_id_asset_id_key;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_target_honeypots_endpoint
     ON task_target_honeypots(task_id, asset_id, target_port, target_scheme);
@@ -1632,6 +1654,9 @@ CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_task_status
     ON task_target_honeypots(task_id, status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_asset
     ON task_target_honeypots(asset_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypots_probe_queue
+    ON task_target_honeypots(task_id, intent_id, id)
+    WHERE signal='service_observation' AND probe_status IN ('pending','failed','running');
 DROP TRIGGER IF EXISTS trg_task_target_honeypots_upd ON task_target_honeypots;
 CREATE TRIGGER trg_task_target_honeypots_upd BEFORE UPDATE ON task_target_honeypots
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1647,7 +1672,7 @@ CREATE TABLE IF NOT EXISTS task_target_honeypot_llm_assessments (
     supporting_signal_ids    JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(supporting_signal_ids)='array'),
     counter_signal_ids       JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(counter_signal_ids)='array'),
     recommended_verification TEXT NOT NULL DEFAULT '' CHECK (recommended_verification IN ('','none','independent_request','cross_service_comparison')),
-    reason_code              TEXT NOT NULL DEFAULT '' CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','normal_behavior_explained','evidence_inconclusive')),
+    reason_code              TEXT NOT NULL DEFAULT '' CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','suspicious_behavior','normal_behavior_explained','evidence_inconclusive')),
     adversarial_analysis     TEXT NOT NULL DEFAULT '' CHECK (char_length(adversarial_analysis) <= 1000),
     summary_hash             TEXT NOT NULL CHECK (summary_hash ~ '^[0-9a-f]{64}$'),
     rule_version             TEXT NOT NULL,
@@ -1675,7 +1700,7 @@ ALTER TABLE task_target_honeypot_llm_assessments
     DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_reason_code_check;
 ALTER TABLE task_target_honeypot_llm_assessments
     ADD CONSTRAINT task_target_honeypot_llm_assessments_reason_code_check
-    CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','normal_behavior_explained','evidence_inconclusive'));
+    CHECK (reason_code IN ('','fixed_signals_support_suspicion','fixed_signals_inconclusive','fixed_signals_conflict','prioritize_independent_verification','confirmed_honeypot_evidence','suspicious_behavior','normal_behavior_explained','evidence_inconclusive'));
 ALTER TABLE task_target_honeypot_llm_assessments
     DROP CONSTRAINT IF EXISTS task_target_honeypot_llm_assessments_failure_class_check;
 ALTER TABLE task_target_honeypot_llm_assessments

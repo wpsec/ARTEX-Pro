@@ -1257,7 +1257,7 @@ func (s *AssetStore) TargetHoneypotRelatedAssets(taskID int64, host string, port
 	SELECT id,type,domain,ip,url,port,service_type,service_name,status_code,content_length,
 	       page_title,favicon_mmh3,technologies
 	FROM eligible
-	WHERE (type='service' AND context_rank<=64) OR (type='endpoint' AND context_rank<=128) OR (type='ip' AND context_rank<=8)
+		WHERE (type='service' AND context_rank<=128) OR (type='endpoint' AND context_rank<=128) OR (type='ip' AND context_rank<=8)
 	ORDER BY CASE WHEN type='service' AND port=$3 THEN 0 WHEN type='endpoint' THEN 1 ELSE 2 END,
 	         port,id`, taskID, host, port, scheme)
 	if err != nil {

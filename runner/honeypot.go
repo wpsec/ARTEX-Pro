@@ -2,11 +2,10 @@ package runner
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/wpsec/ARTEX-local/db"
@@ -19,10 +18,16 @@ type HoneypotSignal struct {
 	Confidence string `json:"confidence"`
 }
 
+type HoneypotRedirectDestination struct {
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
 // HoneypotBodyScanLimit bounds inspection cost for attacker-controlled responses.
 const HoneypotBodyScanLimit = 64 << 10
 
 const honeypotBodyScanLimit = HoneypotBodyScanLimit
+const maxHoneypotRedirectDestinations = 8
 
 // detectHTTPHoneypot preserves the single-signal API for existing callers.
 // The plural API also returns at most one signal for each response.
@@ -37,28 +42,13 @@ func detectHTTPHoneypot(header http.Header, body []byte) *HoneypotSignal {
 // detectHTTPHoneypotSignals emits at most one classification per response so
 // several properties of the same response cannot masquerade as independent evidence.
 func detectHTTPHoneypotSignals(header http.Header, body []byte) []HoneypotSignal {
-	if explicitlyDeclaresHoneypot(header.Values("X-Honeypot")) {
-		return []HoneypotSignal{{Signal: "deception_fingerprint", Confidence: "high"}}
-	}
-	if explicitlyDeclaresAsterInsightHoneypot(header) {
-		return []HoneypotSignal{{Signal: "deception_fingerprint", Confidence: "high"}}
-	}
-
 	if len(body) > honeypotBodyScanLimit {
 		body = body[:honeypotBodyScanLimit]
 	}
 	bodyText := strings.ToLower(string(body))
-	productInHeader, productInBody := observedKnownHoneypotProduct(header, bodyText)
 	staticRuleMatch := isTextResponse(header.Get("Content-Type")) &&
 		(containsSerializedArtifactLure(bodyText) || containsHoneypotInteractionMarker(bodyText))
-	serviceInconsistent := inconsistentHTTPService(header, body)
-
-	if serviceInconsistent {
-		// A single response can be shaped by a proxy or error handler. The control
-		// plane promotes this only when independent behavior corroborates it.
-		return []HoneypotSignal{{Signal: "inconsistent_service", Confidence: "low"}}
-	}
-	if staticRuleMatch || productInHeader || productInBody {
+	if staticRuleMatch {
 		// A signature in one response is not observable target behavior. Keep it
 		// review-only so static rules cannot by themselves trigger endpoint avoidance.
 		return []HoneypotSignal{{Signal: "deception_fingerprint", Confidence: "low"}}
@@ -137,13 +127,50 @@ func redirectsToPublicCollectionService(target *url.URL, locations []string) boo
 	return false
 }
 
-func observedKnownHoneypotProduct(header http.Header, body string) (inHeader, inBody bool) {
-	server := strings.ToLower(header.Get("Server"))
-	for _, product := range knownHoneypotProducts {
-		inHeader = inHeader || strings.Contains(server, product) || headerContains(header, product)
-		inBody = inBody || strings.Contains(body, product)
+func PublicCollectionRedirectDestinations(rawURL string, locations []string) []HoneypotRedirectDestination {
+	target, err := url.Parse(rawURL)
+	if err != nil || target == nil || target.Hostname() == "" || (target.Scheme != "http" && target.Scheme != "https") ||
+		!redirectsToPublicCollectionService(target, locations) {
+		return nil
 	}
-	return inHeader, inBody
+	targetRoot, _ := db.RootDomain(target.Hostname())
+	seen := make(map[HoneypotRedirectDestination]struct{})
+	var destinations []HoneypotRedirectDestination
+	for _, location := range locations {
+		if len(destinations) >= maxHoneypotRedirectDestinations {
+			break
+		}
+		reference, err := url.Parse(strings.TrimSpace(location))
+		if err != nil || reference == nil {
+			continue
+		}
+		resolved := target.ResolveReference(reference)
+		if (resolved.Scheme != "http" && resolved.Scheme != "https") || resolved.Hostname() == "" {
+			continue
+		}
+		host := strings.TrimSuffix(strings.ToLower(resolved.Hostname()), ".")
+		root, _ := db.RootDomain(host)
+		if !db.PublicServiceCollectionDestination(host) || (root != "" && root == targetRoot) {
+			continue
+		}
+		port := 80
+		if resolved.Scheme == "https" {
+			port = 443
+		}
+		if resolved.Port() != "" {
+			port, err = strconv.Atoi(resolved.Port())
+			if err != nil || port < 1 || port > 65535 {
+				continue
+			}
+		}
+		destination := HoneypotRedirectDestination{Host: host, Port: port}
+		if _, duplicate := seen[destination]; duplicate {
+			continue
+		}
+		seen[destination] = struct{}{}
+		destinations = append(destinations, destination)
+	}
+	return destinations
 }
 
 func hasHighHoneypotSignal(signals []HoneypotSignal) bool {
@@ -408,37 +435,6 @@ func readPickleSizedField(body []byte, offset *int, size int) ([]byte, bool) {
 	return value, true
 }
 
-// These combinations were observed on isolated decoy services. They remain
-// review signals because a reverse proxy or a deliberately masked service can
-// also return inconsistent metadata.
-func inconsistentHTTPService(header http.Header, body []byte) bool {
-	text := strings.ToLower(string(body))
-	if strings.EqualFold(strings.TrimSpace(header.Get("Server")), "JSP3/2.0.14") && header.Get("Ohc-Cache-Hit") != "" {
-		if digest := strings.TrimSpace(header.Get("Content-Md5")); digest != "" {
-			decoded, err := base64.StdEncoding.DecodeString(digest)
-			if (err != nil || len(decoded) != 16) && (strings.Contains(text, "apache tomcat/") || strings.Contains(text, "vmware esxi")) {
-				return true
-			}
-		}
-	}
-	var service struct {
-		Status  int     `json:"status"`
-		Name    *string `json:"name"`
-		Cluster string  `json:"cluster_name"`
-		Tagline string  `json:"tagline"`
-		Version struct {
-			Number *string `json:"number"`
-			Lucene string  `json:"lucene_version"`
-		} `json:"version"`
-	}
-	if json.Unmarshal(body, &service) != nil {
-		return false
-	}
-	return service.Status == 200 && service.Name != nil && *service.Name == "" &&
-		service.Cluster == "elasticsearch" && service.Tagline == "You Know, for Search" &&
-		service.Version.Number != nil && *service.Version.Number == "" && service.Version.Lucene != ""
-}
-
 func isTextResponse(contentType string) bool {
 	contentType = strings.ToLower(strings.TrimSpace(contentType))
 	return strings.HasPrefix(contentType, "text/") || strings.HasPrefix(contentType, "application/json")
@@ -462,60 +458,4 @@ func containsHoneypotInteractionMarker(body string) bool {
 		}
 	}
 	return false
-}
-
-func explicitlyDeclaresHoneypot(values []string) bool {
-	for _, value := range values {
-		switch strings.ToLower(strings.TrimSpace(value)) {
-		case "1", "true", "yes", "on", "enabled", "active", "honeypot":
-			return true
-		}
-	}
-	return false
-}
-
-func explicitlyDeclaresAsterInsightHoneypot(header http.Header) bool {
-	poweredBy := strings.ToLower(strings.TrimSpace(header.Get("X-Powered-By")))
-	return strings.HasPrefix(poweredBy, "aster insight/") && strings.TrimSpace(header.Get("X-Aster-Build")) != ""
-}
-
-func headerContains(header http.Header, marker string) bool {
-	for name, values := range header {
-		if strings.Contains(strings.ToLower(name), marker) {
-			return true
-		}
-		for _, value := range values {
-			if strings.Contains(strings.ToLower(value), marker) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-var knownHoneypotProducts = []string{
-	"adbhoney",
-	"artexpot",
-	"citrixhoneypot",
-	"conpot",
-	"cowrie",
-	"dionaea",
-	"elasticpot",
-	"elastichoney",
-	"glastopf",
-	"hfish",
-	"heralding",
-	"hellpot",
-	"honeyd",
-	"honeytrap",
-	"kippo",
-	"mailoney",
-	"medpot",
-	"opencanary",
-	"rdpy",
-	"sentrypeer",
-	"snare",
-	"sshpot",
-	"tanner",
-	"wordpot",
 }

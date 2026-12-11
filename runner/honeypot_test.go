@@ -17,41 +17,35 @@ func TestDetectHTTPHoneypot(t *testing.T) {
 		confidence string
 	}{
 		{
-			name:       "明确协议声明自动规避",
-			header:     http.Header{"X-Honeypot": []string{"enabled"}},
-			confidence: "high",
+			name:   "蜜罐自声明交由评估引擎判断",
+			header: http.Header{"X-Honeypot": []string{"enabled"}},
 		},
 		{
-			name:       "Aster Insight 产品与构建头组合标记高置信诱饵",
-			header:     http.Header{"X-Powered-By": []string{"Aster Insight/5.4.2"}, "X-Aster-Build": []string{"5420.117"}},
-			confidence: "high",
+			name:   "产品和构建头交由评估引擎判断",
+			header: http.Header{"X-Powered-By": []string{"Aster Insight/5.4.2"}, "X-Aster-Build": []string{"5420.117"}},
 		},
 		{
-			name:   "孤立构建头不足以确认诱饵",
+			name:   "孤立构建头交由评估引擎判断",
 			header: http.Header{"X-Aster-Build": []string{"5420.117"}},
 		},
 		{
-			name:       "产品头部与页面重复仍只是低置信规则线索",
-			header:     http.Header{"Server": []string{"HFish/0.5"}},
-			body:       "HFish interaction service",
-			confidence: "low",
+			name:   "产品头部与页面交由评估引擎判断",
+			header: http.Header{"Server": []string{"HFish/0.5"}},
+			body:   "HFish interaction service",
 		},
 		{
-			name:       "产品响应头和页面线索仍只是低置信规则线索",
-			header:     http.Header{"X-HFish": []string{"enabled"}},
-			body:       "HFish interaction service",
-			confidence: "low",
+			name:   "产品专用响应头交由评估引擎判断",
+			header: http.Header{"X-HFish": []string{"enabled"}},
+			body:   "HFish interaction service",
 		},
 		{
-			name:       "仅页面自标识为低置信规则线索",
-			body:       "OpenCanary honeypot service",
-			confidence: "low",
+			name: "页面自标识交由评估引擎判断",
+			body: "OpenCanary honeypot service",
 		},
 		{
-			name:       "孤立产品横幅仅作为低置信复核线索",
-			header:     http.Header{"Server": []string{"HFish/0.5"}},
-			body:       "service unavailable",
-			confidence: "low",
+			name:   "孤立产品横幅交由评估引擎判断",
+			header: http.Header{"Server": []string{"HFish/0.5"}},
+			body:   "service unavailable",
 		},
 		{
 			name:   "关闭声明不触发",
@@ -88,10 +82,10 @@ func TestDetectHTTPHoneypot(t *testing.T) {
 	}
 }
 
-func TestDetectHTTPHoneypotKeepsSingleProductSignalReviewable(t *testing.T) {
+func TestDetectHTTPHoneypotLeavesProductNamesToAssessmentEngine(t *testing.T) {
 	got := detectHTTPHoneypot(http.Header{"Server": []string{"OpenCanary"}}, []byte("service unavailable"))
-	if got == nil || got.Signal != "deception_fingerprint" || got.Confidence != "low" {
-		t.Fatalf("signal=%+v, want deception_fingerprint/low", got)
+	if got != nil {
+		t.Fatalf("product name must not be classified by a fixed rule: %+v", got)
 	}
 
 	got = detectHTTPHoneypot(
@@ -112,8 +106,8 @@ func TestDetectHTTPHoneypotSignalsCountOneObservationPerResponse(t *testing.T) {
 		"Content-Md5":   {"invalid-digest"},
 	}
 	signals := DetectHTTPHoneypotSignalsForURL("https://target.example.test/", header, []byte("<title>Apache Tomcat/8.5.15</title>"))
-	if len(signals) != 1 || signals[0] != (HoneypotSignal{Signal: "inconsistent_service", Confidence: "low"}) {
-		t.Fatalf("signals=%+v, want one review-only inconsistent-service observation", signals)
+	if len(signals) != 0 {
+		t.Fatalf("inconsistent-service templates must reach the assessment engine: %+v", signals)
 	}
 
 	assetSignal := detectHTTPHoneypot(http.Header{"Content-Type": {"text/html"}}, []byte(`<img src="/assets/w-logo-blue.png?ver=1">`))
@@ -341,7 +335,7 @@ func TestDetectHTTPHoneypotForURLIgnoresReduceBytesInsidePickleStrings(t *testin
 	}
 }
 
-func TestRunnerHTTPReturnsOnlyFixedHoneypotSignal(t *testing.T) {
+func TestRunnerHTTPDoesNotHardcodeProductSelfDeclaration(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Honeypot", "active")
 		_, _ = w.Write([]byte("target-body-must-not-be-copied-to-classification"))
@@ -357,7 +351,7 @@ func TestRunnerHTTPReturnsOnlyFixedHoneypotSignal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.HoneypotSignal == nil || response.HoneypotSignal.Confidence != "high" {
+	if response.HoneypotSignal != nil {
 		t.Fatalf("Runner signal=%+v", response.HoneypotSignal)
 	}
 }
@@ -376,30 +370,23 @@ func TestDetectHTTPHoneypotForURLIgnoresGadgetBytesInsidePickleStrings(t *testin
 	}
 }
 
-func TestDetectHTTPHoneypotReportsInconsistentServicesForReview(t *testing.T) {
+func TestDetectHTTPHoneypotLeavesServiceInconsistencyToAssessmentEngine(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		header http.Header
 		body   string
-		want   bool
 	}{
-		{"decoy tomcat", http.Header{"Server": {"JSP3/2.0.14"}, "Ohc-Cache-Hit": {"sample"}, "Content-Md5": {"invalid-digest"}}, "<title>Apache Tomcat/8.5.15</title>", true},
-		{"valid proxy metadata", http.Header{"Server": {"JSP3/2.0.14"}, "Ohc-Cache-Hit": {"sample"}, "Content-Md5": {"1B2M2Y8AsgTpgAmY7PhCfg=="}}, "<title>Apache Tomcat/8.5.15</title>", false},
-		{"single proxy banner", http.Header{"Server": {"JSP3/2.0.14"}}, "<title>VMware ESXi</title>", false},
-		{"incomplete elastic template", nil, `{"status":200,"name":"","cluster_name":"elasticsearch","version":{"number":"","lucene_version":"4.10.2"},"tagline":"You Know, for Search"}`, true},
-		{"normal elastic", nil, `{"status":200,"name":"node-a","cluster_name":"elasticsearch","version":{"number":"1.7.6","lucene_version":"4.10.4"},"tagline":"You Know, for Search"}`, false},
-		{"redacted elastic version", nil, `{"status":200,"name":"node-a","cluster_name":"elasticsearch","tagline":"You Know, for Search"}`, false},
+		{"decoy tomcat", http.Header{"Server": {"JSP3/2.0.14"}, "Ohc-Cache-Hit": {"sample"}, "Content-Md5": {"invalid-digest"}}, "<title>Apache Tomcat/8.5.15</title>"},
+		{"valid proxy metadata", http.Header{"Server": {"JSP3/2.0.14"}, "Ohc-Cache-Hit": {"sample"}, "Content-Md5": {"1B2M2Y8AsgTpgAmY7PhCfg=="}}, "<title>Apache Tomcat/8.5.15</title>"},
+		{"single proxy banner", http.Header{"Server": {"JSP3/2.0.14"}}, "<title>VMware ESXi</title>"},
+		{"incomplete elastic template", nil, `{"status":200,"name":"","cluster_name":"elasticsearch","version":{"number":"","lucene_version":"4.10.2"},"tagline":"You Know, for Search"}`},
+		{"normal elastic", nil, `{"status":200,"name":"node-a","cluster_name":"elasticsearch","version":{"number":"1.7.6","lucene_version":"4.10.4"},"tagline":"You Know, for Search"}`},
+		{"redacted elastic version", nil, `{"status":200,"name":"node-a","cluster_name":"elasticsearch","tagline":"You Know, for Search"}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got := detectHTTPHoneypot(test.header, []byte(test.body))
-			if !test.want {
-				if got != nil {
-					t.Fatalf("unexpected classification: %+v", got)
-				}
-				return
-			}
-			if got == nil || got.Signal != "inconsistent_service" || got.Confidence != "low" {
-				t.Fatalf("classification=%+v", got)
+			if got != nil {
+				t.Fatalf("service inconsistencies must be assessed from the full exchange: %+v", got)
 			}
 		})
 	}

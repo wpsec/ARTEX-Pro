@@ -564,6 +564,14 @@ func TestTargetHoneypotRelatedAssetsReturnsTaskScopedHostServicesAndPortPaths(t 
 	if err != nil {
 		t.Fatal(err)
 	}
+	extraServices := make([]int64, 0, 70)
+	for port := 10000; port < 10070; port++ {
+		serviceID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: fmt.Sprintf("http://%s:%d/", host, port), TaskID: taskID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		extraServices = append(extraServices, serviceID)
+	}
 	path8080, err := assets.UpsertEndpoint(UpsertEndpointReq{URL: "http://" + host + ":8080/login", Method: "GET", TaskID: taskID})
 	if err != nil {
 		t.Fatal(err)
@@ -602,6 +610,20 @@ func TestTargetHoneypotRelatedAssetsReturnsTaskScopedHostServicesAndPortPaths(t 
 	for _, want := range []int64{service8080, ssh22, service9000, path8080, boundIP} {
 		if !got[want] {
 			t.Errorf("same-host context omitted asset %d: %+v", want, related)
+		}
+	}
+	serviceCount := 0
+	for _, asset := range related {
+		if asset.Type == "service" {
+			serviceCount++
+		}
+	}
+	if serviceCount != 73 {
+		t.Fatalf("same-host context returned %d services, want all 73: %+v", serviceCount, related)
+	}
+	for _, serviceID := range extraServices {
+		if !got[serviceID] {
+			t.Errorf("same-host context omitted service above the former cap: %d", serviceID)
 		}
 	}
 	if got[path9000] || got[otherTaskService] || got[unrelatedIP] || got[otherTaskBoundIP] {

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
@@ -152,6 +153,264 @@ func TestTargetHoneypotLLMInputPreservesAndBoundsBody(t *testing.T) {
 	_, payload, err := targetHoneypotLLMSummaryHash(summary)
 	if err != nil || len(payload) > targetHoneypotLLMMaxInputBytes {
 		t.Fatalf("bounded summary size=%d err=%v", len(payload), err)
+	}
+}
+
+func TestTargetHoneypotPriorObservationsAggregateDistinctEndpointExchanges(t *testing.T) {
+	observedAt := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	makeHistory := func(id int64, targetURL, body string, headers map[string][]string) db.TaskTargetHoneypotLLMAssessmentHistoryItem {
+		t.Helper()
+		payload, err := json.Marshal(targetHoneypotLLMSummary{
+			TransportProtocol: "http", Port: 8080, SignalIDs: []string{"target_honeypot:service_observation"},
+			Confidence: "low", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+			HTTPExchangeAvailable: true, TargetURL: targetURL, RequestMethod: http.MethodGet,
+			ResponseStatus: http.StatusOK, ResponseHeaders: headers, ResponseBody: body,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.TaskTargetHoneypotLLMAssessmentHistoryItem{ID: id, CreatedAt: observedAt.Add(time.Duration(id) * time.Minute), AssessmentInput: payload}
+	}
+	items := []db.TaskTargetHoneypotLLMAssessmentHistoryItem{
+		makeHistory(4, "http://target.example.test/login?session=secret-four", strings.Repeat("new response ", 240), map[string][]string{
+			"Content-Type": {"text/html"}, "Set-Cookie": {"session=secret-cookie"},
+			"Location": {"https://bait.example.test/collect?token=secret-location"},
+		}),
+		makeHistory(3, "http://target.example.test/login?session=secret-three", strings.Repeat("new response ", 240), map[string][]string{
+			"Content-Type": {"text/html"}, "Set-Cookie": {"session=secret-cookie"},
+			"Location": {"https://bait.example.test/collect?token=secret-location"},
+		}),
+		makeHistory(2, "http://target.example.test/login?session=secret-two", "different historical response", map[string][]string{
+			"Server": {"fixture-server"},
+		}),
+	}
+	observations, truncated, unavailable := targetHoneypotPriorObservationsFromHistory(items)
+	if len(observations) != 2 || observations[0].AssessmentID != 4 || observations[1].AssessmentID != 2 || truncated || unavailable {
+		t.Fatalf("observations=%+v truncated=%v unavailable=%v", observations, truncated, unavailable)
+	}
+	first := observations[0]
+	if first.RequestPath != "/login?session" || first.TargetURLHash == "" || !first.ResponseBodyTruncated ||
+		len(first.ResponseBody) != targetHoneypotLLMPriorBodyLimit || first.ResponseBodySHA256 == "" {
+		t.Fatalf("historical HTTP fields were not retained and bounded: %+v", first)
+	}
+	cookieHeaders := first.ResponseHeaders["Set-Cookie"]
+	locationHeaders := first.ResponseHeaders["Location"]
+	cookieHashes := first.ResponseHeaderValueHashes["Set-Cookie"]
+	if strings.Contains(first.RequestPath, "secret") || (len(cookieHeaders) > 0 && strings.Contains(cookieHeaders[0], "secret")) ||
+		(len(locationHeaders) > 0 && strings.Contains(locationHeaders[0], "secret")) ||
+		(len(cookieHashes) > 0 && strings.Contains(cookieHashes[0], "secret")) {
+		t.Fatalf("historical URL or sensitive header value leaked: %+v", first)
+	}
+	if len(cookieHashes) != 1 || len(locationHeaders) != 1 || locationHeaders[0] != "https://bait.example.test/collect" {
+		t.Fatalf("sensitive header comparison or lure redirect was lost: %+v", first)
+	}
+
+	port := 8080
+	risk := &db.TaskTargetHoneypot{ID: 5, TaskID: 6, Port: &port, Scheme: "http", Signal: "service_observation", Confidence: "low"}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		TargetURL: "http://target.example.test/current", RequestMethod: http.MethodGet,
+		ResponseStatus: http.StatusOK, ResponseBody: []byte("current response"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary.PriorObservations = observations
+	if _, payload, err := targetHoneypotLLMSummaryHash(summary); err != nil || len(payload) > targetHoneypotLLMMaxInputBytes {
+		t.Fatalf("historical observation payload size=%d err=%v", len(payload), err)
+	}
+}
+
+func TestTargetHoneypotPriorObservationHistoryReportsTruncationAndMalformedRows(t *testing.T) {
+	items := make([]db.TaskTargetHoneypotLLMAssessmentHistoryItem, targetHoneypotLLMPriorFetchLimit)
+	for i := range items {
+		payload, err := json.Marshal(targetHoneypotLLMSummary{
+			TransportProtocol: "http", Port: 8080, SignalIDs: []string{"target_honeypot:service_observation"},
+			Confidence: "low", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+			HTTPExchangeAvailable: true, TargetURL: fmt.Sprintf("http://target.example.test/path/%d", i),
+			RequestMethod: http.MethodGet, ResponseStatus: http.StatusOK, ResponseBody: fmt.Sprintf("response-%d", i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		items[i] = db.TaskTargetHoneypotLLMAssessmentHistoryItem{
+			ID: int64(len(items) - i), CreatedAt: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC).Add(-time.Duration(i) * time.Minute),
+			AssessmentInput: payload,
+		}
+	}
+	items[1].AssessmentInput = []byte("not-json")
+	observations, truncated, unavailable := targetHoneypotPriorObservationsFromHistory(items)
+	if len(observations) != targetHoneypotLLMPriorObservationLimit || !truncated || !unavailable {
+		t.Fatalf("observations=%d truncated=%v unavailable=%v", len(observations), truncated, unavailable)
+	}
+}
+
+func TestTargetHoneypotRelatedEndpointObservationsRetainCrossPortBehavior(t *testing.T) {
+	observedAt := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+	makeHistory := func(riskID, assessmentID int64, port int, body string) db.TaskTargetHoneypotRelatedAssessmentHistoryItem {
+		t.Helper()
+		payload, err := json.Marshal(targetHoneypotLLMSummary{
+			TransportProtocol: "http", Port: port, SignalIDs: []string{"target_honeypot:service_observation"},
+			Confidence: "low", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+			HTTPExchangeAvailable: true, TargetURL: fmt.Sprintf("http://target.example.test:%d/", port),
+			RequestMethod: http.MethodGet, ResponseStatus: http.StatusOK,
+			ResponseHeaders: map[string][]string{"Server": {"shared-stack"}}, ResponseBody: body,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.TaskTargetHoneypotRelatedAssessmentHistoryItem{
+			RiskID: riskID, Port: port, Scheme: "http", ServiceType: "http", ServiceName: fmt.Sprintf("service-%d", port),
+			AssessmentID: assessmentID, CreatedAt: observedAt.Add(time.Duration(assessmentID) * time.Minute), Input: payload,
+		}
+	}
+	items := []db.TaskTargetHoneypotRelatedAssessmentHistoryItem{
+		makeHistory(12, 102, 9205, "same response"),
+		makeHistory(11, 101, 9080, "same response"),
+		{RiskID: 10, Port: 9443, Scheme: "https", AssessmentID: 100, CreatedAt: observedAt, Input: []byte("not-json")},
+	}
+	observations, truncated, unavailable := targetHoneypotRelatedEndpointObservationsFromHistory(items)
+	if len(observations) != 2 || observations[0].Port != 9205 || observations[1].Port != 9080 || truncated || !unavailable {
+		t.Fatalf("related endpoint observations=%+v truncated=%v unavailable=%v", observations, truncated, unavailable)
+	}
+	if observations[0].Observation.ResponseBodySHA256 != observations[1].Observation.ResponseBodySHA256 {
+		t.Fatalf("identical behavior across distinct ports was lost: %+v", observations)
+	}
+	if observations[0].ServiceName != "service-9205" || observations[0].Observation.ResponseHeaders["Server"][0] != "shared-stack" {
+		t.Fatalf("cross-port service context was lost: %+v", observations[0])
+	}
+	withAlias := append(append([]db.TaskTargetHoneypotRelatedAssessmentHistoryItem(nil), items...), makeHistory(9, 99, 9205, "older alias response"))
+	aliased, aliasTruncated, _ := targetHoneypotRelatedEndpointObservationsFromHistory(withAlias)
+	if len(aliased) != 2 || aliased[0].Observation.AssessmentID != 102 || !aliasTruncated {
+		t.Fatalf("duplicate endpoint aliases were counted as independent: %+v truncated=%v", aliased, aliasTruncated)
+	}
+	port := 8080
+	risk := &db.TaskTargetHoneypot{ID: 20, TaskID: 21, Port: &port, Scheme: "http", Signal: "service_observation", Confidence: "low"}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary.RelatedEndpointObservations = observations
+	_, payload, err := targetHoneypotLLMSummaryHash(summary)
+	if err != nil || !strings.Contains(string(payload), "related_endpoint_observations") || !strings.Contains(targetHoneypotLLMSystem, "related_endpoint_observations") {
+		t.Fatalf("cross-port observations did not enter the frozen model input: err=%v", err)
+	}
+
+	oversized := summary
+	oversized.HTTPExchangeAvailable = true
+	oversized.TargetURL = "http://target.example.test:8080/"
+	oversized.RequestMethod = http.MethodGet
+	oversized.ResponseStatus = http.StatusOK
+	oversized.ResponseBody = strings.Repeat("x", targetHoneypotLLMResponseBodyLimit)
+	for index := 0; index < 64; index++ {
+		oversized.RelatedFacts = append(oversized.RelatedFacts, targetHoneypotLLMRelatedFact{
+			FactID: int64(index + 1), IntentID: 22, IntentState: "done",
+			Summary:  strings.Repeat("s", targetHoneypotLLMFactSummaryLimit),
+			Detail:   strings.Repeat("d", targetHoneypotLLMFactDetailLimit),
+			Evidence: strings.Repeat("e", targetHoneypotLLMFactEvidenceLimit), Confidence: "observed",
+		})
+	}
+	for index := 0; index < 3; index++ {
+		oversized.ReviewedCases = append(oversized.ReviewedCases, targetHoneypotReviewedCase{
+			Label: "honeypot", TransportProtocol: "http", Port: 8000 + index,
+			SignalIDs: []string{"target_honeypot:service_observation"}, ResponseBody: strings.Repeat("r", 4096),
+		})
+	}
+	oversized.RelatedEndpointObservations = nil
+	for index := 0; index < targetHoneypotLLMRelatedEndpointObservationLimit; index++ {
+		item := makeHistory(int64(200+index), int64(300+index), 9200+index, strings.Repeat("x", targetHoneypotLLMPriorBodyLimit))
+		observation, _, unavailable := targetHoneypotRelatedEndpointObservationsFromHistory([]db.TaskTargetHoneypotRelatedAssessmentHistoryItem{item})
+		if unavailable || len(observation) != 1 {
+			t.Fatalf("build bounded overflow fixture: observations=%+v unavailable=%v", observation, unavailable)
+		}
+		oversized.RelatedEndpointObservations = append(oversized.RelatedEndpointObservations, observation[0])
+	}
+	if err := targetHoneypotFitRelatedFactsToInput(&oversized); err != nil {
+		t.Fatal(err)
+	}
+	if !oversized.RelatedEndpointObservationsTruncated || len(oversized.RelatedEndpointObservations) >= targetHoneypotLLMRelatedEndpointObservationLimit {
+		t.Fatalf("oversized sibling context was not bounded with a truncation marker: %d truncated=%v",
+			len(oversized.RelatedEndpointObservations), oversized.RelatedEndpointObservationsTruncated)
+	}
+	if _, _, err := targetHoneypotLLMSummaryHash(oversized); err != nil {
+		t.Fatalf("bounded cross-port summary is invalid: %v", err)
+	}
+
+	tooMany := make([]db.TaskTargetHoneypotRelatedAssessmentHistoryItem, targetHoneypotLLMRelatedEndpointObservationFetchLimit)
+	for index := range tooMany {
+		tooMany[index] = makeHistory(int64(index+1), int64(index+1), 10000+index, fmt.Sprintf("response-%d", index))
+	}
+	bounded, truncated, unavailable := targetHoneypotRelatedEndpointObservationsFromHistory(tooMany)
+	if len(bounded) != targetHoneypotLLMRelatedEndpointObservationLimit || !truncated || unavailable {
+		t.Fatalf("cross-port history bounds failed: count=%d truncated=%v unavailable=%v", len(bounded), truncated, unavailable)
+	}
+}
+
+func TestTargetHoneypotHostServiceProfileSummarizesCrossPortDiversity(t *testing.T) {
+	primary := &db.Asset{ID: 1, IP: "192.0.2.10"}
+	assets := make([]db.TargetHoneypotRelatedAsset, 0, 92)
+	for index := 0; index < 90; index++ {
+		status := http.StatusOK
+		assets = append(assets, db.TargetHoneypotRelatedAsset{
+			ID: int64(index + 2), Type: "service", IP: primary.IP, Port: 10000 + index,
+			ServiceType: "http", ServiceName: fmt.Sprintf("web-%02d", index),
+			StatusCode: &status, PageTitle: fmt.Sprintf("Console %02d", index),
+		})
+	}
+	assets = append(assets,
+		db.TargetHoneypotRelatedAsset{
+			ID: 200, Type: "service", IP: primary.IP, Port: 10000,
+			ServiceType: "http", ServiceName: "duplicate-port", PageTitle: "Duplicate endpoint",
+		},
+		db.TargetHoneypotRelatedAsset{
+			ID: 201, Type: "service", IP: "192.0.2.11", Port: 443,
+			ServiceType: "https", ServiceName: "other-host", PageTitle: "Other host",
+		},
+	)
+
+	profile := targetHoneypotHostServiceProfileFromAssets(primary, assets)
+	if profile == nil || profile.EndpointCount != 90 || profile.DistinctPortCount != 90 ||
+		profile.DistinctPageTitleCount != 90 || profile.ProtocolCounts["http"] != 90 ||
+		profile.ServiceTypeCounts["http"] != 90 || profile.HTTPStatusCounts[http.StatusOK] != 90 ||
+		len(profile.PageTitleSamples) != targetHoneypotLLMHostProfileTitleLimit ||
+		len(profile.ServiceNameSamples) != targetHoneypotLLMHostProfileTitleLimit || !profile.SamplesTruncated {
+		t.Fatalf("host service profile lost cross-port features: %+v", profile)
+	}
+	encoded, err := json.Marshal(profile)
+	if err != nil || strings.Contains(string(encoded), primary.IP) {
+		t.Fatalf("host service profile exposed endpoint identity: %s, err=%v", encoded, err)
+	}
+	if !strings.Contains(targetHoneypotLLMSystem, "host_service_profile") {
+		t.Fatal("assessment prompt does not explain the cross-port service profile")
+	}
+	assetIDs := targetHoneypotRelatedAssessmentAssetIDs(primary, assets)
+	assetIDSet := make(map[int64]struct{}, len(assetIDs))
+	for _, assetID := range assetIDs {
+		assetIDSet[assetID] = struct{}{}
+	}
+	if _, ok := assetIDSet[primary.ID]; !ok {
+		t.Fatalf("related assessment asset ids omitted primary asset: %v", assetIDs)
+	}
+	if _, ok := assetIDSet[201]; ok {
+		t.Fatalf("related assessment asset ids included another host: %v", assetIDs)
+	}
+
+	port := 10000
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, Port: &port, Scheme: "http", Source: "worker",
+		Signal: "inconsistent_service", Confidence: "low", Status: db.TaskTargetHoneypotStatusSuspected,
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary.HostServiceProfile = profile
+	if _, payload, err := targetHoneypotLLMSummaryHash(summary); err != nil || !strings.Contains(string(payload), "host_service_profile") {
+		t.Fatalf("cross-port profile was not retained in frozen input: err=%v", err)
+	}
+	invalid := *profile
+	invalid.ProtocolCounts = map[string]int{"http": 89}
+	if err := validateTargetHoneypotHostServiceProfile(&invalid); err == nil {
+		t.Fatal("incomplete protocol counts passed host profile validation")
 	}
 }
 

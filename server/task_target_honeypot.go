@@ -31,8 +31,9 @@ type taskTargetHoneypotReq struct {
 
 type taskTargetHoneypotDTO struct {
 	*db.TaskTargetHoneypot
-	AssetLabel  string                            `json:"asset_label"`
-	ReviewAudit *db.TaskTargetHoneypotReviewAudit `json:"review_audit,omitempty"`
+	AssetLabel    string                              `json:"asset_label"`
+	ReviewAudit   *db.TaskTargetHoneypotReviewAudit   `json:"review_audit,omitempty"`
+	LLMAssessment *db.TaskTargetHoneypotLLMAssessment `json:"llm_assessment,omitempty"`
 }
 
 func targetHoneypotLLMAssessmentRetryable(enabled bool, risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) bool {
@@ -65,7 +66,21 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			return agent.TargetHoneypotReportResult{}, errors.New("规划摘要不能超过 2048 个字符")
 		}
 		if signal.Signal == "service_observation" {
-			return agent.TargetHoneypotReportResult{}, errors.New("普通服务观察只保留在资产库存，不登记为蜜罐线索")
+			candidate, created, err := s.m.pg.RecordTaskTargetHoneypotCandidate(db.TaskTargetHoneypotInput{
+				TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
+				Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
+				Source: source, Signal: signal.Signal, Confidence: signal.Confidence,
+			})
+			if err != nil {
+				return agent.TargetHoneypotReportResult{}, err
+			}
+			if candidate == nil {
+				return agent.TargetHoneypotReportResult{}, errors.New("服务观察未生成蜜罐探测候选")
+			}
+			if created {
+				task.Notify()
+			}
+			return agent.TargetHoneypotReportResult{RiskID: candidate.ID, Status: candidate.Status}, nil
 		}
 		var evidence *targetHoneypotAssessmentEvidence
 		if analysisSummary != "" {
@@ -620,7 +635,7 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索上下文无效")
 	}
 	switch signal.Signal {
-	case "deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service":
+	case "deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service", "service_observation":
 	default:
 		return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索分类无效")
 	}
@@ -1251,9 +1266,13 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 			return agent.TargetHoneypotReportResult{}, err
 		}
 		var target *db.TaskTargetHoneypotProbeTarget
+		scheme := strings.ToLower(strings.TrimSpace(detection.Scheme))
+		if scheme == "" {
+			scheme = "tcp"
+		}
 		for i := range targets {
 			candidate := &targets[i]
-			if candidate.RiskID == detection.RiskID && candidate.Host == detection.Host && candidate.Port == detection.Port && candidate.Scheme == "tcp" {
+			if candidate.RiskID == detection.RiskID && candidate.Host == detection.Host && candidate.Port == detection.Port && candidate.Scheme == scheme {
 				target = candidate
 				break
 			}
@@ -1265,7 +1284,8 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 			return agent.TargetHoneypotReportResult{}, err
 		}
 		evidence := &targetHoneypotAssessmentEvidence{
-			TCPProbeAvailable: true, TCPProbeKind: detection.ProbeKind,
+			TCPProbeAvailable: detection.ProbeKind != "" || len(detection.Response) > 0 || detection.TLS != nil,
+			TCPProbeKind:      detection.ProbeKind,
 			TCPProbeResponse:  append([]byte(nil), detection.Response...),
 			TCPProbeTruncated: detection.Truncated, TCPProbeError: detection.ProbeError,
 			HTTPProbeAttempted: detection.HTTPProbeAttempted, HTTPProbeFailed: detection.HTTPProbeFailed,
@@ -1298,7 +1318,7 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 		}
 		return s.recordTargetHoneypotSignal(task, taskID, "detector", true, agent.TargetHoneypotSignal{
 			TaskID: taskID, IntentID: detection.IntentID, AssetID: target.AssetID,
-			Port: target.Port, Scheme: "tcp", ApplicationProtocol: target.ApplicationProtocol,
+			Port: target.Port, Scheme: scheme, ApplicationProtocol: target.ApplicationProtocol,
 			Signal: "service_observation", Confidence: "low",
 		}, evidence)
 	}
@@ -1361,6 +1381,9 @@ func validateTargetHoneypotTCPHTTPExchange(detection agent.TargetHoneypotTCPDete
 	}
 	if detection.HTTPAllowInvalidTLSCert && parsedURL.Scheme != "https" {
 		return errors.New("Runner TCP 蜜罐 HTTP 试探证书策略无效")
+	}
+	if (target.Scheme == "http" || target.Scheme == "https") && parsedURL.Scheme != target.Scheme {
+		return errors.New("Runner HTTP 蜜罐预检协议与已锚定服务不一致")
 	}
 	return nil
 }
@@ -1774,6 +1797,17 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		writeTaskTargetHoneypotError(w, err)
 		return
 	}
+	riskIDs := make([]int64, 0, len(risks))
+	for _, risk := range risks {
+		if risk != nil {
+			riskIDs = append(riskIDs, risk.ID)
+		}
+	}
+	assessments, err := pg.LatestTaskTargetHoneypotLLMAssessments(taskID, riskIDs)
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
 	assetLabels := make(map[int64]string, len(assets))
 	for _, asset := range assets {
 		assetLabels[asset.ID] = taskTargetHoneypotAssetLabel(asset)
@@ -1795,6 +1829,7 @@ func (s *Server) taskTargetHoneypots(w http.ResponseWriter, r *http.Request) {
 		if audit, ok := reviews[risk.ID]; ok {
 			item.ReviewAudit = &audit
 		}
+		item.LLMAssessment = assessments[risk.ID]
 		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1986,12 +2021,19 @@ func (s *Server) resolveTaskTargetHoneypot(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "风险记录 id 无效")
 		return
 	}
+	previous, err := pg.TaskTargetHoneypotByID(taskID, riskID)
+	if err != nil {
+		writeTaskTargetHoneypotError(w, err)
+		return
+	}
 	risk, err := pg.ResolveTaskTargetHoneypot(taskID, riskID)
 	if err != nil {
 		writeTaskTargetHoneypotError(w, err)
 		return
 	}
-	taskTargetHoneypotLLMAssessmentFeedback(s, taskID, riskID, db.TaskTargetHoneypotLLMAssessmentRejected)
+	if previous.Status == db.TaskTargetHoneypotStatusSuspected {
+		taskTargetHoneypotLLMAssessmentFeedback(s, taskID, riskID, db.TaskTargetHoneypotLLMAssessmentRejected)
+	}
 	writeJSON(w, http.StatusOK, risk)
 }
 
@@ -2015,7 +2057,7 @@ func (s *Server) restoreTaskTargetHoneypot(w http.ResponseWriter, r *http.Reques
 	}); err != nil {
 		log.Printf("[honeypot-avoidance] task %d 写入恢复复核审计事件失败: %v", taskID, err)
 	}
-	taskTargetHoneypotLLMAssessmentFeedback(s, taskID, riskID, db.TaskTargetHoneypotLLMAssessmentRejected)
+	// Restoring an endpoint reopens review; it does not establish a normal label.
 	task.Notify()
 	writeJSON(w, http.StatusOK, risk)
 }

@@ -36,7 +36,7 @@ func (s *Server) taskHoneypotReportData(taskID int64) ([]report.HoneypotSignal, 
 			continue
 		}
 		assessment := assessments[risk.ID]
-		if assessment != nil && assessment.Assessment == "normal" && risk.Status == db.TaskTargetHoneypotStatusSuspected {
+		if assessment != nil && assessment.Assessment == "normal" && risk.Status == db.TaskTargetHoneypotStatusSuspected && risk.Confidence != "low" {
 			continue
 		}
 		label := "【疑似蜜罐】"
@@ -78,6 +78,8 @@ func targetHoneypotSignalLabel(signal string) string {
 		return "服务行为偏离预期"
 	case "corroborated_behavior":
 		return "多个服务呈现关联蜜罐行为"
+	case "service_observation":
+		return "候选端点原始服务观测"
 	default:
 		return "未分类蜜罐线索"
 	}
@@ -109,13 +111,16 @@ func targetHoneypotReason(risk *db.TaskTargetHoneypot, assessment *db.TaskTarget
 	case "confirmed_honeypot":
 		return "LLM 评估确认蜜罐证据，且没有充分的正常行为解释"
 	case "normal":
+		if risk.Confidence == "low" {
+			return "保留低置信度弱线索；当前评估倾向正常服务解释，仍待人工复核"
+		}
 		return "LLM 评估认为该特征可由正常服务行为解释"
 	case "needs_verification":
 		return "现有证据需要独立核验"
 	case "inconclusive":
 		return "当前证据不足以区分蜜罐与正常服务"
 	case "suspected":
-		return "固定蜜罐特征支持怀疑，尚无充分的正常行为解释"
+		return "引擎综合端点响应与关联行为后判断为疑似蜜罐，建议继续核验"
 	default:
 		return "尚无足以解释该特征的正常服务行为记录"
 	}
@@ -144,9 +149,10 @@ func safeHoneypotReportLabel(value string) string {
 }
 
 type honeypotCaptureKey struct {
-	ruleID string
-	host   string
-	port   int
+	category string
+	ruleID   string
+	host     string
+	port     int
 }
 
 type honeypotCaptureAccumulator struct {
@@ -165,18 +171,46 @@ func (s *Server) taskHoneypotCaptureReportData(taskID int64) ([]report.HoneypotC
 			return nil, err
 		}
 		for _, event := range events {
-			if event == nil || event.Category != "honeypot_rule" || event.TargetHost == "" || event.TargetPort < 1 {
+			if event == nil || (event.Category != "honeypot_rule" && event.Category != "target_induced_external") || event.TargetHost == "" || event.TargetPort < 1 {
 				continue
 			}
-			key := honeypotCaptureKey{ruleID: event.RuleID, host: event.TargetHost, port: event.TargetPort}
+			matches, err := s.m.PG().TaskEgressActivityMatches(taskID, event.TargetHost, event.TargetPort, event.CreatedAt)
+			if err != nil {
+				return nil, err
+			}
+			intentID := int64(0)
+			if event.IntentID != nil {
+				intentID = *event.IntentID
+			}
+			if event.Category == "honeypot_rule" {
+				direct, ok := db.DirectTaskEgressWorkerRequest(matches, event.CreatedAt, intentID)
+				if !ok || event.TargetPath == "" || direct.Path != event.TargetPath {
+					continue
+				}
+				if intentID == 0 {
+					intentID = direct.NodeID
+				}
+				induced, err := s.m.PG().TaskEgressDestinationInducedByTargetResponse(taskID, intentID, direct.Worker, event.TargetHost, event.TargetPort, event.TargetPath, event.CreatedAt)
+				if err != nil {
+					return nil, err
+				}
+				if !induced {
+					continue
+				}
+			}
+			key := honeypotCaptureKey{category: event.Category, ruleID: event.RuleID, host: event.TargetHost, port: event.TargetPort}
 			capture := grouped[key]
 			if capture == nil {
 				ruleReason := event.Reason
-				if rule, ok := honeypotrules.Lookup(event.RuleID); ok {
+				label := "【蜜罐捕获】"
+				if event.Category == "target_induced_external" {
+					label = "【目标诱导外连】"
+					ruleReason = "已阻止蜜罐目标诱导访问该外部服务"
+				} else if rule, ok := honeypotrules.Lookup(event.RuleID); ok {
 					ruleReason = rule.Reason
 				}
 				capture = &honeypotCaptureAccumulator{
-					HoneypotCapture: report.HoneypotCapture{Label: "【蜜罐】", RuleID: event.RuleID, Reason: ruleReason, Host: event.TargetHost, Port: event.TargetPort},
+					HoneypotCapture: report.HoneypotCapture{Label: label, RuleID: event.RuleID, Reason: ruleReason, Host: event.TargetHost, Port: event.TargetPort},
 					paths:           make(map[string]int), workers: make(map[string]*report.HoneypotCaptureWorker), activities: make(map[int64]struct{}),
 				}
 				grouped[key] = capture
@@ -197,10 +231,6 @@ func (s *Server) taskHoneypotCaptureReportData(taskID int64) ([]report.HoneypotC
 			}
 			if event.TargetHost == "" || event.TargetPort == 0 {
 				continue
-			}
-			matches, err := s.m.PG().TaskEgressActivityMatches(taskID, event.TargetHost, event.TargetPort, event.CreatedAt)
-			if err != nil {
-				return nil, err
 			}
 			seenForEvent := make(map[int64]struct{}, len(matches))
 			for _, match := range matches {

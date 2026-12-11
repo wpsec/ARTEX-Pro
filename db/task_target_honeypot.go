@@ -54,6 +54,11 @@ type TaskTargetHoneypot struct {
 	AvoidedAt           *time.Time `json:"avoided_at,omitempty"`
 	IsolatedAt          *time.Time `json:"isolated_at,omitempty"`
 	ResolvedAt          *time.Time `json:"resolved_at,omitempty"`
+	ProbeStatus         string     `json:"probe_status"`
+	ProbeAttempts       int        `json:"probe_attempts"`
+	ProbeStartedAt      *time.Time `json:"probe_started_at,omitempty"`
+	ProbeCompletedAt    *time.Time `json:"probe_completed_at,omitempty"`
+	ProbeErrorClass     string     `json:"probe_error_class,omitempty"`
 }
 
 // TaskTargetHoneypotInput accepts fixed labels and an exact service endpoint. The
@@ -169,12 +174,13 @@ func normalizeTaskTargetHoneypotInput(input TaskTargetHoneypotInput) (TaskTarget
 func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHoneypot, error) {
 	var risk TaskTargetHoneypot
 	var intentID, blockRuleID, port sql.NullInt64
-	var verifiedAt, avoidedAt, isolatedAt, resolvedAt sql.NullTime
+	var verifiedAt, avoidedAt, isolatedAt, resolvedAt, probeStartedAt, probeCompletedAt sql.NullTime
 	if err := row.Scan(
 		&risk.ID, &risk.TaskID, &risk.AssetID, &intentID, &risk.Source, &risk.Signal,
 		&risk.Confidence, &risk.Status, &blockRuleID, &risk.CreatedAt, &risk.UpdatedAt,
 		&verifiedAt, &risk.VerificationBasis, &avoidedAt, &isolatedAt, &resolvedAt,
-		&port, &risk.Scheme, &risk.ApplicationProtocol,
+		&port, &risk.Scheme, &risk.ApplicationProtocol, &risk.ProbeStatus, &risk.ProbeAttempts,
+		&probeStartedAt, &probeCompletedAt, &risk.ProbeErrorClass,
 	); err != nil {
 		return nil, err
 	}
@@ -197,6 +203,12 @@ func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHon
 	if resolvedAt.Valid {
 		risk.ResolvedAt = &resolvedAt.Time
 	}
+	if probeStartedAt.Valid {
+		risk.ProbeStartedAt = &probeStartedAt.Time
+	}
+	if probeCompletedAt.Valid {
+		risk.ProbeCompletedAt = &probeCompletedAt.Time
+	}
 	if verifiedAt.Valid {
 		risk.Verified = true
 		risk.VerifiedAt = &verifiedAt.Time
@@ -211,9 +223,9 @@ func scanTaskTargetHoneypot(row interface{ Scan(...any) error }) (*TaskTargetHon
 	return &risk, nil
 }
 
-const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, verified_at, verification_basis, avoided_at, isolated_at, resolved_at, target_port, target_scheme, application_protocol`
+const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal, confidence, status, block_rule_id, created_at, updated_at, verified_at, verification_basis, avoided_at, isolated_at, resolved_at, target_port, target_scheme, application_protocol, probe_status, probe_attempts, probe_started_at, probe_completed_at, probe_error_class`
 
-const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.verified_at, risk.verification_basis, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port, risk.target_scheme, risk.application_protocol`
+const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.verified_at, risk.verification_basis, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port, risk.target_scheme, risk.application_protocol, risk.probe_status, risk.probe_attempts, risk.probe_started_at, risk.probe_completed_at, risk.probe_error_class`
 
 func (d *DB) TaskTargetHoneypotByID(taskID, riskID int64) (*TaskTargetHoneypot, error) {
 	if taskID <= 0 || riskID <= 0 {
@@ -238,7 +250,8 @@ func (d *DB) ListTaskTargetHoneypots(taskID int64) ([]*TaskTargetHoneypot, error
 		return nil, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
 	}
 	rows, err := d.Query(`SELECT `+taskTargetHoneypotCols+`
-		FROM task_target_honeypots WHERE task_id=$1 AND signal <> 'service_observation'
+			FROM task_target_honeypots
+			WHERE task_id=$1 AND (signal <> 'service_observation' OR status <> 'resolved')
 		ORDER BY updated_at DESC, id DESC`, taskID)
 	if err != nil {
 		return nil, err
@@ -294,7 +307,10 @@ func (d *DB) ListTaskTargetHoneypotsFilteredPage(taskID int64, assetIDs []int64,
 			return nil, 0, 0, fmt.Errorf("%w: asset id must be positive", ErrTaskTargetHoneypotInvalid)
 		}
 	}
-	where, args := "task_target_honeypots.task_id=$1 AND task_target_honeypots.signal <> 'service_observation'", []any{taskID}
+	where, args := "task_target_honeypots.task_id=$1", []any{taskID}
+	if matchingIDs == nil {
+		where += " AND task_target_honeypots.signal <> 'service_observation'"
+	}
 	var filters []string
 	switch view {
 	case "":
@@ -1100,8 +1116,8 @@ func (d *DB) RecordTaskTargetHoneypotCandidate(input TaskTargetHoneypotInput) (*
 		}
 	}
 	risk, err := scanTaskTargetHoneypot(d.QueryRow(`
-		INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence, target_port, target_scheme, application_protocol)
-		SELECT task.id, asset.id, $3, $4, $5, $6, $7, $8, $9
+		INSERT INTO task_target_honeypots(task_id, asset_id, intent_id, source, signal, confidence, target_port, target_scheme, application_protocol, probe_status)
+		SELECT task.id, asset.id, $3, $4, $5, $6, $7, $8, $9, 'pending'
 		FROM tasks task
 		JOIN assets asset ON asset.id=$2 AND task.id=ANY(asset.task_ids)
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled

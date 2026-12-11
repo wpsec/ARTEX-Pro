@@ -168,6 +168,7 @@ const EGRESS_DENIAL_CATEGORY_LABELS: Record<string, string> = {
   honeypot_rule: "命中蜜罐捕获特征",
   public_service_collection: "已阻断公开服务身份信息采集",
   target_induced_public_service_collection: "疑似目标诱导公开服务信息采集",
+	target_induced_external: "已阻止蜜罐目标诱导外连",
 };
 
 function securityEventTitle(event: TaskSecurityEvent): string {
@@ -200,6 +201,9 @@ function securityEventDetail(event: TaskSecurityEvent): string {
     details.push(`原因：${event.reason.trim()}`);
   } else if (event.category) {
     details.push(`原因：${EGRESS_DENIAL_CATEGORY_LABELS[event.category] ?? event.category}`);
+  }
+  if (event.category === "honeypot_rule" && event.rule_id === "h21_cnrstar_domain_url_21") {
+    details.push("说明：历史规则按域名直接拦截，未确认由目标诱导");
   }
   if (event.rule_id) details.push(`规则：${event.rule_id}`);
   if (event.target_path) details.push(`路径：${event.target_path}`);
@@ -401,9 +405,27 @@ function TargetHoneypotEndpoint({ risk, fallback }: { risk: TaskTargetHoneypot; 
 
 function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; className: string } {
   if (risk.status === "suspected" && risk.review_audit?.verdict === "inconclusive") {
-    return { label: "已核验 · 证据不足", className: "rounded bg-muted px-1.5 py-0.5 text-xs" };
+    return { label: "疑似蜜罐 · 证据不足", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  }
+  if (risk.status === "suspected" && risk.llm_assessment?.assessment === "suspected") {
+    return { label: "疑似蜜罐 · 待核验", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  }
+  if (
+    risk.status === "suspected" &&
+    (risk.llm_assessment?.assessment === "inconclusive" || risk.llm_assessment?.assessment === "needs_verification")
+  ) {
+    return { label: "疑似蜜罐 · 证据不足", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
+  }
+  if (risk.status === "suspected" && risk.confidence === "low" && risk.llm_assessment?.assessment === "normal") {
+    return { label: "弱线索保留", className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300" };
   }
   if (risk.status === "suspected" && risk.signal === "service_observation") {
+    if (risk.llm_assessment?.state === "failed") {
+      return { label: "待重试识别", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+    }
+    if (risk.llm_assessment?.state === "shadow") {
+      return { label: "引擎评估中", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+    }
     return { label: "待主 Agent 核验", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
   }
   if (risk.status === "avoided") {
@@ -428,6 +450,25 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
     label: "待主 Agent 核验",
     className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
   };
+}
+
+function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string; className: string } | null {
+  if (risk.signal !== "service_observation") return null;
+  switch (risk.probe_status) {
+    case "running":
+      return { label: "正在采集", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+    case "observed":
+      return { label: "响应已采集", className: "rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 text-xs dark:text-emerald-300" };
+    case "no_response":
+      return { label: "未收到响应", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
+    case "failed":
+      return {
+        label: risk.probe_attempts != null && risk.probe_attempts >= 2 ? "采集失败，已达重试上限" : "采集失败，可重试",
+        className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+      };
+    default:
+      return { label: "待采集", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+  }
 }
 
 function targetHoneypotResolveLabel(risk: TaskTargetHoneypot): string {
@@ -457,13 +498,15 @@ const HONEYPOT_FILTERS = {
   candidates: "普通候选",
   pending: "待核验",
   inconclusive: "证据不足",
-  suspicious: "有疑点",
+  suspicious: "疑似蜜罐",
   confirmed: "已确认",
   avoided: "已规避",
   isolated: "已隔离",
   resolved: "已解除",
   unmapped_records: "端点归属不明记录",
 } satisfies Record<TaskTargetHoneypotFilter, string>;
+
+const HONEYPOT_STATUS_FILTERS = ["candidates", "suspicious", "avoided", "isolated", "resolved"] as const;
 
 const HONEYPOT_TOKEN_METRICS = [
   ["input_tokens", "输入 Token"],
@@ -474,7 +517,7 @@ const HONEYPOT_TOKEN_METRICS = [
 
 function HoneypotTokenUsage({ usage }: { usage: TaskTargetHoneypotTokenUsage[] }) {
   return (
-    <details className="rounded-lg border border-border bg-muted/10">
+    <details open className="rounded-lg border border-border bg-muted/10">
       <summary className="cursor-pointer px-3 py-2 text-sm font-medium">核验与任务 Token 用量</summary>
       <div className="grid gap-3 px-3 pb-3 xl:grid-cols-2">
         {usage.map((group) => (
@@ -656,12 +699,8 @@ function TaskTargetHoneypotsCard({
       <CardHeader className="gap-3">
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldAlertIcon className="size-4 text-amber-500" /> 蜜罐识别与规避
-          <span className="font-normal text-muted-foreground text-xs">（主 Agent 派发子 Agent 核验）</span>
         </CardTitle>
         <div className="flex flex-col gap-3">
-          <CardDescription>
-            发现线索后由主 Agent 派发子 Agent 核验，再由主 Agent 更新状态；这里展示状态，隔离仍需人工确认。
-          </CardDescription>
           <TaskCollectionSearch search={search} placeholder="搜索蜜罐资产、端口或识别依据" onSearch={onSearch} />
         </div>
       </CardHeader>
@@ -689,10 +728,9 @@ function TaskTargetHoneypotsCard({
         </fieldset>
         {summary && (
           <fieldset className="flex flex-wrap items-center gap-1.5">
-            <legend className="sr-only">按全任务端点状态筛选</legend>
-            <span className="text-muted-foreground text-xs">全任务端点</span>
-            {(Object.keys(HONEYPOT_FILTERS) as TaskTargetHoneypotFilter[]).map((key) => {
-              if (key === "unmapped_records" && !summary[key] && filter !== key) return null;
+            <legend className="sr-only">按端点类别和处置状态筛选</legend>
+            <span className="text-muted-foreground text-xs">端点统计</span>
+            {HONEYPOT_STATUS_FILTERS.map((key) => {
               const selected = filter === key;
               return (
                 <Button
@@ -725,6 +763,7 @@ function TaskTargetHoneypotsCard({
           <div className="flex flex-col gap-3">
             {visibleRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
+              const probeCoverage = targetHoneypotProbeCoverage(risk);
               const legacy = risk.port == null || risk.scheme === "unknown";
               const missingEndpointFields = [
                 risk.port == null ? "端口" : null,
@@ -751,6 +790,7 @@ function TaskTargetHoneypotsCard({
                       </span>
                       <span className={status.className}>{legacy ? "历史范围" : status.label}</span>
                       {legacy && <span className={status.className}>{status.label}</span>}
+                      {probeCoverage && <span className={probeCoverage.className}>{probeCoverage.label}</span>}
                       <span className="font-medium text-xs">
                         <TargetHoneypotEndpoint fallback={endpoint} risk={risk} />
                       </span>

@@ -73,6 +73,25 @@ func TestSanitizeEgressTargetPath(t *testing.T) {
 	}
 }
 
+func TestTaskResponseMentionsEgressDestinationRequiresExactPath(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		detail string
+		want   bool
+	}{
+		{name: "exact path", detail: `redirect to https://api.example.test/v1/collect`, want: true},
+		{name: "query is not retained", detail: `redirect to https://api.example.test/v1/collect?key=secret`, want: true},
+		{name: "different path", detail: `redirect to https://api.example.test/v1/search`, want: false},
+		{name: "host only", detail: `service api.example.test is available`, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := taskResponseMentionsEgressDestination(test.detail, "api.example.test", 443, "/v1/collect"); got != test.want {
+				t.Fatalf("taskResponseMentionsEgressDestination()=%t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestEgressActivityURLStopsAtCommandBoundaries(t *testing.T) {
 	detail := `curl https://api.github.com/repos/apache/couchdb?token=private && echo done; curl https://api.github.com/repos/apache/another;echo hidden`
 	got := egressActivityURL.FindAllString(detail, -1)

@@ -124,7 +124,7 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		}
 		switch key {
 		case "category":
-			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" || value == "honeypot_rule" {
+			if value == "scope" || value == "intercept" || value == "protected_destination" || value == "target_honeypot" || value == "public_service_collection" || value == "target_induced_public_service_collection" || value == "target_induced_external" || value == "honeypot_rule" {
 				event.Category = value
 			}
 		case "rule_id":
@@ -159,10 +159,43 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 // a Worker call correlated with one captured destination.
 type TaskEgressActivityMatch struct {
 	ActivityID int64
+	NodeID     int64
 	Worker     string
 	Tool       string
 	Path       string
 	CreatedAt  time.Time
+}
+
+const directTaskEgressActivityWindow = 15 * time.Second
+
+// HasDirectTaskEgressWorkerRequest attributes one immediate Worker call that
+// explicitly named the destination; the domain itself is not a blocking signal.
+func HasDirectTaskEgressWorkerRequest(matches []TaskEgressActivityMatch, at time.Time, intentID int64) bool {
+	_, ok := DirectTaskEgressWorkerRequest(matches, at, intentID)
+	return ok
+}
+
+func DirectTaskEgressWorkerRequest(matches []TaskEgressActivityMatch, at time.Time, intentID int64) (TaskEgressActivityMatch, bool) {
+	if at.IsZero() || intentID < 0 {
+		return TaskEgressActivityMatch{}, false
+	}
+	var directMatch TaskEgressActivityMatch
+	directMatches := 0
+	for _, match := range matches {
+		if !strings.HasPrefix(match.Worker, "work#") || (intentID > 0 && match.NodeID != intentID) {
+			continue
+		}
+		delta := at.Sub(match.CreatedAt)
+		if delta < 0 || delta > directTaskEgressActivityWindow {
+			continue
+		}
+		directMatch = match
+		directMatches++
+		if directMatches > 1 {
+			return TaskEgressActivityMatch{}, false
+		}
+	}
+	return directMatch, directMatches == 1
 }
 
 // SanitizeEgressTargetPath keeps a URL path while dropping query strings and
@@ -208,7 +241,7 @@ func (d *DB) TaskEgressActivityMatches(taskID int64, host string, port int, at t
 		return nil, fmt.Errorf("task, endpoint and event time are required")
 	}
 	rows, err := d.Query(`
-		SELECT activity.id, COALESCE(activity.worker,''), COALESCE(activity.tool,''),
+		SELECT activity.id, COALESCE(activity.node_id,0), COALESCE(activity.worker,''), COALESCE(activity.tool,''),
 		       COALESCE(activity.detail,''), activity.created_at
 		FROM tasks task
 		JOIN activity ON activity.exploration_id=task.exploration_id
@@ -227,7 +260,7 @@ func (d *DB) TaskEgressActivityMatches(taskID int64, host string, port int, at t
 	for rows.Next() {
 		var match TaskEgressActivityMatch
 		var detail string
-		if err := rows.Scan(&match.ActivityID, &match.Worker, &match.Tool, &detail, &match.CreatedAt); err != nil {
+		if err := rows.Scan(&match.ActivityID, &match.NodeID, &match.Worker, &match.Tool, &detail, &match.CreatedAt); err != nil {
 			return nil, err
 		}
 		detail = strings.ReplaceAll(detail, `\\/`, `/`)
@@ -236,12 +269,181 @@ func (d *DB) TaskEgressActivityMatches(taskID int64, host string, port int, at t
 			if err != nil || !strings.EqualFold(strings.TrimSuffix(parsed.Hostname(), "."), wantHost) || egressActivityPort(parsed) != port {
 				continue
 			}
-			match.Path = SanitizeEgressTargetPath(parsed.EscapedPath())
+			path := parsed.EscapedPath()
+			if path == "" {
+				path = "/"
+			}
+			match.Path = SanitizeEgressTargetPath(path)
 			matches = append(matches, match)
 			break
 		}
 	}
 	return matches, rows.Err()
+}
+
+// TaskEgressDestinationInducedByTargetResponse requires the exact destination
+// path to appear in a response to an asset anchored to this intent. The raw
+// activity payload remains inside the database layer.
+func (d *DB) TaskEgressDestinationInducedByTargetResponse(taskID, intentID int64, worker, destinationHost string, destinationPort int, targetPath string, at time.Time) (bool, error) {
+	safePath := SanitizeEgressTargetPath(targetPath)
+	if d == nil || taskID <= 0 || intentID <= 0 || !strings.HasPrefix(worker, "work#") || strings.TrimSpace(destinationHost) == "" || destinationPort < 1 || destinationPort > 65535 || safePath == "" || safePath != targetPath || at.IsZero() {
+		return false, fmt.Errorf("task, intent, worker, destination path and event time are required")
+	}
+	rows, err := d.Query(`
+		SELECT source.detail, response.detail
+		FROM tasks task
+		JOIN activity source ON source.exploration_id=task.exploration_id
+		JOIN activity response
+		  ON response.exploration_id=source.exploration_id
+		 AND response.node_id=source.node_id
+		 AND response.worker=source.worker
+		 AND response.kind='tool_result'
+		 AND response.tool_use_id=source.tool_use_id
+		WHERE task.id=$1 AND task.deleted_at IS NULL
+		  AND source.node_id=$2 AND source.worker=$3 AND source.kind='tool_use' AND source.tool_use_id<>''
+		  AND source.created_at BETWEEN $4::timestamptz - interval '2 minutes' AND $4::timestamptz
+		  AND response.created_at BETWEEN source.created_at AND $4::timestamptz
+		ORDER BY response.created_at DESC, response.id DESC
+		LIMIT 100`, taskID, intentID, worker, at)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sourceDetail, responseDetail string
+		if err := rows.Scan(&sourceDetail, &responseDetail); err != nil {
+			return false, err
+		}
+		if !taskResponseMentionsEgressDestination(responseDetail, destinationHost, destinationPort, safePath) {
+			continue
+		}
+		sourceDetail = strings.ReplaceAll(sourceDetail, `\\/`, `/`)
+		for _, rawURL := range egressActivityURL.FindAllString(sourceDetail, 20) {
+			rawURL = strings.TrimRight(rawURL, ".,;)]}\"'")
+			if matches, err := d.TaskIntentTargetURLMatches(taskID, intentID, rawURL); err != nil {
+				return false, err
+			} else if matches {
+				targetURL, err := url.Parse(rawURL)
+				if err != nil || strings.EqualFold(strings.TrimSuffix(targetURL.Hostname(), "."), strings.TrimSuffix(strings.TrimSpace(destinationHost), ".")) {
+					continue
+				}
+				targetRoot, _ := RootDomain(targetURL.Hostname())
+				destinationRoot, _ := RootDomain(destinationHost)
+				if targetRoot != "" && targetRoot == destinationRoot {
+					continue
+				}
+				evidence, err := d.taskIntentTargetURLHasActiveHoneypotEvidence(taskID, intentID, rawURL)
+				if err != nil {
+					return false, err
+				}
+				if evidence {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, rows.Err()
+}
+
+func (d *DB) taskIntentTargetURLHasActiveHoneypotEvidence(taskID, intentID int64, rawURL string) (bool, error) {
+	target, err := parseHoneypotTargetURL(rawURL)
+	if err != nil {
+		return false, nil
+	}
+	parsed, err := url.Parse(target.full)
+	if err != nil {
+		return false, nil
+	}
+	port := 80
+	if parsed.Scheme == "https" {
+		port = 443
+	}
+	if parsed.Port() != "" {
+		port, err = strconv.Atoi(parsed.Port())
+		if err != nil || port < 1 || port > 65535 {
+			return false, nil
+		}
+	}
+	rows, err := d.Query(`
+		SELECT risk.confidence, risk.status, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+		FROM tasks task
+		JOIN exploration_nodes intent
+		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
+		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
+		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+		JOIN task_target_honeypots risk
+		  ON risk.task_id=task.id AND risk.asset_id=asset.id AND risk.target_port=$3 AND risk.target_scheme=$4
+		WHERE task.id=$1 AND task.deleted_at IS NULL AND risk.signal <> 'service_observation'
+		  AND risk.status IN ('suspected','avoided','isolated')`, taskID, intentID, port, parsed.Scheme)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var confidence, status, assetURL, domain, ip string
+		if err := rows.Scan(&confidence, &status, &assetURL, &domain, &ip); err != nil {
+			return false, err
+		}
+		if honeypotTargetMatchScore(target, assetURL, domain, ip) == 0 {
+			continue
+		}
+		if status == TaskTargetHoneypotStatusAvoided || status == TaskTargetHoneypotStatusIsolated ||
+			(status == TaskTargetHoneypotStatusSuspected && (confidence == "medium" || confidence == "high")) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (d *DB) TaskIntentTargetURLMatches(taskID, intentID int64, rawURL string) (bool, error) {
+	target, err := parseHoneypotTargetURL(rawURL)
+	if err != nil {
+		return false, nil
+	}
+	rows, err := d.Query(`
+		SELECT COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+		FROM tasks task
+		JOIN exploration_nodes intent
+		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
+		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
+		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+		WHERE task.id=$1 AND task.deleted_at IS NULL`, taskID, intentID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var assetURL, domain, ip string
+		if err := rows.Scan(&assetURL, &domain, &ip); err != nil {
+			return false, err
+		}
+		if honeypotTargetMatchScore(target, assetURL, domain, ip) > 0 {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func taskResponseMentionsEgressDestination(detail, host string, port int, targetPath string) bool {
+	safeTargetPath := SanitizeEgressTargetPath(targetPath)
+	if safeTargetPath == "" || safeTargetPath != targetPath {
+		return false
+	}
+	wantHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	for _, rawURL := range egressActivityURL.FindAllString(detail, 100) {
+		parsed, err := url.Parse(strings.TrimRight(rawURL, ".,;)]}\"'"))
+		if err != nil || !strings.EqualFold(strings.TrimSuffix(parsed.Hostname(), "."), wantHost) || egressActivityPort(parsed) != port {
+			continue
+		}
+		path := parsed.EscapedPath()
+		if path == "" {
+			path = "/"
+		}
+		if SanitizeEgressTargetPath(path) == safeTargetPath {
+			return true
+		}
+	}
+	return false
 }
 
 func egressActivityPort(parsed *url.URL) int {
@@ -363,6 +565,7 @@ func (d *DB) ListTaskSecurityEventsSearchPage(taskID int64, offset, limit int, e
 				WHEN strpos(detail, 'category=target_honeypot') > 0 THEN '命中蜜罐目标规避规则'
 				WHEN strpos(detail, 'category=honeypot_rule') > 0 THEN '命中蜜罐捕获特征'
 				WHEN strpos(detail, 'category=target_induced_public_service_collection') > 0 THEN '疑似目标诱导公开服务信息采集'
+				WHEN strpos(detail, 'category=target_induced_external') > 0 THEN '已阻止目标诱导外连'
 				WHEN strpos(detail, 'category=public_service_collection') > 0 THEN '已阻断公开服务身份信息采集'
 				ELSE ''
 			END), lower(%[1]s)) > 0

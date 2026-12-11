@@ -51,6 +51,32 @@ type TaskTargetHoneypotLLMAssessmentInput struct {
 	AssessmentInput []byte
 }
 
+type TaskTargetHoneypotLLMAssessmentHistoryItem struct {
+	ID              int64
+	CreatedAt       time.Time
+	AssessmentInput []byte
+}
+
+type TaskTargetHoneypotRelatedAssessmentHistoryItem struct {
+	RiskID       int64
+	Port         int
+	Scheme       string
+	ServiceType  string
+	ServiceName  string
+	AssessmentID int64
+	CreatedAt    time.Time
+	Input        []byte
+}
+
+const maxTaskTargetHoneypotLLMAssessmentHistoryLimit = 32
+const maxTaskTargetHoneypotRelatedAssessmentAssetIDs = 265
+
+type TaskTargetHoneypotReviewedCase struct {
+	State           string
+	AssessmentInput []byte
+	CreatedAt       time.Time
+}
+
 type TaskTargetHoneypotLLMAssessmentResult struct {
 	Assessment              string
 	Confidence              string
@@ -159,6 +185,100 @@ func (d *DB) TaskTargetHoneypotLLMAssessmentInput(taskID, assessmentID int64) ([
 	return input, err
 }
 
+// TaskTargetHoneypotLLMAssessmentHistory returns prior, task-local observations
+// for one exact endpoint assessment. Callers reduce the inputs before replay.
+func (d *DB) TaskTargetHoneypotLLMAssessmentHistory(taskID, riskID int64, limit int) ([]TaskTargetHoneypotLLMAssessmentHistoryItem, error) {
+	if taskID <= 0 || riskID <= 0 || limit <= 0 || limit > maxTaskTargetHoneypotLLMAssessmentHistoryLimit {
+		return nil, fmt.Errorf("%w: invalid LLM assessment history query", ErrTaskTargetHoneypotInvalid)
+	}
+	rows, err := d.Query(`
+		SELECT assessment.id, assessment.created_at, assessment.assessment_input
+		FROM task_target_honeypot_llm_assessments assessment
+		JOIN task_target_honeypots risk
+		  ON risk.id=assessment.risk_id AND risk.task_id=assessment.task_id
+		JOIN tasks task ON task.id=assessment.task_id AND task.deleted_at IS NULL
+		WHERE assessment.task_id=$1 AND assessment.risk_id=$2
+		ORDER BY assessment.id DESC
+		LIMIT $3`, taskID, riskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]TaskTargetHoneypotLLMAssessmentHistoryItem, 0, limit)
+	for rows.Next() {
+		var item TaskTargetHoneypotLLMAssessmentHistoryItem
+		if err := rows.Scan(&item.ID, &item.CreatedAt, &item.AssessmentInput); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// TaskTargetHoneypotRelatedAssessmentHistory returns recent direct exchanges
+// from other task-local endpoint risks whose assets were already resolved as
+// same-host context by the caller.
+func (d *DB) TaskTargetHoneypotRelatedAssessmentHistory(taskID, riskID int64, assetIDs []int64, limit int) ([]TaskTargetHoneypotRelatedAssessmentHistoryItem, error) {
+	if taskID <= 0 || riskID <= 0 || len(assetIDs) == 0 || len(assetIDs) > maxTaskTargetHoneypotRelatedAssessmentAssetIDs || limit <= 0 || limit > maxTaskTargetHoneypotLLMAssessmentHistoryLimit {
+		return nil, fmt.Errorf("%w: invalid related LLM assessment history query", ErrTaskTargetHoneypotInvalid)
+	}
+	seen := make(map[int64]struct{}, len(assetIDs))
+	for _, assetID := range assetIDs {
+		if assetID <= 0 {
+			return nil, fmt.Errorf("%w: invalid related asset id", ErrTaskTargetHoneypotInvalid)
+		}
+		if _, exists := seen[assetID]; exists {
+			continue
+		}
+		seen[assetID] = struct{}{}
+	}
+	rows, err := d.Query(`
+		WITH latest AS (
+			SELECT DISTINCT ON (risk.id)
+				risk.id AS risk_id, risk.target_port, risk.target_scheme,
+				COALESCE(asset.service_type,'') AS service_type,
+				COALESCE(asset.service_name,'') AS service_name,
+				assessment.id AS assessment_id, assessment.created_at, assessment.assessment_input
+			FROM task_target_honeypots risk
+			JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
+			JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+			JOIN task_target_honeypot_llm_assessments assessment
+			  ON assessment.task_id=risk.task_id AND assessment.risk_id=risk.id
+			WHERE risk.task_id=$1 AND risk.id<>$2 AND risk.asset_id=ANY($3::bigint[])
+			  AND risk.target_port BETWEEN 1 AND 65535
+			  AND octet_length(assessment.assessment_input) <= 262144
+			  AND ((assessment.assessment_input::jsonb->>'http_exchange_available')='true'
+			       OR (assessment.assessment_input::jsonb->>'tcp_probe_available')='true')
+			ORDER BY risk.id, assessment.id DESC
+		)
+		SELECT risk_id,target_port,target_scheme,service_type,service_name,assessment_id,created_at,assessment_input
+		FROM latest
+		ORDER BY created_at DESC,assessment_id DESC
+		LIMIT $4`, taskID, riskID, assetIDs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]TaskTargetHoneypotRelatedAssessmentHistoryItem, 0, limit)
+	for rows.Next() {
+		var item TaskTargetHoneypotRelatedAssessmentHistoryItem
+		if err := rows.Scan(&item.RiskID, &item.Port, &item.Scheme, &item.ServiceType, &item.ServiceName,
+			&item.AssessmentID, &item.CreatedAt, &item.Input); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 func marshalTaskTargetHoneypotLLMSignalIDs(ids []string) ([]byte, error) {
 	if len(ids) > 8 {
 		return nil, fmt.Errorf("%w: too many LLM assessment signal ids", ErrTaskTargetHoneypotInvalid)
@@ -199,14 +319,14 @@ func normalizeTaskTargetHoneypotLLMAssessmentResult(result TaskTargetHoneypotLLM
 	}
 	switch result.ReasonCode {
 	case "fixed_signals_support_suspicion", "fixed_signals_inconclusive", "fixed_signals_conflict", "prioritize_independent_verification",
-		"confirmed_honeypot_evidence", "normal_behavior_explained", "evidence_inconclusive":
+		"confirmed_honeypot_evidence", "suspicious_behavior", "normal_behavior_explained", "evidence_inconclusive":
 	default:
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: invalid LLM reason code", ErrTaskTargetHoneypotInvalid)
 	}
 	if (result.Assessment == "needs_verification" || result.Assessment == "inconclusive") && result.RecommendedVerification == "none" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: verification assessment needs a recommendation", ErrTaskTargetHoneypotInvalid)
 	}
-	if result.Assessment != "needs_verification" && result.Assessment != "inconclusive" && result.RecommendedVerification != "none" {
+	if result.Assessment != "needs_verification" && result.Assessment != "inconclusive" && result.Assessment != "suspected" && result.RecommendedVerification != "none" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: non-verification assessment cannot request verification", ErrTaskTargetHoneypotInvalid)
 	}
 	if result.LatencyMS < 0 || result.LatencyMS > 120000 || len(result.ModelID) > 256 || len([]rune(result.AdversarialAnalysis)) > 1000 {
@@ -228,6 +348,7 @@ func normalizeTaskTargetHoneypotLLMAssessmentResult(result TaskTargetHoneypotLLM
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: inconclusive or verification assessment cannot have high confidence", ErrTaskTargetHoneypotInvalid)
 	}
 	if result.Assessment == "confirmed_honeypot" && result.ReasonCode != "confirmed_honeypot_evidence" ||
+		result.Assessment == "suspected" && result.ReasonCode != "suspicious_behavior" && result.ReasonCode != "fixed_signals_support_suspicion" ||
 		result.Assessment == "normal" && result.ReasonCode != "normal_behavior_explained" ||
 		result.Assessment == "inconclusive" && result.ReasonCode != "evidence_inconclusive" && result.ReasonCode != "prioritize_independent_verification" {
 		return TaskTargetHoneypotLLMAssessmentResult{}, fmt.Errorf("%w: LLM reason code does not match assessment", ErrTaskTargetHoneypotInvalid)
@@ -282,10 +403,10 @@ func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTarget
 // action in the same transaction so a confirmed verdict cannot be stored without
 // its corresponding isolation rule.
 func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentID int64) (*TaskTargetHoneypotIsolation, bool, error) {
-	var riskStatus, assessment, confidence, assessmentState string
+	var riskStatus, riskConfidence, riskSignal, assessment, confidence, assessmentState string
 	var enabled bool
 	err := tx.QueryRow(`
-		SELECT risk.status, task.anti_honeypot_enabled, llm.assessment, llm.confidence, llm.state
+		SELECT risk.status, risk.confidence, risk.signal, task.anti_honeypot_enabled, llm.assessment, llm.confidence, llm.state
 		FROM task_target_honeypots risk
 		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
 		JOIN task_target_honeypot_llm_assessments llm ON llm.task_id=risk.task_id AND llm.risk_id=risk.id
@@ -296,7 +417,7 @@ func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentI
 			ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
 		  )
 		FOR UPDATE OF task, risk, llm`, taskID, riskID, assessmentID).
-		Scan(&riskStatus, &enabled, &assessment, &confidence, &assessmentState)
+		Scan(&riskStatus, &riskConfidence, &riskSignal, &enabled, &assessment, &confidence, &assessmentState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -310,7 +431,7 @@ func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentI
 	var result *TaskTargetHoneypotIsolation
 	if assessment == "confirmed_honeypot" && confidence == "high" {
 		result, err = containTaskTargetHoneypotTx(tx, taskID, riskID, llmConfirmedTargetHoneypotIsolation)
-	} else if assessment == "normal" && confidence == "high" {
+	} else if assessment == "normal" && confidence == "high" && (riskConfidence != "low" || riskSignal == "service_observation") {
 		_, err = tx.Exec(`
 			UPDATE task_target_honeypots
 			SET status='resolved', resolved_at=now(), verified_at=NULL, verification_basis=''
@@ -379,6 +500,45 @@ func (d *DB) LatestTaskTargetHoneypotLLMAssessments(taskID int64, riskIDs []int6
 		out[assessment.RiskID] = assessment
 	}
 	return out, rows.Err()
+}
+
+// ReviewedTaskTargetHoneypotCases returns bounded, human-reviewed examples from
+// this local control-plane database. Raw inputs stay inside the assessment
+// pipeline and callers must reduce them before building a new model prompt.
+func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]TaskTargetHoneypotReviewedCase, error) {
+	if excludeTaskID <= 0 || limit <= 0 || limit > 32 {
+		return nil, fmt.Errorf("%w: invalid reviewed honeypot case query", ErrTaskTargetHoneypotInvalid)
+	}
+	rows, err := d.Query(`
+		WITH reviewed AS (
+			SELECT DISTINCT ON (assessment.risk_id)
+				assessment.risk_id, assessment.state, assessment.assessment_input, assessment.created_at, assessment.id
+			FROM task_target_honeypot_llm_assessments assessment
+			JOIN tasks task ON task.id=assessment.task_id AND task.deleted_at IS NULL
+			JOIN task_target_honeypots risk ON risk.id=assessment.risk_id AND risk.task_id=assessment.task_id
+			WHERE task.id<>$1
+			  AND ((assessment.state='accepted' AND risk.status='isolated') OR
+			       (assessment.state='rejected' AND risk.status='resolved'))
+			  AND octet_length(assessment.assessment_input) <= 262144
+			ORDER BY assessment.risk_id, assessment.created_at DESC, assessment.id DESC
+		)
+		SELECT state, assessment_input, created_at
+		FROM reviewed
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2`, excludeTaskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cases := make([]TaskTargetHoneypotReviewedCase, 0, limit)
+	for rows.Next() {
+		var item TaskTargetHoneypotReviewedCase
+		if err := rows.Scan(&item.State, &item.AssessmentInput, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		cases = append(cases, item)
+	}
+	return cases, rows.Err()
 }
 
 // SetTaskTargetHoneypotLLMAssessmentFeedback mirrors a final operator action

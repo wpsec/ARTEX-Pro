@@ -550,6 +550,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		TaskID: taskID, IntentID: intent.ID, WorkingDir: runDir, ProxyAddr: runProxyAddr, ProxyCACert: w.proxyCACert,
 		TargetHoneypotDetectionReporter: w.targetHoneypotHTTPReporter,
 	}
+	if !verificationIntent && w.targetHoneypotReporter != nil {
+		httpProbe, canProbeHTTP := runner.(TaskHTTPExecutor)
+		tcpProbe, canProbeTCP := runner.(TaskTCPProbeExecutor)
+		if canProbeHTTP || canProbeTCP {
+			tsx.SetTargetHoneypotServiceProbe(func(probeCtx context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+				return w.probeTargetHoneypotService(probeCtx, taskID, intent.ID, commandRun, target, httpProbe, canProbeHTTP, tcpProbe, canProbeTCP)
+			})
+		}
+	}
 	if verificationIntent && w.targetHoneypotReporter != nil {
 		tsx.SetTargetHoneypotVerificationRiskID(verificationRiskID)
 		assetIDs := intentAssetIDs(intent)
@@ -588,6 +597,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	} else if verificationIntent {
 		verificationEvidence = fmt.Sprintf("risk_id=%d；专用 Runner 不支持该协议的只读预检，未取得端点响应。当前没有足够证据判断是否为蜜罐。", verificationRiskID)
+	} else if tsx.targetHoneypotServiceProbe != nil {
+		probed, failed, err := tsx.preflightTargetHoneypotServices(ctx)
+		if err != nil {
+			log.Printf("[target-honeypot] task %d intent %d service preflight failed: %v", taskID, intent.ID, err)
+		} else {
+			log.Printf("[target-honeypot] task %d intent %d service preflight probed=%d failed=%d", taskID, intent.ID, probed, failed)
+		}
 	}
 	domainTools := tsx.WorkerTools()
 	if verificationIntent {
@@ -828,21 +844,71 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 				commandRun.TargetHoneypotTCPProbe = &observation
 			}
 		}
-		response, err := httpProbe.ExecuteHTTP(ctx, commandRun, runpkg.HTTPRequest{
+		request := runpkg.HTTPRequest{
 			Method: http.MethodGet, URL: target.TargetURL, TimeoutMS: 4000,
-			CaptureHoneypotEvidence: target.Scheme == "https",
+			CaptureHoneypotEvidence: true,
 			AllowInvalidTLSCert:     target.Scheme == "https",
-		})
+		}
+		httpRun := commandRun
+		if w.targetHoneypotTCPReporter != nil {
+			httpRun.TargetHoneypotDetectionReporter = nil
+		}
+		response, err := httpProbe.ExecuteHTTP(ctx, httpRun, request)
 		if err != nil {
 			return nil, err
 		}
+		if w.targetHoneypotTCPReporter != nil {
+			detection := TargetHoneypotTCPDetection{
+				TaskID: taskID, IntentID: intentID, RiskID: target.RiskID,
+				Host: target.Host, Port: target.Port, Scheme: target.Scheme,
+				ApplicationProtocol: target.ApplicationProtocol, HTTPProbeAttempted: true,
+			}
+			if response.IsError {
+				detection.HTTPProbeFailed = true
+			} else {
+				detection.HTTPURL = target.TargetURL
+				detection.HTTPMethod = request.Method
+				detection.HTTPRequestHeaders = request.Headers
+				detection.HTTPStatus = response.Status
+				detection.HTTPBody = []byte(response.Body)
+				detection.HTTPAllowInvalidTLSCert = request.AllowInvalidTLSCert
+				if response.HoneypotEvidence != nil {
+					detection.HTTPHeaders = response.HoneypotEvidence.Headers
+					detection.HTTPBody = append([]byte(nil), response.HoneypotEvidence.Body...)
+					detection.HTTPBodyTruncated = response.HoneypotEvidence.BodyTruncated
+				}
+				if signal := targetHoneypotPreferredHTTPSignal(response); signal != nil {
+					detection.HTTPDetectionSignal = signal.Signal
+					detection.HTTPDetectionConfidence = signal.Confidence
+				}
+			}
+			if commandRun.TargetHoneypotTCPProbe != nil {
+				detection.TLS = commandRun.TargetHoneypotTCPProbe.TLS
+			}
+			if _, err := w.targetHoneypotTCPReporter(detection); err != nil {
+				return nil, err
+			}
+		}
 		body, truncated := targetHoneypotProbeBody(response.Body)
+		observationStatus := "no_response"
+		evidenceHeaders := 0
+		evidenceBody := 0
+		if response.HoneypotEvidence != nil {
+			evidenceHeaders = len(response.HoneypotEvidence.Headers)
+			evidenceBody = len(response.HoneypotEvidence.Body)
+		}
+		if response.Status > 0 || response.Body != "" || evidenceHeaders > 0 || evidenceBody > 0 ||
+			(commandRun.TargetHoneypotTCPProbe != nil && commandRun.TargetHoneypotTCPProbe.TLS != nil) {
+			observationStatus = "observed"
+		} else if response.IsError || commandRun.TargetHoneypotTCPProbe != nil && commandRun.TargetHoneypotTCPProbe.IsError {
+			observationStatus = "failed"
+		}
 		return map[string]any{
 			"risk_id": target.RiskID, "asset_id": target.AssetID, "port": target.Port,
 			"scheme": target.Scheme, "http_status": response.Status,
 			"redirect_url": response.RedirectURL, "response_body": body,
 			"response_body_truncated": truncated || response.HoneypotEvidence != nil && response.HoneypotEvidence.BodyTruncated,
-			"tls":                     commandRun.TargetHoneypotTCPProbe,
+			"tls":                     commandRun.TargetHoneypotTCPProbe, "observation_status": observationStatus,
 		}, nil
 	}
 	if !canProbeTCP {
@@ -857,8 +923,9 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 	}
 	detection := TargetHoneypotTCPDetection{
 		TaskID: taskID, IntentID: intentID, RiskID: target.RiskID,
-		Host: target.Host, Port: target.Port, ApplicationProtocol: target.ApplicationProtocol,
-		ProbeKind: response.Kind, Response: response.Data, Truncated: response.Truncated,
+		Host: target.Host, Port: target.Port, Scheme: target.Scheme,
+		ApplicationProtocol: target.ApplicationProtocol,
+		ProbeKind:           response.Kind, Response: response.Data, Truncated: response.Truncated,
 		ProbeError: response.Error, TLS: response.TLS,
 	}
 	result := map[string]any{
@@ -920,6 +987,14 @@ func (w *Worker) probeTargetHoneypotServiceWithPath(ctx context.Context, taskID,
 			return nil, err
 		}
 	}
+	observationStatus := "no_response"
+	if len(response.Data) > 0 || response.TLS != nil || detection.HTTPStatus > 0 ||
+		len(detection.HTTPBody) > 0 || len(detection.HTTPHeaders) > 0 {
+		observationStatus = "observed"
+	} else if response.Error != "" || detection.HTTPProbeFailed {
+		observationStatus = "failed"
+	}
+	result["observation_status"] = observationStatus
 	return result, nil
 }
 

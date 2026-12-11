@@ -36,7 +36,6 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	"github.com/wpsec/ARTEX-local/db"
-	"github.com/wpsec/ARTEX-local/honeypotrules"
 	"github.com/wpsec/ARTEX-local/runner"
 	_ "modernc.org/sqlite"
 )
@@ -517,26 +516,13 @@ func (s *sink) Requestheaders(flow *mproxy.Flow) {
 			if strings.EqualFold(flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"), "enabled") {
 				s.t.sandboxHoneypotTokens.Store(connectionID, token)
 			}
-			if strings.EqualFold(flow.Request.Header.Get(honeypotrules.ProxyRuleBlockingHeader), "enabled") {
-				s.t.sandboxEgressRuleTokens.Store(connectionID, token)
-			}
 		}
 	}
 	flow.Request.Header = flow.Request.Header.Clone()
 	flow.Request.Header.Del("Proxy-Authorization")
 	flow.Request.Header.Del("Proxy-Connection")
 	flow.Request.Header.Del("X-Sandbox-Honeypot-Detection")
-	flow.Request.Header.Del(honeypotrules.ProxyRuleBlockingHeader)
-	if token := s.sandboxEgressRuleToken(flow); token != "" && flow.Request.URL != nil {
-		if rule, matched := honeypotrules.MatchURL(flow.Request.URL.String()); matched {
-			if err := s.t.reportSandboxEgressRuleDeny(token, rule.ID); err != nil {
-				log.Printf("[traffic] Sandbox honeypot rule denial report failed: %v", err)
-			}
-			header := make(http.Header)
-			header.Set("Content-Type", "text/plain; charset=utf-8")
-			flow.Response = &mproxy.Response{StatusCode: http.StatusUnavailableForLegalReasons, Header: header, Body: []byte(rule.Reason)}
-		}
-	}
+	flow.Request.Header.Del("X-Sandbox-Egress-Rule-Blocking")
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -553,7 +539,11 @@ func (s *sink) Response(f *mproxy.Flow) {
 		return
 	}
 	for i := range signals {
-		if err := s.t.reportSandboxHoneypot(token, &signals[i]); err != nil {
+		var redirects []runner.HoneypotRedirectDestination
+		if signals[i].Signal == "interaction_trap" {
+			redirects = runner.PublicCollectionRedirectDestinations(f.Request.URL.String(), f.Response.Header.Values("Location"))
+		}
+		if err := s.t.reportSandboxHoneypot(token, &signals[i], redirects); err != nil {
 			log.Printf("[traffic] Sandbox honeypot signal report failed: %v", err)
 		}
 	}
@@ -601,14 +591,15 @@ func (s *sink) sandboxHoneypotToken(flow *mproxy.Flow) string {
 	return value
 }
 
-func (t *Traffic) reportSandboxHoneypot(token string, signal *runner.HoneypotSignal) error {
+func (t *Traffic) reportSandboxHoneypot(token string, signal *runner.HoneypotSignal, redirects []runner.HoneypotRedirectDestination) error {
 	if t == nil || strings.TrimSpace(token) == "" || signal == nil {
 		return errors.New("sandbox honeypot report context is unavailable")
 	}
 	body, err := json.Marshal(struct {
-		Signal     string `json:"signal"`
-		Confidence string `json:"confidence"`
-	}{Signal: signal.Signal, Confidence: signal.Confidence})
+		Signal     string                               `json:"signal"`
+		Confidence string                               `json:"confidence"`
+		Redirects  []runner.HoneypotRedirectDestination `json:"redirects,omitempty"`
+	}{Signal: signal.Signal, Confidence: signal.Confidence, Redirects: redirects})
 	if err != nil {
 		return err
 	}

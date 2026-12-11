@@ -10,8 +10,6 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	"github.com/wpsec/ARTEX-local/honeypotrules"
 )
 
 // serveSOCKS keeps non-HTTP TCP tools behind the same task authorization as HTTP.
@@ -62,13 +60,8 @@ func (p *EgressProxy) handleSOCKS(ctx context.Context, client net.Conn) {
 	if err != nil {
 		return
 	}
-	address, err := p.checkDestination(ctx, registration.taskID, host, port, "tcp")
+	address, _, err := p.checkDestinationWithIntentPolicy(ctx, registration.taskID, 0, host, port, "tcp", "")
 	if err != nil {
-		_ = writeSOCKSReply(client, 2)
-		return
-	}
-	if rule, matched := honeypotrules.MatchHost(host); matched {
-		p.reportHardDeny(registration.taskID, 0, "honeypot_rule", rule.ID, host, port, "")
 		_ = writeSOCKSReply(client, 2)
 		return
 	}

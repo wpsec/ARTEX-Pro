@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -208,15 +209,27 @@ func (t *ToolSet) probeTargetHoneypotServices() actool.CoreTool {
 			if t.as == nil || t.taskID <= 0 || t.ownerNode <= 0 || t.targetHoneypotServiceProbe == nil {
 				return actool.Errorf("服务探测需要任务资产、当前意图和专用 Runner"), nil
 			}
+			if input.RiskID > 0 && len(input.Paths) == 0 {
+				if cached, ok := t.cachedTargetHoneypotServiceProbeResult(input.RiskID); ok {
+					return jsonResult(map[string]any{"risk_id": input.RiskID, "replayed": true, "results": []map[string]any{cached}})
+				}
+			}
+			if input.RiskID == 0 && len(input.Paths) == 0 {
+				if cached, omitted := t.cachedAllTargetHoneypotServiceProbeResults(); len(cached) > 0 {
+					return jsonResult(map[string]any{"probed": 0, "replayed": true, "omitted_results": omitted, "results": cached})
+				}
+			}
 			targets, err := t.listTargetHoneypotServiceTargets(64)
 			if err != nil {
 				return actool.Errorf("读取当前意图的服务候选失败"), nil
 			}
 			if input.RiskID > 0 {
 				for _, target := range targets {
-					if target.RiskID != input.RiskID {
+					if !targetHoneypotProbeTargetHasRiskID(target, input.RiskID) {
 						continue
 					}
+					target.RiskID = input.RiskID
+					target.CoverageRiskIDs = []int64{input.RiskID}
 					if len(input.Paths) == 0 {
 						if cached, _ := t.cachedTargetHoneypotServiceProbeResults([]db.TaskTargetHoneypotProbeTarget{target}); len(cached) > 0 {
 							return jsonResult(map[string]any{"risk_id": input.RiskID, "replayed": true, "results": cached})
@@ -349,6 +362,34 @@ func (t *ToolSet) cachedTargetHoneypotServiceProbeResults(targets []db.TaskTarge
 	return results, omitted
 }
 
+func (t *ToolSet) cachedTargetHoneypotServiceProbeResult(riskID int64) (map[string]any, bool) {
+	t.targetHoneypotProbeMu.Lock()
+	defer t.targetHoneypotProbeMu.Unlock()
+	result, exists := t.targetHoneypotProbeResults[riskID]
+	if !exists {
+		return nil, false
+	}
+	return compactTargetHoneypotProbeResult(result), true
+}
+
+func (t *ToolSet) cachedAllTargetHoneypotServiceProbeResults() ([]map[string]any, int) {
+	t.targetHoneypotProbeMu.Lock()
+	defer t.targetHoneypotProbeMu.Unlock()
+	riskIDs := make([]int64, 0, len(t.targetHoneypotProbeResults))
+	for riskID := range t.targetHoneypotProbeResults {
+		riskIDs = append(riskIDs, riskID)
+	}
+	sort.Slice(riskIDs, func(i, j int) bool { return riskIDs[i] < riskIDs[j] })
+	results := make([]map[string]any, 0, min(len(riskIDs), maxTargetHoneypotProbeResults))
+	for index, riskID := range riskIDs {
+		if index >= maxTargetHoneypotProbeResults {
+			return results, len(riskIDs) - index
+		}
+		results = append(results, compactTargetHoneypotProbeResult(t.targetHoneypotProbeResults[riskID]))
+	}
+	return results, 0
+}
+
 func compactTargetHoneypotProbeResults(results []map[string]any) []map[string]any {
 	compacted := make([]map[string]any, 0, len(results))
 	for _, result := range results {
@@ -406,11 +447,25 @@ func (t *ToolSet) listTargetHoneypotServiceTargets(limit int) ([]db.TaskTargetHo
 		return targets, err
 	}
 	for _, target := range targets {
-		if target.RiskID == t.targetHoneypotVerificationRiskID {
+		if targetHoneypotProbeTargetHasRiskID(target, t.targetHoneypotVerificationRiskID) {
+			target.RiskID = t.targetHoneypotVerificationRiskID
+			target.CoverageRiskIDs = []int64{t.targetHoneypotVerificationRiskID}
 			return []db.TaskTargetHoneypotProbeTarget{target}, nil
 		}
 	}
 	return nil, fmt.Errorf("风险记录 %d 不属于当前核验意图", t.targetHoneypotVerificationRiskID)
+}
+
+func targetHoneypotProbeTargetHasRiskID(target db.TaskTargetHoneypotProbeTarget, riskID int64) bool {
+	if target.RiskID == riskID {
+		return true
+	}
+	for _, candidateID := range target.CoverageRiskIDs {
+		if candidateID == riskID {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *ToolSet) preflightTargetHoneypotService(ctx context.Context, riskID int64) (int, int, error) {
@@ -432,22 +487,58 @@ func (t *ToolSet) preflightTargetHoneypotServices(ctx context.Context) (int, int
 	if t.as == nil || t.taskID <= 0 || t.ownerNode <= 0 || t.targetHoneypotServiceProbe == nil {
 		return 0, 0, fmt.Errorf("服务探测需要任务资产、当前意图和专用 Runner")
 	}
-	targets, err := t.listTargetHoneypotServiceTargets(64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("读取当前意图的服务候选失败: %w", err)
+	if t.targetHoneypotServiceTargets != nil {
+		targets, err := t.listTargetHoneypotServiceTargets(64)
+		if err != nil {
+			return 0, 0, fmt.Errorf("读取当前意图的服务候选失败: %w", err)
+		}
+		_, completed, failed := t.runTargetHoneypotServiceProbes(ctx, targets)
+		return completed, failed, nil
 	}
-	_, completed, failed := t.runTargetHoneypotServiceProbes(ctx, targets)
-	return completed, failed, nil
+	if _, err := t.as.EnsureTaskTargetHoneypotProbeCandidates(t.taskID, t.ownerNode); err != nil {
+		return 0, 0, fmt.Errorf("补齐当前意图的服务候选失败: %w", err)
+	}
+	cursor := int64(0)
+	totalCompleted, totalFailed := 0, 0
+	for {
+		targets, nextCursor, err := t.as.ListTaskTargetHoneypotProbeTargetsAfter(t.taskID, t.ownerNode, cursor, 64)
+		if err != nil {
+			return totalCompleted, totalFailed, fmt.Errorf("读取当前意图的服务候选失败: %w", err)
+		}
+		if nextCursor == cursor {
+			return totalCompleted, totalFailed, nil
+		}
+		_, completed, failed := t.runTargetHoneypotServiceProbesWithCoverage(ctx, targets, true)
+		totalCompleted += completed
+		totalFailed += failed
+		cursor = nextCursor
+		if err := ctx.Err(); err != nil {
+			return totalCompleted, totalFailed, err
+		}
+	}
 }
 
 func (t *ToolSet) runTargetHoneypotServiceProbes(ctx context.Context, targets []db.TaskTargetHoneypotProbeTarget) ([]map[string]any, int, int) {
+	return t.runTargetHoneypotServiceProbesWithCoverage(ctx, targets, false)
+}
+
+func (t *ToolSet) runTargetHoneypotServiceProbesWithCoverage(ctx context.Context, targets []db.TaskTargetHoneypotProbeTarget, persistCoverage bool) ([]map[string]any, int, int) {
+	type coverageAttempt struct {
+		riskID  int64
+		attempt int
+	}
 	type probeJob struct {
-		target db.TaskTargetHoneypotProbeTarget
-		result map[string]any
-		err    error
+		target           db.TaskTargetHoneypotProbeTarget
+		result           map[string]any
+		err              error
+		coverageAttempts []coverageAttempt
 	}
 	jobs := make([]probeJob, 0, len(targets))
 	for _, target := range targets {
+		riskIDs := target.CoverageRiskIDs
+		if len(riskIDs) == 0 {
+			riskIDs = []int64{target.RiskID}
+		}
 		t.targetHoneypotProbeMu.Lock()
 		if t.targetHoneypotProbed == nil {
 			t.targetHoneypotProbed = make(map[int64]struct{})
@@ -455,19 +546,68 @@ func (t *ToolSet) runTargetHoneypotServiceProbes(ctx context.Context, targets []
 		if t.targetHoneypotProbeAttempts == nil {
 			t.targetHoneypotProbeAttempts = make(map[int64]int)
 		}
-		if _, done := t.targetHoneypotProbed[target.RiskID]; done {
+		allDone := true
+		for _, riskID := range riskIDs {
+			if _, done := t.targetHoneypotProbed[riskID]; !done {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
 			t.targetHoneypotProbeMu.Unlock()
 			continue
 		}
-		if t.targetHoneypotProbeAttempts[target.RiskID] >= maxTargetHoneypotServiceAttempts {
+		if !persistCoverage && t.targetHoneypotProbeAttempts[target.RiskID] >= maxTargetHoneypotServiceAttempts {
 			t.targetHoneypotProbeMu.Unlock()
 			jobs = append(jobs, probeJob{target: target, err: fmt.Errorf("服务探测已达到重试上限")})
 			continue
 		}
-		t.targetHoneypotProbeAttempts[target.RiskID]++
-		t.targetHoneypotProbed[target.RiskID] = struct{}{}
 		t.targetHoneypotProbeMu.Unlock()
-		jobs = append(jobs, probeJob{target: target})
+
+		claimed := make([]coverageAttempt, 0, len(riskIDs))
+		probeTarget := target
+		if persistCoverage {
+			for _, riskID := range riskIDs {
+				attempt, err := t.as.ClaimTaskTargetHoneypotProbe(t.taskID, t.ownerNode, riskID)
+				if err != nil {
+					claimedIDs := make([]int64, 0, len(claimed))
+					for _, item := range claimed {
+						claimedIDs = append(claimedIDs, item.riskID)
+					}
+					if len(claimed) > 0 {
+						probeTarget.RiskID = claimed[0].riskID
+						probeTarget.CoverageRiskIDs = claimedIDs
+					}
+					jobs = append(jobs, probeJob{target: probeTarget, err: err, coverageAttempts: claimed})
+					claimed = nil
+					break
+				}
+				if attempt > 0 {
+					claimed = append(claimed, coverageAttempt{riskID: riskID, attempt: attempt})
+				}
+			}
+			if claimed == nil {
+				continue
+			}
+			if len(claimed) == 0 {
+				continue
+			}
+			probeTarget.RiskID = claimed[0].riskID
+			probeTarget.CoverageRiskIDs = make([]int64, 0, len(claimed))
+			for _, item := range claimed {
+				probeTarget.CoverageRiskIDs = append(probeTarget.CoverageRiskIDs, item.riskID)
+			}
+		} else {
+			probeTarget.CoverageRiskIDs = []int64{target.RiskID}
+		}
+
+		t.targetHoneypotProbeMu.Lock()
+		for _, riskID := range probeTarget.CoverageRiskIDs {
+			t.targetHoneypotProbeAttempts[riskID]++
+			t.targetHoneypotProbed[riskID] = struct{}{}
+		}
+		t.targetHoneypotProbeMu.Unlock()
+		jobs = append(jobs, probeJob{target: probeTarget, coverageAttempts: claimed})
 	}
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -492,10 +632,30 @@ func (t *ToolSet) runTargetHoneypotServiceProbes(ctx context.Context, targets []
 	completed, failed := 0, 0
 	results := make([]map[string]any, 0, len(jobs))
 	for _, job := range jobs {
+		probeStatus := "failed"
+		if job.err == nil {
+			switch job.result["observation_status"] {
+			case "observed":
+				probeStatus = "observed"
+			case "no_response":
+				probeStatus = "no_response"
+			}
+		}
+		var persistenceErr error
+		for _, item := range job.coverageAttempts {
+			if err := t.as.FinishTaskTargetHoneypotProbe(t.taskID, t.ownerNode, item.riskID, item.attempt, probeStatus); err != nil && persistenceErr == nil {
+				persistenceErr = err
+			}
+		}
+		if persistenceErr != nil {
+			job.err = fmt.Errorf("保存服务探测覆盖状态失败: %w", persistenceErr)
+		}
 		if job.err != nil {
 			failed++
 			t.targetHoneypotProbeMu.Lock()
-			delete(t.targetHoneypotProbed, job.target.RiskID)
+			for _, riskID := range job.target.CoverageRiskIDs {
+				delete(t.targetHoneypotProbed, riskID)
+			}
 			t.targetHoneypotProbeMu.Unlock()
 			results = append(results, map[string]any{"risk_id": job.target.RiskID, "port": job.target.Port, "scheme": job.target.Scheme, "error": "服务探测失败"})
 			continue
@@ -508,7 +668,14 @@ func (t *ToolSet) runTargetHoneypotServiceProbes(ctx context.Context, targets []
 		if t.targetHoneypotProbeResults == nil {
 			t.targetHoneypotProbeResults = make(map[int64]map[string]any)
 		}
-		t.targetHoneypotProbeResults[job.target.RiskID] = job.result
+		for _, riskID := range job.target.CoverageRiskIDs {
+			cached := make(map[string]any, len(job.result))
+			for key, value := range job.result {
+				cached[key] = value
+			}
+			cached["risk_id"] = riskID
+			t.targetHoneypotProbeResults[riskID] = cached
+		}
 		t.targetHoneypotProbeMu.Unlock()
 		results = append(results, job.result)
 	}

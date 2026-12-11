@@ -90,10 +90,16 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 	rows, err := d.Query(`
 		SELECT risk.id, risk.target_port, risk.target_scheme, risk.signal,
 		       risk.status, risk.verified_at IS NOT NULL, risk.updated_at,
-		       COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
+			       COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,''),
+			       COALESCE(llm.assessment,''), COALESCE(llm.state,'')
 		FROM task_target_honeypots risk
 		LEFT JOIN assets asset ON asset.id=risk.asset_id AND risk.task_id=ANY(asset.task_ids)
-			WHERE risk.task_id=$1 AND risk.signal <> 'service_observation'`, taskID)
+			LEFT JOIN LATERAL (
+				SELECT assessment, state FROM task_target_honeypot_llm_assessments
+				WHERE task_id=risk.task_id AND risk_id=risk.id
+				ORDER BY created_at DESC, id DESC LIMIT 1
+			) llm ON TRUE
+			WHERE risk.task_id=$1`, taskID)
 	if err != nil {
 		return summary, nil, nil, err
 	}
@@ -111,10 +117,10 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 	for rows.Next() {
 		var id int64
 		var port sql.NullInt64
-		var scheme, signal, status, assetURL, domain, ip string
+		var scheme, signal, status, assetURL, domain, ip, llmAssessment, llmState string
 		var verified bool
 		var updatedAt time.Time
-		if err := rows.Scan(&id, &port, &scheme, &signal, &status, &verified, &updatedAt, &assetURL, &domain, &ip); err != nil {
+		if err := rows.Scan(&id, &port, &scheme, &signal, &status, &verified, &updatedAt, &assetURL, &domain, &ip, &llmAssessment, &llmState); err != nil {
 			return summary, nil, nil, err
 		}
 		review, reviewed := reviews[id]
@@ -136,20 +142,34 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 		switch status {
 		case TaskTargetHoneypotStatusSuspected:
 			if signal == "service_observation" {
-				state.candidate = true
-				if filter == "candidates" {
-					state.candidateIDs = append(state.candidateIDs, id)
+				switch llmAssessment {
+				case "suspected":
+					state.suspicious = true
+					matches = matches || filter == "suspicious"
+				case "inconclusive", "needs_verification":
+					state.inconclusive = true
+					matches = matches || filter == "inconclusive"
+				default:
+					if llmState == "shadow" || llmState == "failed" {
+						state.pending = true
+						matches = matches || filter == "pending"
+					} else {
+						state.candidate = true
+						if filter == "candidates" {
+							state.candidateIDs = append(state.candidateIDs, id)
+						}
+					}
 				}
 			} else {
 				state.suspicious = true
 				matches = matches || filter == "suspicious"
-			}
-			if reviewed && review.Verdict == "inconclusive" {
-				state.inconclusive = true
-				matches = matches || filter == "inconclusive"
-			} else {
-				state.pending = true
-				matches = matches || filter == "pending"
+				if reviewed && review.Verdict == "inconclusive" || llmAssessment == "inconclusive" || llmAssessment == "needs_verification" {
+					state.inconclusive = true
+					matches = matches || filter == "inconclusive"
+				} else {
+					state.pending = true
+					matches = matches || filter == "pending"
+				}
 			}
 		case TaskTargetHoneypotStatusAvoided:
 			state.avoided = true

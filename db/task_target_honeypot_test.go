@@ -638,6 +638,151 @@ func TestCompleteNormalTaskTargetHoneypotLLMAssessmentResolvesRisk(t *testing.T)
 	}
 }
 
+func TestTaskTargetHoneypotLLMAssessmentHistoryIsTaskAndRiskScoped(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("LLM 历史观察", "核对同端点历史", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-history-%d.example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1`, domain); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRisk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 8080, Scheme: "http",
+		Source: "detector", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRisk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, Port: 8443, Scheme: "https",
+		Source: "detector", Signal: "service_observation", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(riskID int64, hash, body string) int64 {
+		t.Helper()
+		assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+			RiskID: riskID, TaskID: task.ID, SummaryHash: strings.Repeat(hash, 64),
+			RuleVersion: "target-honeypot-rules-fixture", PromptVersion: "target-honeypot-assessment-fixture",
+			AssessmentInput: []byte(fmt.Sprintf(`{"http_exchange_available":true,"target_url":"http://%s:8080/","request_method":"GET","response_status":200,"response_body":%q}`, domain, body)),
+		})
+		if err != nil || !created || assessment == nil {
+			t.Fatalf("create historical assessment=(%+v, %v), err=%v", assessment, created, err)
+		}
+		return assessment.ID
+	}
+	create(firstRisk.ID, "a", "first")
+	secondID := create(firstRisk.ID, "b", "second")
+	thirdID := create(firstRisk.ID, "c", "third")
+	create(otherRisk.ID, "d", "other endpoint")
+
+	history, err := d.TaskTargetHoneypotLLMAssessmentHistory(task.ID, firstRisk.ID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 2 || history[0].ID != thirdID || history[1].ID != secondID {
+		t.Fatalf("history=%+v, want newest two assessments for risk %d", history, firstRisk.ID)
+	}
+	otherHistory, err := d.TaskTargetHoneypotLLMAssessmentHistory(task.ID, otherRisk.ID, 2)
+	if err != nil || len(otherHistory) != 1 || !strings.Contains(string(otherHistory[0].AssessmentInput), "other endpoint") {
+		t.Fatalf("other endpoint history=%+v, err=%v", otherHistory, err)
+	}
+	if _, err := d.TaskTargetHoneypotLLMAssessmentHistory(task.ID, firstRisk.ID, 0); err == nil {
+		t.Fatal("zero history limit must be rejected")
+	}
+}
+
+func TestTaskTargetHoneypotRelatedAssessmentHistoryUsesTaskScopedAnchoredAssets(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("同主机历史观察", "比较已锚定端点的直接响应", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("artex-honeypot-related-history-%d.example.com", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1`, domain); err != nil {
+			t.Errorf("delete fixture assets: %v", err)
+		}
+	})
+	currentAssetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + domain + ":8080/", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relatedAssetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://" + domain + ":9000/", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedAssetID, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://other-" + domain + ":9000/", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createRisk := func(assetID int64, port int) *TaskTargetHoneypot {
+		t.Helper()
+		risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+			TaskID: task.ID, AssetID: assetID, Port: port, Scheme: "http",
+			Source: "detector", Signal: "service_observation", Confidence: "low",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return risk
+	}
+	currentRisk := createRisk(currentAssetID, 8080)
+	relatedRisk := createRisk(relatedAssetID, 9000)
+	unrelatedRisk := createRisk(unrelatedAssetID, 9000)
+	createAssessment := func(riskID int64, hash, targetURL string) {
+		t.Helper()
+		payload := []byte(fmt.Sprintf(`{"transport_protocol":"http","http_exchange_available":true,"target_url":%q,"request_method":"GET","response_status":200,"response_body":"same response"}`, targetURL))
+		_, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+			RiskID: riskID, TaskID: task.ID, SummaryHash: strings.Repeat(hash, 64),
+			RuleVersion: "target-honeypot-rules-fixture", PromptVersion: "target-honeypot-assessment-fixture",
+			AssessmentInput: payload,
+		})
+		if err != nil || !created {
+			t.Fatalf("create endpoint assessment: created=%v err=%v", created, err)
+		}
+	}
+	createAssessment(currentRisk.ID, "a", "http://"+domain+":8080/")
+	createAssessment(relatedRisk.ID, "b", "http://"+domain+":9000/")
+	createAssessment(unrelatedRisk.ID, "c", "http://other-"+domain+":9000/")
+
+	history, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, []int64{relatedAssetID}, 8)
+	if err != nil || len(history) != 1 || history[0].RiskID != relatedRisk.ID || history[0].Port != 9000 || history[0].Scheme != "http" || history[0].ServiceType != "http" {
+		t.Fatalf("same-host history=%+v err=%v", history, err)
+	}
+	if _, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, []int64{relatedAssetID, relatedAssetID}, 8); err != nil {
+		t.Fatalf("duplicate same-host asset ids should be accepted: %v", err)
+	}
+	if _, err := d.TaskTargetHoneypotRelatedAssessmentHistory(task.ID, currentRisk.ID, []int64{relatedAssetID}, 0); err == nil {
+		t.Fatal("zero related-history limit must be rejected")
+	}
+}
+
 func TestRecordTaskTargetHoneypotCandidateIsIdempotentAndNotCorroboratingEvidence(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	t.Cleanup(func() {
@@ -779,8 +924,8 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	}
 
 	created, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
-	if err != nil || created != 0 {
-		t.Fatalf("ordinary service inventory created %d honeypot candidates, err=%v; want 0", created, err)
+	if err != nil || created != len(ports) {
+		t.Fatalf("anchored service inventory created %d honeypot candidates, err=%v; want %d", created, err, len(ports))
 	}
 	created, err = assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
 	if err != nil || created != 0 {
@@ -791,15 +936,16 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != 0 {
-		t.Fatalf("ordinary anchored services became honeypot probe targets: %+v", targets)
+	if len(targets) != len(ports)+1 {
+		t.Fatalf("anchored service candidates=%d; want %d", len(targets), len(ports)+1)
 	}
 	updatedLegacy, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, legacyRisk.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if updatedLegacy.Source != "detector" || updatedLegacy.Signal != "service_observation" ||
-		updatedLegacy.Confidence != "low" || updatedLegacy.ApplicationProtocol != "" || updatedLegacy.IntentID != nil {
+		updatedLegacy.Confidence != "low" || updatedLegacy.ApplicationProtocol != "redis" ||
+		updatedLegacy.IntentID == nil || *updatedLegacy.IntentID != intentID {
 		t.Fatalf("legacy inventory observation was modified as honeypot evidence: %+v", updatedLegacy)
 	}
 
