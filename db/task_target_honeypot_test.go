@@ -405,8 +405,8 @@ func TestSuspectedTargetHoneypotsReachBoundedVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(candidates) != 19 {
-		t.Fatalf("suspected endpoint candidates exposed=%d, want all 19", len(candidates))
+	if len(candidates) != 1 {
+		t.Fatalf("suspected endpoint candidates exposed=%d, want only the behavior anomaly", len(candidates))
 	}
 	for _, candidate := range candidates {
 		port, exists := wantRiskIDs[candidate.RiskID]
@@ -421,6 +421,104 @@ func TestSuspectedTargetHoneypotsReachBoundedVerification(t *testing.T) {
 		if err != nil || endpoint.Host != "192.0.2.10" || endpoint.Port != port || endpoint.Scheme != "http" {
 			t.Fatalf("candidate on port %d was not bound to its exact endpoint: %+v err=%v", port, endpoint, err)
 		}
+	}
+}
+
+func TestTargetHoneypotEndpointVerificationExistsSuppressesUnchangedEndpoint(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	task, err := d.CreateTaskWithOptions("同端点核验去重", "仅在出现新线索后重新核验", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := fmt.Sprintf("honeypot-dedupe-%x.invalid", time.Now().UnixNano())
+	rootAssetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: host, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpointAssetID, err := assets.UpsertEndpoint(UpsertEndpointReq{
+		URL: "https://" + host + ":8443/app", Method: "GET", TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rootAssetID == endpointAssetID {
+		t.Fatal("fixture must use separate asset records for the same service")
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1 OR url LIKE $2`, host, "%"+host+"%"); err != nil {
+			t.Errorf("delete fixture endpoint assets: %v", err)
+		}
+	})
+
+	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: rootAssetID, Port: 8443, Scheme: "https",
+		Source: "detector", Signal: "deception_fingerprint", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exploration := d.Exploration(task.ExplorationID)
+	verificationID, err := exploration.AddIntent(map[string]any{"target_honeypot_risk_id": risk.ID}, 9, []int64{rootAssetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint, err := assets.TargetHoneypotVerificationEndpoint(task.ID, risk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exists, err := exploration.TargetHoneypotEndpointVerificationExists(task.ID, endpoint)
+	if err != nil || !exists {
+		t.Fatalf("open endpoint verification exists=%v err=%v", exists, err)
+	}
+	if _, err := d.Exec(`UPDATE exploration_nodes SET state='done', completed_at=now(), updated_at=now() WHERE id=$1`, verificationID); err != nil {
+		t.Fatal(err)
+	}
+	exists, err = exploration.TargetHoneypotEndpointVerificationExists(task.ID, endpoint)
+	if err != nil || !exists {
+		t.Fatalf("completed verification for unchanged endpoint exists=%v err=%v", exists, err)
+	}
+
+	if _, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: endpointAssetID, Port: 8443, Scheme: "https",
+		Source: "detector", Signal: "inconsistent_service", Confidence: "medium",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exists, err = exploration.TargetHoneypotEndpointVerificationExists(task.ID, endpoint)
+	if err != nil || exists {
+		t.Fatalf("new endpoint evidence should permit one review: exists=%v err=%v", exists, err)
+	}
+
+	olderOpenID, err := exploration.AddIntent(map[string]any{"target_honeypot_risk_id": risk.ID}, 9, []int64{rootAssetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newerCompletedID, err := exploration.AddIntent(map[string]any{"target_honeypot_risk_id": risk.ID}, 9, []int64{rootAssetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE exploration_nodes SET state='done', completed_at=now(), updated_at=now() WHERE id=$1`, newerCompletedID); err != nil {
+		t.Fatal(err)
+	}
+	exists, err = exploration.TargetHoneypotEndpointVerificationExists(task.ID, endpoint)
+	if err != nil || !exists {
+		t.Fatalf("older open verification must suppress a newer completed duplicate: exists=%v err=%v", exists, err)
+	}
+	if _, err := d.Exec(`UPDATE exploration_nodes SET state='done', completed_at=now(), updated_at=now() WHERE id=$1`, olderOpenID); err != nil {
+		t.Fatal(err)
+	}
+	exists, err = exploration.TargetHoneypotEndpointVerificationExists(task.ID, endpoint)
+	if err != nil || !exists {
+		t.Fatalf("verification completed after the latest clue should suppress repeats: exists=%v err=%v", exists, err)
 	}
 }
 
@@ -681,8 +779,8 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	}
 
 	created, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
-	if err != nil || created != len(ports) {
-		t.Fatalf("candidate backfill created=%d, err=%v; want %d including the anchored endpoint", created, err, len(ports))
+	if err != nil || created != 0 {
+		t.Fatalf("ordinary service inventory created %d honeypot candidates, err=%v; want 0", created, err)
 	}
 	created, err = assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
 	if err != nil || created != 0 {
@@ -693,57 +791,16 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != len(ports)+1 {
-		t.Fatalf("anchored probe targets=%d, want all %d open ports and one endpoint", len(targets), len(ports))
-	}
-	want := map[int]struct {
-		scheme string
-		proto  string
-	}{
-		22: {scheme: "tcp", proto: "ssh"}, 80: {scheme: "http"}, 443: {scheme: "tcp"},
-		4433: {scheme: "https"}, 4434: {scheme: "https"}, 6379: {scheme: "tcp", proto: "redis"},
-		7879: {scheme: "http"}, 8080: {scheme: "http"}, 8081: {scheme: "http"},
-		9000: {scheme: "http"}, 9200: {scheme: "http"}, 18001: {scheme: "tcp"},
-		18002: {scheme: "http"}, 18003: {scheme: "http"}, 18004: {scheme: "http"},
-		18005: {scheme: "http"}, 18006: {scheme: "http"}, 18080: {scheme: "tcp"}, 62311: {scheme: "tcp"},
-	}
-	for _, target := range targets {
-		if target.AssetID == endpointAssetID {
-			if target.Host != endpointHost || target.Port != 8443 || target.Scheme != "https" || target.TargetURL != endpointURL {
-				t.Errorf("endpoint probe target=(host=%q, port=%d, scheme=%q, url=%q), want (%q, 8443, https, %q)",
-					target.Host, target.Port, target.Scheme, target.TargetURL, endpointHost, endpointURL)
-			}
-			continue
-		}
-		expected, ok := want[target.Port]
-		if !ok {
-			t.Errorf("unexpected unanchored or unknown target port %d", target.Port)
-			continue
-		}
-		delete(want, target.Port)
-		if target.Host != ip || target.Scheme != expected.scheme || target.ApplicationProtocol != expected.proto {
-			t.Errorf("port %d target=(host=%q, scheme=%q, protocol=%q), want (%q, %q, %q)",
-				target.Port, target.Host, target.Scheme, target.ApplicationProtocol, ip, expected.scheme, expected.proto)
-		}
-		if expected.scheme == "http" || expected.scheme == "https" {
-			wantURL := fmt.Sprintf("%s://%s:%d/", expected.scheme, ip, target.Port)
-			if target.TargetURL != wantURL {
-				t.Errorf("port %d TargetURL=%q, want %q", target.Port, target.TargetURL, wantURL)
-			}
-		} else if target.TargetURL != "" {
-			t.Errorf("TCP port %d unexpectedly has TargetURL %q", target.Port, target.TargetURL)
-		}
-	}
-	if len(want) != 0 {
-		t.Errorf("open ports missing probe candidates: %v", want)
+	if len(targets) != 0 {
+		t.Fatalf("ordinary anchored services became honeypot probe targets: %+v", targets)
 	}
 	updatedLegacy, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, legacyRisk.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if updatedLegacy.Source != "detector" || updatedLegacy.Signal != "service_observation" ||
-		updatedLegacy.ApplicationProtocol != "redis" || updatedLegacy.IntentID == nil || *updatedLegacy.IntentID != intentID {
-		t.Fatalf("existing candidate metadata was not safely completed: %+v", updatedLegacy)
+		updatedLegacy.Confidence != "low" || updatedLegacy.ApplicationProtocol != "" || updatedLegacy.IntentID != nil {
+		t.Fatalf("legacy inventory observation was modified as honeypot evidence: %+v", updatedLegacy)
 	}
 
 	disabledTask, err := d.CreateTaskWithOptions("蜜罐识别关闭", "不生成服务候选", TaskCreateOptions{})

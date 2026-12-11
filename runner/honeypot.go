@@ -40,6 +40,9 @@ func detectHTTPHoneypotSignals(header http.Header, body []byte) []HoneypotSignal
 	if explicitlyDeclaresHoneypot(header.Values("X-Honeypot")) {
 		return []HoneypotSignal{{Signal: "deception_fingerprint", Confidence: "high"}}
 	}
+	if explicitlyDeclaresAsterInsightHoneypot(header) {
+		return []HoneypotSignal{{Signal: "deception_fingerprint", Confidence: "high"}}
+	}
 
 	if len(body) > honeypotBodyScanLimit {
 		body = body[:honeypotBodyScanLimit]
@@ -469,6 +472,11 @@ func explicitlyDeclaresHoneypot(values []string) bool {
 		}
 	}
 	return false
+}
+
+func explicitlyDeclaresAsterInsightHoneypot(header http.Header) bool {
+	poweredBy := strings.ToLower(strings.TrimSpace(header.Get("X-Powered-By")))
+	return strings.HasPrefix(poweredBy, "aster insight/") && strings.TrimSpace(header.Get("X-Aster-Build")) != ""
 }
 
 func headerContains(header http.Header, marker string) bool {

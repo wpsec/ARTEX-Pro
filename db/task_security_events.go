@@ -3,7 +3,9 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,15 +21,17 @@ const (
 	SecurityEventRunnerIntegrity = "runner_integrity"
 	maxSecurityEventSource       = 80
 	maxSecurityEventType         = 80
-	maxSecurityEventDetail       = 640
+	maxSecurityEventDetail       = 1024
 	maxTaskSecurityEvents        = 100
 )
 
 var securityEventLabel = regexp.MustCompile(`^[A-Za-z0-9._:=/_-]*$`)
+var egressActivityURL = regexp.MustCompile(`https?://[^\s"'<>\\;&|]+`)
+var secretPathSegment = regexp.MustCompile(`(?i)^(?:[a-f0-9]{24,}|[a-z0-9_-]{32,})$`)
 
 // TaskSecurityEvent is a classified task-level security event. Egress denials
-// may include a normalized destination host and port, but never a URL path,
-// tool output, environment variables, request headers, or response bodies.
+// may include a sanitized URL path, but never query strings, commands, tool
+// output, environment variables, request headers, or response bodies.
 type TaskSecurityEvent struct {
 	ID         int64     `json:"id"`
 	TaskID     int64     `json:"task_id"`
@@ -37,8 +41,11 @@ type TaskSecurityEvent struct {
 	Severity   string    `json:"severity"`
 	Detail     string    `json:"detail,omitempty"`
 	Category   string    `json:"category,omitempty"`
+	RuleID     string    `json:"rule_id,omitempty"`
 	TargetHost string    `json:"target_host,omitempty"`
 	TargetPort int       `json:"target_port,omitempty"`
+	TargetPath string    `json:"target_path,omitempty"`
+	Occurrence int       `json:"occurrence,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
@@ -109,6 +116,7 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 		return
 	}
 	ruleID := ""
+	event.Occurrence = 1
 	for _, field := range strings.Split(event.Detail, "/") {
 		key, value, ok := strings.Cut(field, "=")
 		if !ok {
@@ -132,12 +140,124 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 			if err == nil && port >= 1 && port <= 65535 {
 				event.TargetPort = port
 			}
+		case "path_b64":
+			decoded, err := base64.RawURLEncoding.DecodeString(value)
+			if err == nil {
+				event.TargetPath = SanitizeEgressTargetPath(string(decoded))
+			}
 		}
 	}
 	if event.Category == "honeypot_rule" {
+		event.RuleID = ruleID
 		if rule, ok := honeypotrules.Lookup(ruleID); ok {
 			event.Reason = rule.Reason
 		}
+	}
+}
+
+// TaskEgressActivityMatch carries only identifiers and sanitized URL paths from
+// a Worker call correlated with one captured destination.
+type TaskEgressActivityMatch struct {
+	ActivityID int64
+	Worker     string
+	Tool       string
+	Path       string
+	CreatedAt  time.Time
+}
+
+// SanitizeEgressTargetPath keeps a URL path while dropping query strings and
+// path segments that resemble credentials or opaque tokens.
+func SanitizeEgressTargetPath(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.IsAbs() || parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
+		return ""
+	}
+	segments := strings.Split(parsed.EscapedPath(), "/")
+	redactNext := false
+	for i := range segments {
+		decoded, err := url.PathUnescape(segments[i])
+		if err != nil {
+			return ""
+		}
+		lower := strings.ToLower(strings.TrimSpace(decoded))
+		if redactNext || secretPathSegment.MatchString(decoded) {
+			segments[i] = "%5Bredacted%5D"
+			redactNext = false
+			continue
+		}
+		segments[i] = url.PathEscape(decoded)
+		switch lower {
+		case "token", "access_token", "api_key", "apikey", "secret", "password", "authorization", "credential":
+			redactNext = true
+		}
+	}
+	path := strings.Join(segments, "/")
+	if len(path) > 384 {
+		path = path[:384]
+		if cut := strings.LastIndex(path, "/"); cut > 0 {
+			path = path[:cut] + "/%5Btruncated%5D"
+		}
+	}
+	return path
+}
+
+// TaskEgressActivityMatches correlates a captured destination with nearby
+// Worker tool calls without returning command text or tool output.
+func (d *DB) TaskEgressActivityMatches(taskID int64, host string, port int, at time.Time) ([]TaskEgressActivityMatch, error) {
+	if d == nil || taskID <= 0 || strings.TrimSpace(host) == "" || port < 1 || port > 65535 || at.IsZero() {
+		return nil, fmt.Errorf("task, endpoint and event time are required")
+	}
+	rows, err := d.Query(`
+		SELECT activity.id, COALESCE(activity.worker,''), COALESCE(activity.tool,''),
+		       COALESCE(activity.detail,''), activity.created_at
+		FROM tasks task
+		JOIN activity ON activity.exploration_id=task.exploration_id
+		WHERE task.id=$1 AND task.deleted_at IS NULL AND activity.kind='tool_use'
+		  AND activity.created_at BETWEEN $2::timestamptz - interval '2 minutes'
+	                              AND $2::timestamptz + interval '2 minutes'
+		ORDER BY activity.created_at, activity.id
+		LIMIT 200`, taskID, at)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	wantHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	var matches []TaskEgressActivityMatch
+	for rows.Next() {
+		var match TaskEgressActivityMatch
+		var detail string
+		if err := rows.Scan(&match.ActivityID, &match.Worker, &match.Tool, &detail, &match.CreatedAt); err != nil {
+			return nil, err
+		}
+		detail = strings.ReplaceAll(detail, `\\/`, `/`)
+		for _, raw := range egressActivityURL.FindAllString(detail, 20) {
+			parsed, err := url.Parse(strings.TrimRight(raw, ".,;)]}\"'"))
+			if err != nil || !strings.EqualFold(strings.TrimSuffix(parsed.Hostname(), "."), wantHost) || egressActivityPort(parsed) != port {
+				continue
+			}
+			match.Path = SanitizeEgressTargetPath(parsed.EscapedPath())
+			matches = append(matches, match)
+			break
+		}
+	}
+	return matches, rows.Err()
+}
+
+func egressActivityPort(parsed *url.URL) int {
+	if port := parsed.Port(); port != "" {
+		value, err := strconv.Atoi(port)
+		if err == nil {
+			return value
+		}
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	default:
+		return 0
 	}
 }
 

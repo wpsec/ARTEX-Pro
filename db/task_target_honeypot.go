@@ -238,7 +238,8 @@ func (d *DB) ListTaskTargetHoneypots(taskID int64) ([]*TaskTargetHoneypot, error
 		return nil, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
 	}
 	rows, err := d.Query(`SELECT `+taskTargetHoneypotCols+`
-		FROM task_target_honeypots WHERE task_id=$1 ORDER BY updated_at DESC, id DESC`, taskID)
+		FROM task_target_honeypots WHERE task_id=$1 AND signal <> 'service_observation'
+		ORDER BY updated_at DESC, id DESC`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +294,7 @@ func (d *DB) ListTaskTargetHoneypotsFilteredPage(taskID int64, assetIDs []int64,
 			return nil, 0, 0, fmt.Errorf("%w: asset id must be positive", ErrTaskTargetHoneypotInvalid)
 		}
 	}
-	where, args := "task_target_honeypots.task_id=$1", []any{taskID}
+	where, args := "task_target_honeypots.task_id=$1 AND task_target_honeypots.signal <> 'service_observation'", []any{taskID}
 	var filters []string
 	switch view {
 	case "":

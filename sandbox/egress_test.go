@@ -120,6 +120,27 @@ func TestEgressProxyRequiresFixedTrafficProxy(t *testing.T) {
 	}
 }
 
+func TestReportHardDenyKeepsEveryHoneypotCapture(t *testing.T) {
+	policy := &fakeEgressPolicy{}
+	proxy := newTestEgressProxy(t, policy)
+	proxy.reportHardDeny(42, 9, "honeypot_rule", "rule-a", "api.example.test", 443, "/capture/one")
+	proxy.reportHardDeny(42, 9, "honeypot_rule", "rule-a", "api.example.test", 443, "/capture/one")
+	proxy.reportHardDeny(42, 9, "honeypot_rule", "rule-a", "api.example.test", 443, "/capture/two")
+	proxy.reportHardDeny(42, 9, "scope", "", "api.example.test", 443, "")
+	proxy.reportHardDeny(42, 9, "scope", "", "api.example.test", 443, "")
+
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	if len(policy.reports) != 4 {
+		t.Fatalf("denied event count=%d, want 3 honeypot captures and 1 deduplicated scope denial: %+v", len(policy.reports), policy.reports)
+	}
+	for index, path := range []string{"/capture/one", "/capture/one", "/capture/two"} {
+		if report := policy.reports[index]; report.Category != "honeypot_rule" || report.TargetPath != path {
+			t.Errorf("honeypot capture %d=%+v, want path %q", index, report, path)
+		}
+	}
+}
+
 func TestEgressAdminRegistrationRequiresTokenAndScopesSourceIP(t *testing.T) {
 	t.Parallel()
 	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: true}}

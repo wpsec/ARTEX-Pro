@@ -68,7 +68,7 @@ func (p *EgressProxy) handleSOCKS(ctx context.Context, client net.Conn) {
 		return
 	}
 	if rule, matched := honeypotrules.MatchHost(host); matched {
-		p.reportHardDeny(registration.taskID, 0, "honeypot_rule", rule.ID, host, port)
+		p.reportHardDeny(registration.taskID, 0, "honeypot_rule", rule.ID, host, port, "")
 		_ = writeSOCKSReply(client, 2)
 		return
 	}

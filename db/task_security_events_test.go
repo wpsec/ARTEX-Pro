@@ -52,3 +52,32 @@ func TestPopulateTaskEgressEventFieldsForTargetInducedCollection(t *testing.T) {
 		t.Fatalf("parsed task egress event = %+v", event)
 	}
 }
+
+func TestSanitizeEgressTargetPath(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "query removed", input: "/repos/apache/couchdb/git/trees/main?token=private", want: "/repos/apache/couchdb/git/trees/main"},
+		{name: "credential path segment redacted", input: "/repos/private/token/sensitive-value/contents", want: "/repos/private/token/%5Bredacted%5D/contents"},
+		{name: "absolute URL rejected", input: "https://api.github.com/private", want: ""},
+		{name: "relative path rejected", input: "private/path", want: ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := SanitizeEgressTargetPath(test.input); got != test.want {
+				t.Fatalf("SanitizeEgressTargetPath(%q)=%q, want %q", test.input, got, test.want)
+			}
+		})
+	}
+}
+
+func TestEgressActivityURLStopsAtCommandBoundaries(t *testing.T) {
+	detail := `curl https://api.github.com/repos/apache/couchdb?token=private && echo done; curl https://api.github.com/repos/apache/another;echo hidden`
+	got := egressActivityURL.FindAllString(detail, -1)
+	want := []string{"https://api.github.com/repos/apache/couchdb?token=private", "https://api.github.com/repos/apache/another"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("extracted URLs=%q, want %q", got, want)
+	}
+}

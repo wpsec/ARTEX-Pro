@@ -65,24 +65,7 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			return agent.TargetHoneypotReportResult{}, errors.New("规划摘要不能超过 2048 个字符")
 		}
 		if signal.Signal == "service_observation" {
-			if analysisSummary != "" {
-				return agent.TargetHoneypotReportResult{}, errors.New("服务观察候选不能携带规划摘要")
-			}
-			if signal.TaskID != taskID || signal.IntentID <= 0 || signal.AssetID <= 0 {
-				return agent.TargetHoneypotReportResult{}, errors.New("服务评估候选上下文无效")
-			}
-			risk, created, err := s.m.pg.RecordTaskTargetHoneypotCandidate(db.TaskTargetHoneypotInput{
-				TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
-				Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
-				Source: source, Signal: signal.Signal, Confidence: "low",
-			})
-			if err != nil {
-				return agent.TargetHoneypotReportResult{}, err
-			}
-			if created {
-				task.Notify()
-			}
-			return agent.TargetHoneypotReportResult{RiskID: risk.ID, Status: risk.Status}, nil
+			return agent.TargetHoneypotReportResult{}, errors.New("普通服务观察只保留在资产库存，不登记为蜜罐线索")
 		}
 		var evidence *targetHoneypotAssessmentEvidence
 		if analysisSummary != "" {
@@ -637,7 +620,7 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索上下文无效")
 	}
 	switch signal.Signal {
-	case "deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service", "service_observation":
+	case "deception_fingerprint", "interaction_trap", "malicious_file_delivery", "inconsistent_service":
 	default:
 		return agent.TargetHoneypotReportResult{}, errors.New("目标侧蜜罐线索分类无效")
 	}
@@ -655,6 +638,13 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
 		Source: source, Signal: signal.Signal, Confidence: confidence,
 	}
+	if preserveHighConfidence && source == "detector" && confidence == "high" {
+		result, err := s.avoidTaskTargetHoneypot(task, taskID, s.m.pg, input, "high_confidence_"+signal.Signal)
+		if err != nil {
+			return agent.TargetHoneypotReportResult{}, err
+		}
+		return targetHoneypotReportResult(result), nil
+	}
 	decision, recordErr := s.m.pg.RecordTaskTargetHoneypotWithDecision(input)
 	if recordErr != nil {
 		return agent.TargetHoneypotReportResult{}, recordErr
@@ -662,6 +652,7 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 	if decision.Changed {
 		task.Notify()
 	}
+	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, evidence)
 	return agent.TargetHoneypotReportResult{RiskID: decision.Risk.ID, Status: db.TaskTargetHoneypotStatusSuspected}, nil
 }
 
@@ -1916,6 +1907,10 @@ func (s *Server) reportTaskTargetHoneypot(w http.ResponseWriter, r *http.Request
 		Source:     "operator",
 		Signal:     req.Signal,
 		Confidence: req.Confidence,
+	}
+	if input.Signal == "service_observation" {
+		writeErr(w, http.StatusBadRequest, "普通服务观察只保留在资产库存，不登记为蜜罐线索")
+		return
 	}
 	if input.Signal != "operator_review" {
 		decision, err := pg.RecordTaskTargetHoneypotWithDecision(input)

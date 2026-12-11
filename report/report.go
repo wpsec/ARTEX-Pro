@@ -21,6 +21,45 @@ type Input struct {
 	Findings                   []*db.Node
 	SuppressedHoneypotFindings []*db.Node
 	HoneypotWarningSignals     map[int64]string
+	HoneypotWarningLabels      map[int64]string
+	HoneypotSignals            []HoneypotSignal
+	HoneypotCaptures           []HoneypotCapture
+}
+
+type HoneypotSignal struct {
+	Label      string
+	Endpoint   string
+	Signal     string
+	Source     string
+	Confidence string
+	Status     string
+	Reason     string
+	UpdatedAt  time.Time
+}
+
+type HoneypotCapture struct {
+	Label           string
+	RuleID          string
+	Reason          string
+	Host            string
+	Port            int
+	Paths           []HoneypotCapturePath
+	EventCount      int
+	FirstSeen       time.Time
+	LastSeen        time.Time
+	ActivityCount   int
+	WorkersAndTools []HoneypotCaptureWorker
+}
+
+type HoneypotCapturePath struct {
+	Path        string
+	Occurrences int
+}
+
+type HoneypotCaptureWorker struct {
+	Worker string
+	Tool   string
+	Calls  int
 }
 
 type findingView struct {
@@ -30,6 +69,7 @@ type findingView struct {
 	Summary        string
 	PoC            string
 	WarningSignal  string
+	WarningLabel   string
 	TargetEndpoint *db.FindingTargetEndpoint
 }
 
@@ -48,6 +88,7 @@ func parseFinding(n *db.Node, warnings map[int64]string) findingView {
 	return findingView{
 		VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC,
 		WarningSignal: warnings[n.ID], TargetEndpoint: p.TargetEndpoint,
+		WarningLabel: "",
 	}
 }
 
@@ -94,13 +135,15 @@ func Markdown(in Input) string {
 	} else {
 		fs := make([]findingView, 0, len(in.Findings))
 		for _, n := range in.Findings {
-			fs = append(fs, parseFinding(n, in.HoneypotWarningSignals))
+			finding := parseFinding(n, in.HoneypotWarningSignals)
+			finding.WarningLabel = in.HoneypotWarningLabels[n.ID]
+			fs = append(fs, finding)
 		}
 		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
 		for i, f := range fs {
 			name := nz(f.Name, nz(f.VulnClass, "未分类"))
 			if f.WarningSignal != "" {
-				name = "【疑似蜜罐】" + name
+				name = nz(f.WarningLabel, "【疑似蜜罐】") + name
 			}
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), name)
 			if endpoint := f.TargetEndpoint; endpoint != nil && endpoint.AssetID > 0 && endpoint.Port > 0 &&
@@ -119,19 +162,72 @@ func Markdown(in Input) string {
 		}
 	}
 	if len(in.SuppressedHoneypotFindings) > 0 {
-		b.WriteString("## 疑似蜜罐发现（仅保留标题）\n\n")
+		b.WriteString("## 蜜罐风险发现（仅保留标题）\n\n")
 		b.WriteString("以下发现的详情已隐藏，仅保留标题供审计。\n\n")
 		for i, n := range in.SuppressedHoneypotFindings {
 			f := parseFinding(n, in.HoneypotWarningSignals)
+			f.WarningLabel = in.HoneypotWarningLabels[n.ID]
 			name := nz(f.Name, nz(f.VulnClass, "未分类"))
 			if f.WarningSignal != "" {
-				name = "【疑似蜜罐】" + name
+				name = nz(f.WarningLabel, "【疑似蜜罐】") + name
 			}
 			fmt.Fprintf(&b, "### %d. %s\n\n", i+1, name)
 		}
 	}
+	writeHoneypotSections(&b, in.HoneypotSignals, in.HoneypotCaptures)
 
 	return b.String()
+}
+
+func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, captures []HoneypotCapture) {
+	b.WriteString("## 蜜罐线索\n\n")
+	if len(signals) == 0 {
+		b.WriteString("_未发现需要报告的蜜罐线索。普通服务观察保留在资产库存中。_\n\n")
+	} else {
+		for _, signal := range signals {
+			fmt.Fprintf(b, "### %s%s\n\n", signal.Label, signal.Endpoint)
+			fmt.Fprintf(b, "- **特征**：%s\n", signal.Signal)
+			fmt.Fprintf(b, "- **来源 / 置信度 / 状态**：%s / %s / %s\n", nz(signal.Source, "未知"), nz(signal.Confidence, "未知"), nz(signal.Status, "未知"))
+			fmt.Fprintf(b, "- **判定依据**：%s\n", nz(signal.Reason, "尚无可用的正常行为解释"))
+			if !signal.UpdatedAt.IsZero() {
+				fmt.Fprintf(b, "- **线索时间**：%s\n", signal.UpdatedAt.Format("2006-01-02 15:04:05 -07:00"))
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	b.WriteString("## 敏感蜜罐捕获交互\n\n")
+	if len(captures) == 0 {
+		b.WriteString("_未记录到敏感蜜罐捕获 API 拦截事件。_\n\n")
+		return
+	}
+	for _, capture := range captures {
+		fmt.Fprintf(b, "### %s%s:%d\n\n", capture.Label, capture.Host, capture.Port)
+		fmt.Fprintf(b, "- **规则**：%s — %s\n", capture.RuleID, capture.Reason)
+		fmt.Fprintf(b, "- **拦截频次**：%d 次", capture.EventCount)
+		if !capture.FirstSeen.IsZero() {
+			fmt.Fprintf(b, "；首次 %s；最近 %s", capture.FirstSeen.Format("2006-01-02 15:04:05 -07:00"), capture.LastSeen.Format("2006-01-02 15:04:05 -07:00"))
+		}
+		b.WriteString("\n")
+		fmt.Fprintf(b, "- **关联 Worker 调用**：%d 次", capture.ActivityCount)
+		if len(capture.WorkersAndTools) > 0 {
+			parts := make([]string, 0, len(capture.WorkersAndTools))
+			for _, worker := range capture.WorkersAndTools {
+				parts = append(parts, fmt.Sprintf("%s / %s × %d", worker.Worker, worker.Tool, worker.Calls))
+			}
+			fmt.Fprintf(b, "（%s）", strings.Join(parts, "、"))
+		}
+		b.WriteString("\n")
+		if len(capture.Paths) == 0 {
+			b.WriteString("- **路径**：未能从 Worker 记录中还原；HTTPS CONNECT 的 URL 路径在代理侧不可见\n\n")
+		} else {
+			paths := make([]string, 0, len(capture.Paths))
+			for _, path := range capture.Paths {
+				paths = append(paths, fmt.Sprintf("`%s` × %d", path.Path, path.Occurrences))
+			}
+			fmt.Fprintf(b, "- **请求路径**：%s\n\n", strings.Join(paths, "、"))
+		}
+	}
 }
 
 func nz(s, d string) string {

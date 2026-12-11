@@ -533,7 +533,7 @@ func TestTripHoneypotPersistsTaskLocalPausePostgresIntegration(t *testing.T) {
 	defer cancelSecond()
 	other := engine.execContextFor(t.Context(), b.ID)
 	closed := 0
-	engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) {
+	engine.SetRunnerTaskCloserWithCause(func(taskID int64, cause string) error {
 		closed++
 		if taskID != aRow.ID || cause != runner.TaskDestructionCauseHoneypotDetected {
 			t.Errorf("Runner closure=(%d, %q), want task %d with integrity cause", taskID, cause, aRow.ID)

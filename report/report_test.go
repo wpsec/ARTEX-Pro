@@ -44,3 +44,26 @@ func TestMarkdownListsSuppressedHoneypotTitleWithoutDetails(t *testing.T) {
 		t.Fatalf("report exposes suppressed honeypot details: %s", got)
 	}
 }
+
+func TestMarkdownReportsSensitiveHoneypotCaptureAttribution(t *testing.T) {
+	got := Markdown(Input{
+		GeneratedAt: time.Date(2026, time.December, 11, 0, 0, 0, 0, time.UTC),
+		HoneypotCaptures: []HoneypotCapture{{
+			Label: "【蜜罐】", RuleID: "h21_cnrstar_domain_url_21", Reason: "敏感域名请求: Github",
+			Host: "api.github.com", Port: 443, EventCount: 2, ActivityCount: 3,
+			FirstSeen:       time.Date(2026, time.December, 11, 5, 44, 51, 0, time.FixedZone("UTC+8", 8*60*60)),
+			LastSeen:        time.Date(2026, time.December, 11, 5, 47, 59, 0, time.FixedZone("UTC+8", 8*60*60)),
+			Paths:           []HoneypotCapturePath{{Path: "/repos/apache/couchdb/git/trees/main", Occurrences: 2}},
+			WorkersAndTools: []HoneypotCaptureWorker{{Worker: "i2656", Tool: "Bash", Calls: 3}},
+		}},
+	})
+	for _, expected := range []string{
+		"## 敏感蜜罐捕获交互", "【蜜罐】api.github.com:443", "h21_cnrstar_domain_url_21",
+		"**拦截频次**：2 次", "**关联 Worker 调用**：3 次（i2656 / Bash × 3）",
+		"/repos/apache/couchdb/git/trees/main` × 2",
+	} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("report omits %q: %s", expected, got)
+		}
+	}
+}

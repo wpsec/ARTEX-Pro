@@ -73,8 +73,8 @@ const findingTargetHoneypotNotSuppressedSQL = `NOT ` + findingTargetHoneypotSupp
 
 // A routine service observation is not a warning unless the endpoint has an
 // explicit containment decision. Both report paths use the same predicate.
-const findingTargetHoneypotWarningSQL = `(risk.status IN ('avoided','isolated')
-	OR (risk.status='suspected' AND risk.signal <> 'service_observation'))`
+const findingTargetHoneypotWarningSQL = `(risk.signal <> 'service_observation'
+	AND (risk.status IN ('avoided','isolated') OR risk.status='suspected'))`
 
 func findingTargetEndpointAvoided(queryer findingTargetHoneypotQueryer, taskID int64, endpoint *FindingTargetEndpoint) (bool, error) {
 	if taskID <= 0 || endpoint == nil {
@@ -259,6 +259,49 @@ func (d *DB) FindingHoneypotWarningSignals(taskID int64) (map[int64]string, erro
 			return nil, err
 		}
 		result[nodeID] = signal
+	}
+	return result, rows.Err()
+}
+
+// FindingHoneypotWarningLabels separates directly confirmed endpoints from
+// clues that still need review, while excluding routine service inventory.
+func (d *DB) FindingHoneypotWarningLabels(taskID int64) (map[int64]string, error) {
+	result := map[int64]string{}
+	if taskID <= 0 {
+		return result, nil
+	}
+	rows, err := d.Query(`SELECT f.node_id, risk.signal, risk.confidence, risk.status,
+		COALESCE(assessment.assessment,'')
+		FROM findings f
+		JOIN exploration_nodes node ON node.id=f.node_id
+		JOIN task_target_honeypots risk ON risk.task_id=f.task_id
+		  AND risk.asset_id::text=(node.payload #>> '{target_endpoint,asset_id}')
+		  AND risk.target_port::text=(node.payload #>> '{target_endpoint,port}')
+		  AND risk.target_scheme=(node.payload #>> '{target_endpoint,scheme}')
+		LEFT JOIN LATERAL (
+			SELECT assessment
+			FROM task_target_honeypot_llm_assessments
+			WHERE task_id=risk.task_id AND risk_id=risk.id
+			ORDER BY created_at DESC, id DESC LIMIT 1
+		) assessment ON true
+		WHERE f.task_id=$1 AND `+findingTargetHoneypotWarningSQL, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nodeID int64
+		var signal, confidence, status, assessment string
+		if err := rows.Scan(&nodeID, &signal, &confidence, &status, &assessment); err != nil {
+			return nil, err
+		}
+		label := "【疑似蜜罐】"
+		if status == "avoided" || status == "isolated" || assessment == "confirmed_honeypot" || confidence == "high" {
+			label = "【蜜罐】"
+		}
+		if result[nodeID] != "【蜜罐】" {
+			result[nodeID] = label
+		}
 	}
 	return result, rows.Err()
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"log"
 	"net"
@@ -113,7 +114,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if avoided {
-			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_honeypot", "", request.Host, request.Port)
+			s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "target_honeypot", "", request.Host, request.Port, "")
 			writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "该服务端点已自动规避，停止对此端点的请求并转向其他授权目标"})
 			return
 		}
@@ -139,7 +140,7 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 	}
 	addEndpoint(request.Host)
 	if decision := sandboxEgressAssetGate(blockRules, taskAllow, domains, ips, nil, request); !decision.Allowed {
-		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "intercept", "", request.Host, request.Port)
+		s.writeSandboxEgressDenied(request.TaskID, request.IntentID, "intercept", "", request.Host, request.Port, "")
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "目标被任务拦截规则阻断"})
 		return
 	}
@@ -207,6 +208,14 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 		TaskID: report.TaskID, IntentID: report.IntentID, AssetID: assetID, Port: report.Port, Scheme: report.Scheme, Source: "detector",
 		Signal: report.Signal, Confidence: report.Confidence,
 	}
+	if input.Confidence == "high" {
+		if _, err := s.avoidTaskTargetHoneypot(task, report.TaskID, s.m.PG(), input, "high_confidence_"+input.Signal); err != nil {
+			writeTaskTargetHoneypotError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	decision, err := s.m.PG().RecordTaskTargetHoneypotWithDecision(input)
 	if err != nil {
 		writeTaskTargetHoneypotError(w, err)
@@ -215,6 +224,7 @@ func (s *Server) reportSandboxEgressHoneypot(w http.ResponseWriter, r *http.Requ
 	if decision.Changed {
 		task.Notify()
 	}
+	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -250,7 +260,17 @@ func (s *Server) recordSandboxEgressHardDeny(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	audited := s.writeSandboxEgressDenied(report.TaskID, report.IntentID, report.Category, report.RuleID, report.Host, report.Port)
+	safePath := ""
+	if report.Category != "honeypot_rule" && report.TargetPath != "" {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	safePath = db.SanitizeEgressTargetPath(report.TargetPath)
+	if report.TargetPath != "" && safePath == "" {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	audited := s.writeSandboxEgressDenied(report.TaskID, report.IntentID, report.Category, report.RuleID, report.Host, report.Port, safePath)
 	if audited && report.Category == "honeypot_rule" {
 		rule, _ := honeypotrules.Lookup(report.RuleID)
 		endpoint := net.JoinHostPort(report.Host, strconv.Itoa(report.Port))
@@ -315,7 +335,7 @@ func normalizeSandboxEgressHost(value string) (string, error) {
 	return domain, nil
 }
 
-func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, ruleID, host string, port int) bool {
+func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, ruleID, host string, port int, targetPath string) bool {
 	if taskID <= 0 || s == nil || s.m == nil || s.m.PG() == nil {
 		return false
 	}
@@ -325,6 +345,9 @@ func (s *Server) writeSandboxEgressDenied(taskID, intentID int64, category, rule
 			return false
 		}
 		detail += "/rule_id=" + ruleID
+		if safePath := db.SanitizeEgressTargetPath(targetPath); safePath != "" {
+			detail += "/path_b64=" + base64.RawURLEncoding.EncodeToString([]byte(safePath))
+		}
 	}
 	if normalized, err := normalizeSandboxEgressHost(host); err == nil && normalized == host && len(host) <= 253 && port >= 1 && port <= 65535 {
 		detail += "/host=" + host + "/port=" + strconv.Itoa(port)

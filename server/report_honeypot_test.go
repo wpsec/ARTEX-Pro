@@ -116,8 +116,8 @@ func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	if strings.Contains(response.Body.String(), summary) {
 		t.Fatalf("report includes avoided target finding: %s", response.Body.String())
 	}
-	if !strings.Contains(response.Body.String(), "【疑似蜜罐】"+avoidedTitle) {
-		t.Fatalf("report omits avoided target title-only warning: %s", response.Body.String())
+	if !strings.Contains(response.Body.String(), "【蜜罐】"+avoidedTitle) {
+		t.Fatalf("report omits direct honeypot warning for avoided target: %s", response.Body.String())
 	}
 	if strings.Contains(response.Body.String(), legacySummary) {
 		t.Fatalf("report includes legacy finding after target honeypot avoidance: %s", response.Body.String())

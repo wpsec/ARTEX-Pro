@@ -1,7 +1,6 @@
 package db
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -19,109 +18,14 @@ type TaskTargetHoneypotProbeTarget struct {
 	TargetURL           string
 }
 
-// EnsureTaskTargetHoneypotProbeCandidates turns task-authorized service inventory
-// already anchored to an intent into review candidates. It also covers assets that
-// were imported before automatic candidate creation was available.
+// EnsureTaskTargetHoneypotProbeCandidates is retained for callers from older
+// task runtimes. Service inventory is not a honeypot signal and must stay in the
+// asset inventory instead of creating review or probe candidates.
 func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID int64) (int, error) {
 	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 {
 		return 0, fmt.Errorf("task, intent and asset store are required")
 	}
-	rows, err := s.db.Query(`
-		SELECT asset.id, asset.type, COALESCE(asset.ip,''), COALESCE(asset.domain,''),
-		       COALESCE(asset.url,''), COALESCE(asset.port,0), COALESCE(asset.service_type,''),
-		       COALESCE(asset.service_name,''),
-	       COALESCE((SELECT json_agg(port_entry) FROM unnest(asset.open_ports) AS ports(port_entry)), '[]'::json)
-		FROM tasks task
-		JOIN exploration_nodes intent
-		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
-		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
-		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
-		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
-		  AND asset.type IN ('ip','service','endpoint')
-		ORDER BY asset.id`, taskID, intentID)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-
-	pending := make([]TaskTargetHoneypotInput, 0)
-	created := 0
-	for rows.Next() {
-		var assetID int64
-		var assetType, ip, domain, assetURL, serviceType, serviceName string
-		var assetPort int
-		var openPortsJSON []byte
-		if err := rows.Scan(&assetID, &assetType, &ip, &domain, &assetURL, &assetPort,
-			&serviceType, &serviceName, &openPortsJSON); err != nil {
-			return created, err
-		}
-		host := normalizeHoneypotTargetHost(ip)
-		if host == "" {
-			host = normalizeHoneypotTargetHost(domain)
-		}
-		if parsed, parseErr := url.Parse(strings.TrimSpace(assetURL)); parseErr == nil && parsed.Hostname() != "" {
-			host = normalizeHoneypotTargetHost(parsed.Hostname())
-		}
-		if host == "" {
-			continue
-		}
-
-		candidates := make([]TaskTargetHoneypotInput, 0)
-		if assetType == "ip" {
-			var openPorts []PortService
-			if err := json.Unmarshal(openPortsJSON, &openPorts); err != nil {
-				return created, fmt.Errorf("decode task asset open ports: %w", err)
-			}
-			for _, openPort := range openPorts {
-				candidates = append(candidates, TaskTargetHoneypotInput{
-					TaskID: taskID, AssetID: assetID, IntentID: intentID,
-					Port: openPort.Port, Scheme: targetHoneypotServiceScheme("", openPort.Service),
-					ApplicationProtocol: targetHoneypotApplicationProtocol("", openPort.Service),
-					Source:              "worker", Signal: "service_observation", Confidence: "low",
-				})
-			}
-		} else {
-			port, scheme := assetPort, targetHoneypotServiceScheme(serviceType, serviceName)
-			if parsed, parseErr := url.Parse(strings.TrimSpace(assetURL)); parseErr == nil && parsed.Hostname() != "" && (parsed.Scheme == "http" || parsed.Scheme == "https") {
-				scheme = parsed.Scheme
-				if parsedPort := parsed.Port(); parsedPort != "" {
-					port, _ = strconv.Atoi(parsedPort)
-				} else if scheme == "https" {
-					port = 443
-				} else {
-					port = 80
-				}
-			}
-			candidates = append(candidates, TaskTargetHoneypotInput{
-				TaskID: taskID, AssetID: assetID, IntentID: intentID,
-				Port: port, Scheme: scheme,
-				ApplicationProtocol: targetHoneypotApplicationProtocol(serviceType, serviceName),
-				Source:              "worker", Signal: "service_observation", Confidence: "low",
-			})
-		}
-		for _, candidate := range candidates {
-			if candidate.Port < 1 || candidate.Port > 65535 {
-				continue
-			}
-			pending = append(pending, candidate)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if err := rows.Close(); err != nil {
-		return 0, err
-	}
-	for _, candidate := range pending {
-		_, wasCreated, err := s.db.RecordTaskTargetHoneypotCandidate(candidate)
-		if err != nil {
-			return created, err
-		}
-		if wasCreated {
-			created++
-		}
-	}
-	return created, nil
+	return 0, nil
 }
 
 func targetHoneypotServiceScheme(serviceType, serviceName string) string {
@@ -155,7 +59,8 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargets(taskID, intentID int64, 
 		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
 		JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
 		WHERE task.id=$1 AND task.deleted_at IS NULL
-		  AND task.anti_honeypot_enabled AND risk.status='suspected'
+			  AND task.anti_honeypot_enabled AND risk.status='suspected'
+			  AND risk.signal <> 'service_observation'
 		  AND risk.target_port BETWEEN 1 AND 65535
 		  AND (intent.payload->>'target_honeypot_risk_id' IS NULL
 		       OR intent.payload->>'target_honeypot_risk_id'=risk.id::text)
@@ -209,7 +114,7 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargets(taskID, intentID int64, 
 				Path:   "/",
 			}).String()
 		}
-		key := fmt.Sprintf("%d:%s:%d:%s", target.AssetID, target.Host, target.Port, target.Scheme)
+		key := fmt.Sprintf("%s:%d:%s", target.Host, target.Port, target.Scheme)
 		if _, exists := seen[key]; exists {
 			continue
 		}

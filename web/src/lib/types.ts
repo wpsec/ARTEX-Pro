@@ -74,8 +74,11 @@ export interface TaskSecurityEvent {
   severity: "info" | "warning" | "critical";
   detail?: string;
   category?: string;
+  rule_id?: string;
   target_host?: string;
   target_port?: number;
+  target_path?: string;
+  occurrence?: number;
   reason?: string;
   created_at: string;
 }

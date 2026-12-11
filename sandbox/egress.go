@@ -94,15 +94,16 @@ type EgressNetworkPoolRequest struct {
 }
 
 // EgressDenyReport preserves task-visible auditing for hard gateway denials.
-// Host and Port contain only the normalized destination authority; request paths
-// and payloads never cross into the control plane.
+// TargetPath contains a sanitized path only; query strings and payloads never
+// cross into the control plane.
 type EgressDenyReport struct {
-	TaskID   int64  `json:"task_id"`
-	IntentID int64  `json:"intent_id,omitempty"`
-	Category string `json:"category"`
-	RuleID   string `json:"rule_id,omitempty"`
-	Host     string `json:"host,omitempty"`
-	Port     int    `json:"port,omitempty"`
+	TaskID     int64  `json:"task_id"`
+	IntentID   int64  `json:"intent_id,omitempty"`
+	Category   string `json:"category"`
+	RuleID     string `json:"rule_id,omitempty"`
+	Host       string `json:"host,omitempty"`
+	Port       int    `json:"port,omitempty"`
+	TargetPath string `json:"target_path,omitempty"`
 }
 
 // EgressPolicyAuthorizer makes one fail-closed decision for each requested
@@ -859,7 +860,7 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodConnect {
 		if rule, matched := honeypotrules.MatchHost(host); matched {
-			p.denyHoneypotRule(w, taskID, intentID, host, port, rule)
+			p.denyHoneypotRule(w, taskID, intentID, host, port, "", rule)
 			return
 		}
 		token, err := p.signProxyToken(sandboxProxyTokenClaims{TaskID: taskID, IntentID: intentID, RunnerIP: ip.String(), Generation: registration.generation, Host: host, Port: port, Scheme: scheme, Method: r.Method, DetectHoneypot: decision.DetectHoneypot})
@@ -894,7 +895,7 @@ func (p *EgressProxy) serveData(w http.ResponseWriter, r *http.Request) {
 		if ruleHost == "" || rulePort < 1 {
 			ruleHost, rulePort = host, port
 		}
-		p.denyHoneypotRule(w, taskID, intentID, ruleHost, rulePort, rule)
+		p.denyHoneypotRule(w, taskID, intentID, ruleHost, rulePort, requestURL.EscapedPath(), rule)
 		return
 	}
 	if !markEstablished() {
@@ -1084,7 +1085,7 @@ func (p *EgressProxy) checkDestinationWithIntentPolicy(ctx context.Context, task
 	var pinnedAddress netip.Addr
 	for _, address := range addresses {
 		if p.protectedAddress(address) {
-			p.reportHardDeny(taskID, intentID, "protected_destination", "", host, port)
+			p.reportHardDeny(taskID, intentID, "protected_destination", "", host, port, "")
 			return netip.Addr{}, EgressPolicyResponse{}, errors.New("destination is protected")
 		}
 		if !pinnedAddress.IsValid() {
@@ -1134,13 +1135,14 @@ func (p *EgressProxy) authorizeHTTPHostWithIntent(ctx context.Context, taskID, i
 	return decision.DetectHoneypot, nil
 }
 
-func (p *EgressProxy) reportHardDeny(taskID, intentID int64, category, ruleID, host string, port int) {
+func (p *EgressProxy) reportHardDeny(taskID, intentID int64, category, ruleID, host string, port int, targetPath string) {
 	if p == nil || taskID <= 0 || category == "" || host == "" || port < 1 || port > 65535 {
 		return
 	}
-	key := strconv.FormatInt(taskID, 10) + ":" + category + ":" + ruleID + ":" + net.JoinHostPort(host, strconv.Itoa(port))
+	key := strconv.FormatInt(taskID, 10) + ":" + category + ":" + ruleID + ":" + net.JoinHostPort(host, strconv.Itoa(port)) + ":" + targetPath
 	p.deniedMu.Lock()
-	if _, exists := p.denied[key]; exists {
+	_, exists := p.denied[key]
+	if category != "honeypot_rule" && exists {
 		p.deniedMu.Unlock()
 		return
 	}
@@ -1148,7 +1150,9 @@ func (p *EgressProxy) reportHardDeny(taskID, intentID int64, category, ruleID, h
 		p.deniedMu.Unlock()
 		return
 	}
-	p.denied[key] = struct{}{}
+	if category != "honeypot_rule" {
+		p.denied[key] = struct{}{}
+	}
 	p.deniedCount[taskID]++
 	p.deniedMu.Unlock()
 	reporter, ok := p.policy.(egressPolicyDenyReporter)
@@ -1157,7 +1161,7 @@ func (p *EgressProxy) reportHardDeny(taskID, intentID int64, category, ruleID, h
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressPolicyTimeout)
 	defer cancel()
-	if err := reporter.ReportDenied(ctx, EgressDenyReport{TaskID: taskID, IntentID: intentID, Category: category, RuleID: ruleID, Host: host, Port: port}); err != nil {
+	if err := reporter.ReportDenied(ctx, EgressDenyReport{TaskID: taskID, IntentID: intentID, Category: category, RuleID: ruleID, Host: host, Port: port, TargetPath: targetPath}); err != nil {
 		// Network enforcement already occurred; retry would only let a malicious
 		// Runner amplify control-plane writes when its target is consistently denied.
 		return
@@ -1332,8 +1336,8 @@ func writeAll(writer io.Writer, data []byte) error {
 	return nil
 }
 
-func (p *EgressProxy) denyHoneypotRule(w http.ResponseWriter, taskID, intentID int64, host string, port int, rule honeypotrules.Rule) {
-	p.reportHardDeny(taskID, intentID, "honeypot_rule", rule.ID, host, port)
+func (p *EgressProxy) denyHoneypotRule(w http.ResponseWriter, taskID, intentID int64, host string, port int, targetPath string, rule honeypotrules.Rule) {
+	p.reportHardDeny(taskID, intentID, "honeypot_rule", rule.ID, host, port, targetPath)
 	http.Error(w, rule.Reason, http.StatusUnavailableForLegalReasons)
 }
 
@@ -1524,7 +1528,7 @@ func (p *EgressProxy) serveAuthorizedHTTP(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if matched {
-		p.denyHoneypotRule(w, claims.TaskID, claims.IntentID, ruleHost, rulePort, rule)
+		p.denyHoneypotRule(w, claims.TaskID, claims.IntentID, ruleHost, rulePort, r.URL.EscapedPath(), rule)
 		return
 	}
 	if !markEstablished() {
@@ -1654,7 +1658,7 @@ func (p *EgressProxy) serveAuthorizedEgressRuleReport(w http.ResponseWriter, r *
 		http.Error(w, "sandbox egress rule is unknown", http.StatusBadRequest)
 		return
 	}
-	p.reportHardDeny(claims.TaskID, claims.IntentID, "honeypot_rule", rule.ID, claims.Host, claims.Port)
+	p.reportHardDeny(claims.TaskID, claims.IntentID, "honeypot_rule", rule.ID, claims.Host, claims.Port, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1698,7 +1702,7 @@ func (p *EgressProxy) serveAuthorizedConnect(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if rule, matched := honeypotrules.MatchHost(claims.Host); matched {
-		p.denyHoneypotRule(w, claims.TaskID, claims.IntentID, claims.Host, claims.Port, rule)
+		p.denyHoneypotRule(w, claims.TaskID, claims.IntentID, claims.Host, claims.Port, "", rule)
 		return
 	}
 	upstream, err := p.dialer.DialContext(r.Context(), "tcp", net.JoinHostPort(address.String(), strconv.Itoa(claims.Port)))

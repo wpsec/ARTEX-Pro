@@ -1252,7 +1252,7 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        {task.run_window_status !== "pausing" && <StatusBadge domain="task" value={task.status} dot />}
+        <StatusBadge domain="task" value={task.status} dot />
         <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">

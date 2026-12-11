@@ -22,6 +22,15 @@ func TestDetectHTTPHoneypot(t *testing.T) {
 			confidence: "high",
 		},
 		{
+			name:       "Aster Insight 产品与构建头组合标记高置信诱饵",
+			header:     http.Header{"X-Powered-By": []string{"Aster Insight/5.4.2"}, "X-Aster-Build": []string{"5420.117"}},
+			confidence: "high",
+		},
+		{
+			name:   "孤立构建头不足以确认诱饵",
+			header: http.Header{"X-Aster-Build": []string{"5420.117"}},
+		},
+		{
 			name:       "产品头部与页面重复仍只是低置信规则线索",
 			header:     http.Header{"Server": []string{"HFish/0.5"}},
 			body:       "HFish interaction service",

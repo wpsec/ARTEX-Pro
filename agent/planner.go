@@ -253,14 +253,7 @@ func ensureTargetHoneypotDirectVerificationIntent(taskID int64, assets *db.Asset
 		return 0, false, fmt.Errorf("读取待核验蜜罐服务候选失败: %w", err)
 	}
 	for _, candidate := range candidates {
-		if !candidate.NeedsDirectProbe || candidate.VerificationAttempts > 0 || candidate.VerificationIntentID != nil {
-			continue
-		}
-		exists, err := exploration.TargetHoneypotVerificationIntentExists(candidate.RiskID)
-		if err != nil {
-			return 0, false, fmt.Errorf("检查蜜罐候选核验意图失败: %w", err)
-		}
-		if exists {
+		if !candidate.NeedsDirectProbe {
 			continue
 		}
 		allowed, err := exploration.TargetHoneypotVerificationAllowed(candidate.RiskID, candidate.AssetID)
@@ -275,6 +268,13 @@ func ensureTargetHoneypotDirectVerificationIntent(taskID int64, assets *db.Asset
 			return 0, false, fmt.Errorf("读取蜜罐候选精确端点失败: %w", err)
 		}
 		if endpoint.Host == "" || endpoint.Port != candidate.Port || endpoint.Scheme != candidate.Scheme {
+			continue
+		}
+		exists, err := exploration.TargetHoneypotEndpointVerificationExists(taskID, endpoint)
+		if err != nil {
+			return 0, false, fmt.Errorf("检查同一服务端点的既有核验结果失败: %w", err)
+		}
+		if exists {
 			continue
 		}
 		hits, err := assets.CheckAssetsIntercept(taskID, []int64{candidate.AssetID})

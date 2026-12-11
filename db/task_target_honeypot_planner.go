@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 )
 
 // TaskTargetHoneypotPlannerCandidate carries only the endpoint metadata needed
@@ -306,7 +307,7 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	   AND node.payload->>'target_honeypot_risk_id'=risk.id::text
 	 ORDER BY node.id DESC LIMIT 1
 	) verifier ON true
-		WHERE risk.status='suspected' AND risk.target_port IS NOT NULL
+		WHERE risk.status='suspected' AND risk.signal <> 'service_observation' AND risk.target_port IS NOT NULL
 	  AND risk.target_scheme IN ('http','https','tcp')
 	ORDER BY risk.updated_at DESC, risk.id DESC
 	LIMIT $2`, s.expID, limit)
@@ -373,6 +374,74 @@ func (s *ExplorationStore) TargetHoneypotVerificationIntentExists(riskID int64) 
 	   AND payload->>'target_honeypot_risk_id'=$2
 	)`, s.expID, fmt.Sprint(riskID)).Scan(&exists)
 	return exists, err
+}
+
+// TargetHoneypotEndpointVerificationExists prevents separate asset records for
+// one physical service from scheduling duplicate verification. A completed check
+// remains current until a suspected clue for that endpoint is updated afterward.
+func (s *ExplorationStore) TargetHoneypotEndpointVerificationExists(taskID int64, endpoint TaskTargetHoneypotVerificationEndpoint) (bool, error) {
+	if s == nil || s.db == nil || s.expID <= 0 || taskID <= 0 || endpoint.Host == "" || endpoint.Port < 1 || endpoint.Port > 65535 ||
+		(endpoint.Scheme != "http" && endpoint.Scheme != "https" && endpoint.Scheme != "tcp") {
+		return false, fmt.Errorf("task and exact honeypot endpoint are required")
+	}
+	rows, err := s.db.Query(`
+		SELECT risk.status, risk.signal, risk.updated_at,
+		       COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,''),
+		       COALESCE(verifier.state,''), verifier.created_at, verifier.completed_at, verifier.updated_at
+		FROM task_target_honeypots risk
+		JOIN tasks task ON task.id=risk.task_id AND task.exploration_id=$1
+		  AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
+		JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)
+		LEFT JOIN LATERAL (
+			SELECT node.state, node.created_at, node.completed_at, node.updated_at
+			FROM exploration_nodes node
+			WHERE node.exploration_id=task.exploration_id AND node.kind='intent'
+			  AND node.payload->>'target_honeypot_risk_id'=risk.id::text
+			ORDER BY CASE WHEN node.state IN ('open','running','paused') THEN 0 ELSE 1 END, node.id DESC
+			LIMIT 1
+		) verifier ON true
+		WHERE risk.task_id=$2 AND risk.target_port=$3 AND risk.target_scheme=$4
+		ORDER BY risk.updated_at DESC, risk.id DESC`, s.expID, taskID, endpoint.Port, endpoint.Scheme)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	latestClue := time.Time{}
+	latestVerification := time.Time{}
+	for rows.Next() {
+		var status, signal, assetURL, domain, ip, verifierState string
+		var riskUpdatedAt time.Time
+		var verifierCreatedAt, verifierCompletedAt, verifierUpdatedAt sql.NullTime
+		if err := rows.Scan(&status, &signal, &riskUpdatedAt, &assetURL, &domain, &ip,
+			&verifierState, &verifierCreatedAt, &verifierCompletedAt, &verifierUpdatedAt); err != nil {
+			return false, err
+		}
+		if targetHoneypotAssetHostKey(assetURL, domain, ip) != normalizeHoneypotTargetHost(endpoint.Host) {
+			continue
+		}
+		if status == TaskTargetHoneypotStatusSuspected && signal != "service_observation" && riskUpdatedAt.After(latestClue) {
+			latestClue = riskUpdatedAt
+		}
+		switch verifierState {
+		case "open", "running", "paused":
+			return true, nil
+		}
+		verifiedAt := verifierCompletedAt
+		if !verifiedAt.Valid {
+			verifiedAt = verifierUpdatedAt
+		}
+		if !verifiedAt.Valid {
+			verifiedAt = verifierCreatedAt
+		}
+		if verifiedAt.Valid && verifiedAt.Time.After(latestVerification) {
+			latestVerification = verifiedAt.Time
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return !latestVerification.IsZero() && !latestVerification.Before(latestClue), nil
 }
 
 // TargetHoneypotVerificationEndpoint returns the current exact endpoint for a

@@ -201,6 +201,9 @@ function securityEventDetail(event: TaskSecurityEvent): string {
   } else if (event.category) {
     details.push(`原因：${EGRESS_DENIAL_CATEGORY_LABELS[event.category] ?? event.category}`);
   }
+  if (event.rule_id) details.push(`规则：${event.rule_id}`);
+  if (event.target_path) details.push(`路径：${event.target_path}`);
+  if (event.occurrence != null && event.occurrence > 1) details.push(`命中次数：${event.occurrence}`);
   return details.join(" · ");
 }
 

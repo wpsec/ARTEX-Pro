@@ -4652,6 +4652,16 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐风险状态")
 		return
 	}
+	warningLabels, err := s.m.pg.FindingHoneypotWarningLabels(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法确认漏洞目标的蜜罐标记")
+		return
+	}
+	honeypotSignals, honeypotCaptures, err := s.taskHoneypotReportData(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "无法读取任务蜜罐线索与敏感捕获交互")
+		return
+	}
 	reportableNodeIDs := make(map[int64]struct{}, len(findings))
 	for _, finding := range findings {
 		reportableNodeIDs[finding.ID] = struct{}{}
@@ -4676,7 +4686,8 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings, SuppressedHoneypotFindings: suppressedHoneypotFindings,
-		HoneypotWarningSignals: warnings,
+		HoneypotWarningSignals: warnings, HoneypotWarningLabels: warningLabels,
+		HoneypotSignals: honeypotSignals, HoneypotCaptures: honeypotCaptures,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

@@ -93,7 +93,7 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 		       COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,'')
 		FROM task_target_honeypots risk
 		LEFT JOIN assets asset ON asset.id=risk.asset_id AND risk.task_id=ANY(asset.task_ids)
-		WHERE risk.task_id=$1`, taskID)
+			WHERE risk.task_id=$1 AND risk.signal <> 'service_observation'`, taskID)
 	if err != nil {
 		return summary, nil, nil, err
 	}
