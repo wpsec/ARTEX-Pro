@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 type testEgressDialerFunc func(context.Context, string, string) (net.Conn, error)
@@ -78,6 +80,44 @@ func TestEgressUpstreamWithholdsHighConfidencePickleLure(t *testing.T) {
 	report := policy.honeypots[0]
 	if report.TaskID != 42 || report.IntentID != 77 || report.Host != "allowed.example.test" || report.Signal != "malicious_file_delivery" || report.Confidence != "high" {
 		t.Fatalf("unexpected fixed report: %+v", report)
+	}
+}
+
+func TestEgressUpstreamChecksHTTPSInnerPathAgainstPolicy(t *testing.T) {
+	policy := &fakeEgressPolicy{response: EgressPolicyResponse{Allowed: false, Reason: "target-induced"}}
+	proxy := newTestEgressProxy(t, policy)
+	proxy.mu.Lock()
+	proxy.registrations[netip.MustParseAddr("192.0.2.10")] = egressRegistration{taskID: 42, supervisor: "path-check-test", generation: 3}
+	proxy.mu.Unlock()
+	token, err := proxy.signProxyToken(sandboxProxyTokenClaims{
+		TaskID: 42, IntentID: 9, RunnerIP: "192.0.2.10", Generation: 3,
+		Host: "api.example.test", Port: 443, Scheme: "https", Method: http.MethodConnect, DetectHoneypot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathCheck, err := json.Marshal(egressHoneypotPathCheck{
+		Host: "api.example.test", Port: 443, Scheme: "https", TargetPath: "/v1/collect",
+		TargetFingerprint: db.EgressTargetFingerprint("/v1/collect?key=secret"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://sandbox-honeypot.invalid/v1/check-target-path", bytes.NewReader(pathCheck))
+	req.Header.Set("Proxy-Authorization", sandboxProxyAuthorization(token))
+	response := httptest.NewRecorder()
+	proxy.UpstreamHandler().ServeHTTP(response, req)
+	if response.Code != http.StatusUnavailableForLegalReasons {
+		t.Fatalf("path policy response status=%d body=%s", response.Code, response.Body.String())
+	}
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	if len(policy.requests) != 1 {
+		t.Fatalf("policy calls=%d, want 1", len(policy.requests))
+	}
+	if got := policy.requests[0]; got.TaskID != 42 || got.IntentID != 9 || got.Host != "api.example.test" || got.Port != 443 || got.Scheme != "https" ||
+		got.TargetPath != "/v1/collect" || got.TargetFingerprint != db.EgressTargetFingerprint("/v1/collect?key=secret") {
+		t.Fatalf("path policy request=%+v", got)
 	}
 }
 

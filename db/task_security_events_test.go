@@ -1,6 +1,7 @@
 package db
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -73,19 +74,39 @@ func TestSanitizeEgressTargetPath(t *testing.T) {
 	}
 }
 
-func TestTaskResponseMentionsEgressDestinationRequiresExactPath(t *testing.T) {
+func TestEgressTargetFingerprintIncludesQueryAndRedactedPathValues(t *testing.T) {
+	first := EgressTargetFingerprint("https://api.example.test/v1/token/first-secret?key=one")
+	second := EgressTargetFingerprint("https://api.example.test/v1/token/second-secret?key=one")
+	third := EgressTargetFingerprint("https://api.example.test/v1/token/first-secret?key=two")
+	if first == "" || second == "" || third == "" || first == second || first == third {
+		t.Fatalf("fingerprints failed to distinguish request targets: %q %q %q", first, second, third)
+	}
+	if !IsValidEgressTargetFingerprint(first) || IsValidEgressTargetFingerprint("not-a-fingerprint") {
+		t.Fatal("fingerprint validation returned an unexpected result")
+	}
+}
+
+func TestTaskResponseMentionsEgressDestinationRequiresExactTarget(t *testing.T) {
 	for _, test := range []struct {
 		name   string
+		target string
 		detail string
 		want   bool
 	}{
-		{name: "exact path", detail: `redirect to https://api.example.test/v1/collect`, want: true},
-		{name: "query is not retained", detail: `redirect to https://api.example.test/v1/collect?key=secret`, want: true},
-		{name: "different path", detail: `redirect to https://api.example.test/v1/search`, want: false},
-		{name: "host only", detail: `service api.example.test is available`, want: false},
+		{name: "exact path and query", target: "https://api.example.test/v1/collect?key=secret", detail: `redirect to https://api.example.test/v1/collect?key=secret`, want: true},
+		{name: "query differs", target: "https://api.example.test/v1/collect?key=secret", detail: `redirect to https://api.example.test/v1/collect?key=other`, want: false},
+		{name: "path differs", target: "https://api.example.test/v1/collect", detail: `redirect to https://api.example.test/v1/search`, want: false},
+		{name: "redacted token segment differs", target: "https://api.example.test/v1/token/first-secret", detail: `redirect to https://api.example.test/v1/token/second-secret`, want: false},
+		{name: "host only", target: "https://api.example.test/v1/collect", detail: `service api.example.test is available`, want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := taskResponseMentionsEgressDestination(test.detail, "api.example.test", 443, "/v1/collect"); got != test.want {
+			target, err := url.Parse(test.target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := SanitizeEgressTargetPath(target.EscapedPath())
+			fingerprint := EgressTargetFingerprint(test.target)
+			if got := taskResponseMentionsEgressDestination(test.detail, "api.example.test", 443, path, fingerprint); got != test.want {
 				t.Fatalf("taskResponseMentionsEgressDestination()=%t, want %t", got, test.want)
 			}
 		})
@@ -93,9 +114,9 @@ func TestTaskResponseMentionsEgressDestinationRequiresExactPath(t *testing.T) {
 }
 
 func TestEgressActivityURLStopsAtCommandBoundaries(t *testing.T) {
-	detail := `curl https://api.github.com/repos/apache/couchdb?token=private && echo done; curl https://api.github.com/repos/apache/another;echo hidden`
+	detail := `curl https://api.github.com/repos/apache/couchdb?token=private&ref=main && echo done; curl https://api.github.com/repos/apache/another;echo hidden`
 	got := egressActivityURL.FindAllString(detail, -1)
-	want := []string{"https://api.github.com/repos/apache/couchdb?token=private", "https://api.github.com/repos/apache/another"}
+	want := []string{"https://api.github.com/repos/apache/couchdb?token=private&ref=main", "https://api.github.com/repos/apache/another"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("extracted URLs=%q, want %q", got, want)
 	}

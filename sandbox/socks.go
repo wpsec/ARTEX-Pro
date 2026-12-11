@@ -60,7 +60,7 @@ func (p *EgressProxy) handleSOCKS(ctx context.Context, client net.Conn) {
 	if err != nil {
 		return
 	}
-	address, _, err := p.checkDestinationWithIntentPolicy(ctx, registration.taskID, 0, host, port, "tcp", "")
+	address, _, err := p.checkDestinationWithIntentPolicy(ctx, registration.taskID, 0, host, port, "tcp", "", "")
 	if err != nil {
 		_ = writeSOCKSReply(client, 2)
 		return

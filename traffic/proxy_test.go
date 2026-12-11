@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 func TestValidateProxyURL(t *testing.T) {
@@ -119,7 +121,7 @@ func TestSinkRequestheadersCorrelatesMarkedPlainHTTP(t *testing.T) {
 		Request: &mproxy.Request{
 			Method: http.MethodGet,
 			Header: http.Header{
-				"Proxy-Authorization":             []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("artex-sandbox:" + capability))},
+				"Proxy-Authorization":          []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("artex-sandbox:"+capability))},
 				"X-Sandbox-Honeypot-Detection": []string{"enabled"},
 			},
 		},
@@ -136,6 +138,59 @@ func TestSinkRequestheadersCorrelatesMarkedPlainHTTP(t *testing.T) {
 	}
 	if got := flow.Request.Header.Get("X-Sandbox-Honeypot-Detection"); got != "" {
 		t.Fatalf("honeypot marker leaked after capture: %q", got)
+	}
+}
+
+func TestSinkRequestheadersBlocksHTTPSWhenPathPolicyRejects(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Hostname() != "sandbox-honeypot.invalid" || r.URL.Path != "/v1/check-target-path" {
+			http.Error(w, "unexpected path check request", http.StatusBadRequest)
+			return
+		}
+		var check struct {
+			Host              string `json:"host"`
+			Port              int    `json:"port"`
+			Scheme            string `json:"scheme"`
+			TargetPath        string `json:"target_path"`
+			TargetFingerprint string `json:"target_fingerprint"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&check); err != nil {
+			http.Error(w, "invalid path check request", http.StatusBadRequest)
+			return
+		}
+		if check.Host != "api.example.test" || check.Port != 443 || check.Scheme != "https" || check.TargetPath != "/v1/collect" ||
+			check.TargetFingerprint != db.EgressTargetFingerprint("/v1/collect?key=secret") {
+			http.Error(w, "unexpected path check payload", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusUnavailableForLegalReasons)
+	}))
+	defer server.Close()
+	traffic := &Traffic{}
+	if err := traffic.SetSandboxUpstreamProxy(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	sink := &sink{t: traffic}
+	connection := &mproxy.ConnContext{ClientConn: &mproxy.ClientConn{}}
+	connect := &mproxy.Flow{
+		Request: &mproxy.Request{Method: http.MethodConnect, Header: http.Header{
+			"Proxy-Authorization":          []string{trafficSandboxProxyAuthorization("fixture-capability")},
+			"X-Sandbox-Honeypot-Detection": []string{"enabled"},
+		}},
+		ConnContext: connection,
+	}
+	sink.Requestheaders(connect)
+	inner := &mproxy.Flow{
+		Request: &mproxy.Request{
+			Method: http.MethodGet,
+			URL:    &url.URL{Scheme: "https", Host: "api.example.test", Path: "/v1/collect", RawQuery: "key=secret"},
+			Header: make(http.Header),
+		},
+		ConnContext: connection,
+	}
+	sink.Requestheaders(inner)
+	if inner.Response == nil || inner.Response.StatusCode != http.StatusUnavailableForLegalReasons {
+		t.Fatalf("HTTPS request response=%+v, want path-policy denial", inner.Response)
 	}
 }
 

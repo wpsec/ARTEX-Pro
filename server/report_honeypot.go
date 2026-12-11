@@ -190,7 +190,7 @@ func (s *Server) taskHoneypotCaptureReportData(taskID int64) ([]report.HoneypotC
 				if intentID == 0 {
 					intentID = direct.NodeID
 				}
-				induced, err := s.m.PG().TaskEgressDestinationInducedByTargetResponse(taskID, intentID, direct.Worker, event.TargetHost, event.TargetPort, event.TargetPath, event.CreatedAt)
+				induced, err := s.m.PG().TaskEgressDestinationInducedByTargetResponse(taskID, intentID, direct.Worker, event.TargetHost, event.TargetPort, event.TargetPath, direct.TargetFingerprint, event.CreatedAt)
 				if err != nil {
 					return nil, err
 				}

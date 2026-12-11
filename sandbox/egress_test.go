@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/runner"
 )
 
@@ -433,7 +434,8 @@ func TestEgressProxyUsesTaskPolicyForEveryAllowedDestination(t *testing.T) {
 	if len(policy.requests) != 1 {
 		t.Fatalf("policy calls = %d", len(policy.requests))
 	}
-	if got := policy.requests[0]; got.TaskID != 42 || got.Host != "allowed.example.test" || got.Port != 8080 || got.Scheme != "http" || got.TargetPath != "/path" {
+	if got := policy.requests[0]; got.TaskID != 42 || got.Host != "allowed.example.test" || got.Port != 8080 || got.Scheme != "http" || got.TargetPath != "/path" ||
+		got.TargetFingerprint != db.EgressTargetFingerprint("/path") {
 		t.Fatalf("policy request = %#v", got)
 	}
 }

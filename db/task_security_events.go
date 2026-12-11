@@ -2,8 +2,10 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -26,7 +28,7 @@ const (
 )
 
 var securityEventLabel = regexp.MustCompile(`^[A-Za-z0-9._:=/_-]*$`)
-var egressActivityURL = regexp.MustCompile(`https?://[^\s"'<>\\;&|]+`)
+var egressActivityURL = regexp.MustCompile(`https?://[^\s"'<>\\;&|]+(?:&[^\s"'<>\\;&|]+)*`)
 var secretPathSegment = regexp.MustCompile(`(?i)^(?:[a-f0-9]{24,}|[a-z0-9_-]{32,})$`)
 
 // TaskSecurityEvent is a classified task-level security event. Egress denials
@@ -155,15 +157,16 @@ func populateSandboxEgressEventFields(event *TaskSecurityEvent) {
 	}
 }
 
-// TaskEgressActivityMatch carries only identifiers and sanitized URL paths from
-// a Worker call correlated with one captured destination.
+// TaskEgressActivityMatch carries identifiers, sanitized URL paths, and an
+// ephemeral exact-target fingerprint from a Worker call.
 type TaskEgressActivityMatch struct {
-	ActivityID int64
-	NodeID     int64
-	Worker     string
-	Tool       string
-	Path       string
-	CreatedAt  time.Time
+	ActivityID        int64
+	NodeID            int64
+	Worker            string
+	Tool              string
+	Path              string
+	TargetFingerprint string
+	CreatedAt         time.Time
 }
 
 const directTaskEgressActivityWindow = 15 * time.Second
@@ -234,6 +237,39 @@ func SanitizeEgressTargetPath(raw string) string {
 	return path
 }
 
+// EgressTargetFingerprint identifies the exact request target without retaining
+// path tokens or query values in the policy request or security event.
+func EgressTargetFingerprint(rawTarget string) string {
+	parsed, err := url.Parse(rawTarget)
+	if err != nil || parsed == nil || parsed.Opaque != "" {
+		return ""
+	}
+	if parsed.IsAbs() {
+		if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+			return ""
+		}
+	} else if parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
+		return ""
+	}
+	requestTarget := parsed.EscapedPath()
+	if requestTarget == "" {
+		requestTarget = "/"
+	}
+	if parsed.ForceQuery || parsed.RawQuery != "" {
+		requestTarget += "?" + parsed.RawQuery
+	}
+	digest := sha256.Sum256([]byte(requestTarget))
+	return hex.EncodeToString(digest[:])
+}
+
+func IsValidEgressTargetFingerprint(value string) bool {
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && hex.EncodeToString(decoded) == value
+}
+
 // TaskEgressActivityMatches correlates a captured destination with nearby
 // Worker tool calls without returning command text or tool output.
 func (d *DB) TaskEgressActivityMatches(taskID int64, host string, port int, at time.Time) ([]TaskEgressActivityMatch, error) {
@@ -274,6 +310,7 @@ func (d *DB) TaskEgressActivityMatches(taskID int64, host string, port int, at t
 				path = "/"
 			}
 			match.Path = SanitizeEgressTargetPath(path)
+			match.TargetFingerprint = EgressTargetFingerprint(raw)
 			matches = append(matches, match)
 			break
 		}
@@ -282,12 +319,12 @@ func (d *DB) TaskEgressActivityMatches(taskID int64, host string, port int, at t
 }
 
 // TaskEgressDestinationInducedByTargetResponse requires the exact destination
-// path to appear in a response to an asset anchored to this intent. The raw
-// activity payload remains inside the database layer.
-func (d *DB) TaskEgressDestinationInducedByTargetResponse(taskID, intentID int64, worker, destinationHost string, destinationPort int, targetPath string, at time.Time) (bool, error) {
+// path and request fingerprint to appear in a response to an asset anchored to
+// this intent. The raw activity payload remains inside the database layer.
+func (d *DB) TaskEgressDestinationInducedByTargetResponse(taskID, intentID int64, worker, destinationHost string, destinationPort int, targetPath, targetFingerprint string, at time.Time) (bool, error) {
 	safePath := SanitizeEgressTargetPath(targetPath)
-	if d == nil || taskID <= 0 || intentID <= 0 || !strings.HasPrefix(worker, "work#") || strings.TrimSpace(destinationHost) == "" || destinationPort < 1 || destinationPort > 65535 || safePath == "" || safePath != targetPath || at.IsZero() {
-		return false, fmt.Errorf("task, intent, worker, destination path and event time are required")
+	if d == nil || taskID <= 0 || intentID <= 0 || !strings.HasPrefix(worker, "work#") || strings.TrimSpace(destinationHost) == "" || destinationPort < 1 || destinationPort > 65535 || safePath == "" || safePath != targetPath || !IsValidEgressTargetFingerprint(targetFingerprint) || at.IsZero() {
+		return false, fmt.Errorf("task, intent, worker, destination target fingerprint and event time are required")
 	}
 	rows, err := d.Query(`
 		SELECT source.detail, response.detail
@@ -314,7 +351,7 @@ func (d *DB) TaskEgressDestinationInducedByTargetResponse(taskID, intentID int64
 		if err := rows.Scan(&sourceDetail, &responseDetail); err != nil {
 			return false, err
 		}
-		if !taskResponseMentionsEgressDestination(responseDetail, destinationHost, destinationPort, safePath) {
+		if !taskResponseMentionsEgressDestination(responseDetail, destinationHost, destinationPort, safePath, targetFingerprint) {
 			continue
 		}
 		sourceDetail = strings.ReplaceAll(sourceDetail, `\\/`, `/`)
@@ -424,9 +461,9 @@ func (d *DB) TaskIntentTargetURLMatches(taskID, intentID int64, rawURL string) (
 	return false, rows.Err()
 }
 
-func taskResponseMentionsEgressDestination(detail, host string, port int, targetPath string) bool {
+func taskResponseMentionsEgressDestination(detail, host string, port int, targetPath, targetFingerprint string) bool {
 	safeTargetPath := SanitizeEgressTargetPath(targetPath)
-	if safeTargetPath == "" || safeTargetPath != targetPath {
+	if safeTargetPath == "" || safeTargetPath != targetPath || !IsValidEgressTargetFingerprint(targetFingerprint) {
 		return false
 	}
 	wantHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
@@ -439,7 +476,7 @@ func taskResponseMentionsEgressDestination(detail, host string, port int, target
 		if path == "" {
 			path = "/"
 		}
-		if SanitizeEgressTargetPath(path) == safeTargetPath {
+		if SanitizeEgressTargetPath(path) == safeTargetPath && EgressTargetFingerprint(parsed.String()) == targetFingerprint {
 			return true
 		}
 	}

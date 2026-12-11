@@ -102,7 +102,8 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	safeTargetPath := db.SanitizeEgressTargetPath(request.TargetPath)
-	if (request.TargetPath != "" && safeTargetPath != request.TargetPath) || (request.Scheme != "http" && request.TargetPath != "") {
+	if (request.TargetPath != "" && safeTargetPath != request.TargetPath) || (request.Scheme == "tcp" && request.TargetPath != "") ||
+		(request.TargetFingerprint != "" && (request.TargetPath == "" || !db.IsValidEgressTargetFingerprint(request.TargetFingerprint))) {
 		writeJSON(w, http.StatusOK, sandbox.EgressPolicyResponse{Allowed: false, Reason: "请求路径无效"})
 		return
 	}
@@ -181,8 +182,9 @@ func (s *Server) authorizeSandboxEgress(w http.ResponseWriter, r *http.Request) 
 					}
 				}
 			}
-			if hasDirect && intentID > 0 && !targetAsset && request.Scheme == "http" && request.TargetPath != "" && direct.Path == request.TargetPath {
-				induced, err := s.m.PG().TaskEgressDestinationInducedByTargetResponse(request.TaskID, intentID, direct.Worker, request.Host, request.Port, request.TargetPath, at)
+			if hasDirect && intentID > 0 && !targetAsset && request.TargetPath != "" && direct.Path == request.TargetPath &&
+				db.IsValidEgressTargetFingerprint(request.TargetFingerprint) && direct.TargetFingerprint == request.TargetFingerprint {
+				induced, err := s.m.PG().TaskEgressDestinationInducedByTargetResponse(request.TaskID, intentID, direct.Worker, request.Host, request.Port, request.TargetPath, request.TargetFingerprint, at)
 				if err != nil {
 					log.Printf("[sandbox-egress] task %d intent %d 目标诱导关联失败: %v", request.TaskID, intentID, err)
 				} else if induced {
