@@ -1187,9 +1187,11 @@ func (d *DB) RecordTaskTargetHoneypotCandidate(input TaskTargetHoneypotInput) (*
 			updated, updateErr := scanTaskTargetHoneypot(d.QueryRow(`
 				UPDATE task_target_honeypots
 				SET intent_id=COALESCE(intent_id,$3),
-				    application_protocol=COALESCE(NULLIF($4,''),application_protocol)
+				    application_protocol=COALESCE(NULLIF($4,''),application_protocol),
+				    probe_status=CASE WHEN probe_status='not_applicable' THEN 'pending' ELSE probe_status END
 				WHERE id=$1 AND task_id=$2 AND status='suspected'
-				  AND (intent_id IS NULL OR application_protocol IS DISTINCT FROM COALESCE(NULLIF($4,''),application_protocol))
+				  AND (intent_id IS NULL OR application_protocol IS DISTINCT FROM COALESCE(NULLIF($4,''),application_protocol)
+				       OR probe_status='not_applicable')
 				RETURNING `+taskTargetHoneypotCols,
 				existing.ID, input.TaskID, input.IntentID, applicationProtocol))
 			if updateErr == nil {

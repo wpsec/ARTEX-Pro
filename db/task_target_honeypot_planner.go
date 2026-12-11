@@ -283,7 +283,7 @@ func (s *AssetStore) TargetHoneypotAvoidedAtEndpoint(taskID int64, host string, 
 }
 
 // ListSuspectedTargetHoneypots returns exact, unresolved endpoints belonging to
-// this exploration and the status of any verifier intent already linked to them.
+// this exploration, including inventoried services with a completed neutral probe.
 func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTargetHoneypotPlannerCandidate, error) {
 	if s == nil || s.db == nil || s.expID <= 0 {
 		return nil, fmt.Errorf("exploration store is required")
@@ -307,8 +307,10 @@ func (s *ExplorationStore) ListSuspectedTargetHoneypots(limit int) ([]TaskTarget
 	   AND node.payload->>'target_honeypot_risk_id'=risk.id::text
 	 ORDER BY node.id DESC LIMIT 1
 	) verifier ON true
-		WHERE risk.status='suspected' AND risk.signal <> 'service_observation' AND risk.target_port IS NOT NULL
+		WHERE risk.status='suspected' AND risk.target_port IS NOT NULL
 	  AND risk.target_scheme IN ('http','https','tcp')
+		  AND (risk.signal <> 'service_observation'
+		       OR (risk.probe_attempts > 0 AND risk.probe_status IN ('observed','no_response')))
 	ORDER BY risk.updated_at DESC, risk.id DESC
 	LIMIT $2`, s.expID, limit)
 	if err != nil {

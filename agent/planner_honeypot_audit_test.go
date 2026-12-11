@@ -123,7 +123,7 @@ func TestEnsureTargetHoneypotServiceAuditIntentProbesTaskInventory(t *testing.T)
 		if target.Port == 8080 {
 			probedURLs <- target.TargetURL
 		}
-		return map[string]any{"risk_id": target.RiskID, "port": target.Port}, nil
+		return map[string]any{"risk_id": target.RiskID, "port": target.Port, "observation_status": "observed"}, nil
 	})
 	completed, failed, err := tools.preflightTargetHoneypotServices(context.Background())
 	if err != nil || failed != 0 || completed != 21 || probed.Load() != 21 {

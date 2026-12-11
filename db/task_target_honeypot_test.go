@@ -937,7 +937,7 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 		t.Fatal(err)
 	}
 	if len(targets) != len(ports)+1 {
-		t.Fatalf("anchored service candidates=%d; want %d", len(targets), len(ports)+1)
+		t.Fatalf("anchored service candidates=%d; want %d: %+v", len(targets), len(ports)+1, targets)
 	}
 	updatedLegacy, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, legacyRisk.ID))
 	if err != nil {
@@ -945,7 +945,7 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	}
 	if updatedLegacy.Source != "detector" || updatedLegacy.Signal != "service_observation" ||
 		updatedLegacy.Confidence != "low" || updatedLegacy.ApplicationProtocol != "redis" ||
-		updatedLegacy.IntentID == nil || *updatedLegacy.IntentID != intentID {
+		updatedLegacy.IntentID == nil || *updatedLegacy.IntentID != intentID || updatedLegacy.ProbeStatus != "pending" {
 		t.Fatalf("legacy inventory observation was modified as honeypot evidence: %+v", updatedLegacy)
 	}
 

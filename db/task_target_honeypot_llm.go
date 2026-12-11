@@ -403,10 +403,11 @@ func (d *DB) CompleteTaskTargetHoneypotLLMAssessment(id int64, result TaskTarget
 // action in the same transaction so a confirmed verdict cannot be stored without
 // its corresponding isolation rule.
 func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentID int64) (*TaskTargetHoneypotIsolation, bool, error) {
-	var riskStatus, riskConfidence, riskSignal, assessment, confidence, assessmentState string
-	var enabled bool
+	var riskStatus, assessment, confidence, assessmentState string
+	var enabled, counteredRiskSignal bool
 	err := tx.QueryRow(`
-		SELECT risk.status, risk.confidence, risk.signal, task.anti_honeypot_enabled, llm.assessment, llm.confidence, llm.state
+		SELECT risk.status, task.anti_honeypot_enabled, llm.assessment, llm.confidence, llm.state,
+		       llm.counter_signal_ids @> jsonb_build_array('target_honeypot:' || risk.signal)
 		FROM task_target_honeypots risk
 		JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
 		JOIN task_target_honeypot_llm_assessments llm ON llm.task_id=risk.task_id AND llm.risk_id=risk.id
@@ -417,7 +418,7 @@ func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentI
 			ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
 		  )
 		FOR UPDATE OF task, risk, llm`, taskID, riskID, assessmentID).
-		Scan(&riskStatus, &riskConfidence, &riskSignal, &enabled, &assessment, &confidence, &assessmentState)
+		Scan(&riskStatus, &enabled, &assessment, &confidence, &assessmentState, &counteredRiskSignal)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -431,7 +432,7 @@ func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentI
 	var result *TaskTargetHoneypotIsolation
 	if assessment == "confirmed_honeypot" && confidence == "high" {
 		result, err = containTaskTargetHoneypotTx(tx, taskID, riskID, llmConfirmedTargetHoneypotIsolation)
-	} else if assessment == "normal" && confidence == "high" && (riskConfidence != "low" || riskSignal == "service_observation") {
+	} else if assessment == "normal" && confidence == "high" && counteredRiskSignal {
 		_, err = tx.Exec(`
 			UPDATE task_target_honeypots
 			SET status='resolved', resolved_at=now(), verified_at=NULL, verification_basis=''

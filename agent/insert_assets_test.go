@@ -583,7 +583,7 @@ func TestInsertEndpointImmediatelyRunsHoneypotProbe(t *testing.T) {
 	var probed []db.TaskTargetHoneypotProbeTarget
 	ts.SetTargetHoneypotServiceProbe(func(_ context.Context, target db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
 		probed = append(probed, target)
-		return map[string]any{"risk_id": target.RiskID, "http_status": 200}, nil
+		return map[string]any{"risk_id": target.RiskID, "http_status": 200, "observation_status": "observed"}, nil
 	})
 
 	result := callInsertAssets(t, ts, map[string]any{

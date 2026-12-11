@@ -202,20 +202,7 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 	if target.Scheme != "http" && target.Scheme != "https" && target.Scheme != "tcp" {
 		return TaskTargetHoneypotProbeTarget{}, false, nil
 	}
-	if parsed, parseErr := url.Parse(strings.TrimSpace(assetURL)); parseErr == nil &&
-		(strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) && parsed.Hostname() != "" {
-		parsedPort := 0
-		if rawPort := parsed.Port(); rawPort != "" {
-			parsedPort, _ = strconv.Atoi(rawPort)
-		} else if strings.EqualFold(parsed.Scheme, "https") {
-			parsedPort = 443
-		} else {
-			parsedPort = 80
-		}
-		if target.Scheme == strings.ToLower(parsed.Scheme) && target.Port == parsedPort {
-			target.Host = normalizeHoneypotTargetHost(parsed.Hostname())
-		}
-	}
+	setTaskTargetHoneypotProbeURL(&target, assetURL)
 	if target.Host == "" {
 		target.Host = normalizeHoneypotTargetHost(domain)
 	}
@@ -225,15 +212,57 @@ func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, inten
 	if target.Host == "" {
 		return TaskTargetHoneypotProbeTarget{}, false, nil
 	}
-	if target.Scheme == "http" || target.Scheme == "https" {
-		target.TargetURL = (&url.URL{
-			Scheme: target.Scheme,
-			Host:   net.JoinHostPort(target.Host, strconv.Itoa(target.Port)),
-			Path:   "/",
-		}).String()
+	if target.TargetURL == "" && (target.Scheme == "http" || target.Scheme == "https") {
+		target.TargetURL = taskTargetHoneypotOriginURL(target.Host, target.Port, target.Scheme)
 	}
 	target.CoverageRiskIDs = []int64{target.RiskID}
 	return target, true, nil
+}
+
+func setTaskTargetHoneypotProbeURL(target *TaskTargetHoneypotProbeTarget, rawURL string) {
+	if target == nil || (target.Scheme != "http" && target.Scheme != "https") {
+		return
+	}
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed == nil || parsed.Hostname() == "" ||
+		(!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) {
+		return
+	}
+	parsedPort := 0
+	if rawPort := parsed.Port(); rawPort != "" {
+		parsedPort, _ = strconv.Atoi(rawPort)
+	} else if strings.EqualFold(parsed.Scheme, "https") {
+		parsedPort = 443
+	} else {
+		parsedPort = 80
+	}
+	if target.Scheme != strings.ToLower(parsed.Scheme) || target.Port != parsedPort {
+		return
+	}
+	target.Host = normalizeHoneypotTargetHost(parsed.Hostname())
+	if target.Host == "" {
+		return
+	}
+	parsed.Scheme = target.Scheme
+	parsed.Host = net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	parsed.User = nil
+	// Keep the registered route while dropping request-specific query state.
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	if parsed.Path == "" {
+		parsed.Path = "/"
+	}
+	target.TargetURL = parsed.String()
+}
+
+func taskTargetHoneypotOriginURL(host string, port int, scheme string) string {
+	return (&url.URL{
+		Scheme: scheme,
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
+		Path:   "/",
+	}).String()
 }
 
 // ListTaskTargetHoneypotProbeTargetsAfter returns one keyset-paginated batch.
@@ -286,7 +315,6 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 	defer rows.Close()
 
 	targets := make([]TaskTargetHoneypotProbeTarget, 0)
-	seen := make(map[string]int)
 	nextRiskID := afterRiskID
 	for rows.Next() {
 		var target TaskTargetHoneypotProbeTarget
@@ -299,22 +327,7 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 		if target.Scheme != "http" && target.Scheme != "https" && target.Scheme != "tcp" {
 			continue
 		}
-		if parsed, parseErr := url.Parse(strings.TrimSpace(assetURL)); parseErr == nil &&
-			(strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) && parsed.Hostname() != "" {
-			parsedPort := 0
-			if rawPort := parsed.Port(); rawPort != "" {
-				parsedPort, _ = strconv.Atoi(rawPort)
-			} else if strings.EqualFold(parsed.Scheme, "https") {
-				parsedPort = 443
-			} else {
-				parsedPort = 80
-			}
-			if target.Scheme == strings.ToLower(parsed.Scheme) && target.Port == parsedPort {
-				target.Host = normalizeHoneypotTargetHost(parsed.Hostname())
-				// Probes always use the origin root; stored endpoint paths and
-				// query strings may carry application-specific side effects.
-			}
-		}
+		setTaskTargetHoneypotProbeURL(&target, assetURL)
 		if target.Host == "" {
 			target.Host = normalizeHoneypotTargetHost(domain)
 		}
@@ -325,19 +338,9 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 			continue
 		}
 		if target.TargetURL == "" && (target.Scheme == "http" || target.Scheme == "https") {
-			target.TargetURL = (&url.URL{
-				Scheme: target.Scheme,
-				Host:   net.JoinHostPort(target.Host, strconv.Itoa(target.Port)),
-				Path:   "/",
-			}).String()
-		}
-		key := fmt.Sprintf("%s:%d:%s", target.Host, target.Port, target.Scheme)
-		if index, exists := seen[key]; exists {
-			targets[index].CoverageRiskIDs = append(targets[index].CoverageRiskIDs, target.RiskID)
-			continue
+			target.TargetURL = taskTargetHoneypotOriginURL(target.Host, target.Port, target.Scheme)
 		}
 		target.CoverageRiskIDs = []int64{target.RiskID}
-		seen[key] = len(targets)
 		targets = append(targets, target)
 	}
 	return targets, nextRiskID, rows.Err()

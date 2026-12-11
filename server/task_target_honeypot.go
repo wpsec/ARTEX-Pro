@@ -654,7 +654,10 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 	if decision.Changed {
 		task.Notify()
 	}
-	s.queueTargetHoneypotLLMAssessment(task, decision.Risk, evidence)
+	// Planner signals are hypotheses, so they cannot independently trigger the model review.
+	if source != "planner" {
+		s.queueTargetHoneypotLLMAssessment(task, decision.Risk, evidence)
+	}
 	return agent.TargetHoneypotReportResult{RiskID: decision.Risk.ID, Status: db.TaskTargetHoneypotStatusSuspected}, nil
 }
 
