@@ -89,6 +89,27 @@ func TestTargetHoneypotTCPHTTPFallbackMustMatchAnchoredEndpoint(t *testing.T) {
 	if err := validateTargetHoneypotTCPHTTPExchange(valid, target); err != nil {
 		t.Fatalf("valid same-endpoint exchange was rejected: %v", err)
 	}
+	anchoredTarget := target
+	anchoredTarget.Scheme = "http"
+	anchoredTarget.TargetURL = "http://192.0.2.10:8088/portal.html"
+	anchoredPath := valid
+	anchoredPath.HTTPURL = anchoredTarget.TargetURL
+	if err := validateTargetHoneypotTCPHTTPExchange(anchoredPath, anchoredTarget); err != nil {
+		t.Fatalf("valid exchange for the exact anchored path was rejected: %v", err)
+	}
+	for name, rawURL := range map[string]string{
+		"different path":         "http://192.0.2.10:8088/admin",
+		"path expansion":         "http://192.0.2.10:8088/portal.html/admin",
+		"query on anchored path": "http://192.0.2.10:8088/portal.html?next=/admin",
+	} {
+		t.Run(name, func(t *testing.T) {
+			detection := anchoredPath
+			detection.HTTPURL = rawURL
+			if err := validateTargetHoneypotTCPHTTPExchange(detection, anchoredTarget); err == nil {
+				t.Fatalf("unexpectedly accepted unanchored HTTP endpoint %q", rawURL)
+			}
+		})
+	}
 	fixedSignal := valid
 	fixedSignal.HTTPDetectionSignal = "interaction_trap"
 	fixedSignal.HTTPDetectionConfidence = "high"

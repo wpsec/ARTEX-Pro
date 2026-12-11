@@ -1354,9 +1354,24 @@ func validateTargetHoneypotTCPHTTPExchange(detection agent.TargetHoneypotTCPDete
 	if !hasHTTPExchange {
 		return nil
 	}
+	expectedPath := "/"
+	if target.TargetURL != "" {
+		anchoredURL, err := url.Parse(target.TargetURL)
+		if err != nil || anchoredURL == nil || anchoredURL.User != nil || anchoredURL.RawQuery != "" || anchoredURL.Fragment != "" ||
+			(anchoredURL.Scheme != "http" && anchoredURL.Scheme != "https") {
+			return errors.New("Runner 蜜罐预检授权端点无效")
+		}
+		anchoredPort, err := targetHoneypotPort(target.TargetURL)
+		if err != nil || anchoredPort != target.Port || !targetHoneypotHostsMatch(anchoredURL.Hostname(), target.Host) || anchoredURL.Scheme != target.Scheme {
+			return errors.New("Runner 蜜罐预检授权端点与候选服务不一致")
+		}
+		if path := anchoredURL.EscapedPath(); path != "" {
+			expectedPath = path
+		}
+	}
 	parsedURL, err := url.Parse(detection.HTTPURL)
 	if err != nil || parsedURL == nil || parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.Fragment != "" ||
-		(parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Path != "/" || detection.HTTPMethod != http.MethodGet ||
+		(parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.EscapedPath() != expectedPath || detection.HTTPMethod != http.MethodGet ||
 		detection.HTTPStatus < 100 || detection.HTTPStatus > 599 {
 		return errors.New("Runner TCP 蜜罐 HTTP 试探上下文无效")
 	}

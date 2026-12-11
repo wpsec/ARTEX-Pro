@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -685,6 +686,7 @@ func (t *ToolSet) runTargetHoneypotServiceProbesWithCoverage(ctx context.Context
 		}
 		if job.err != nil {
 			failed++
+			log.Printf("[target-honeypot] task %d risk %d port %d service probe failed: %v", t.taskID, job.target.RiskID, job.target.Port, job.err)
 			t.targetHoneypotProbeMu.Lock()
 			for _, riskID := range job.target.CoverageRiskIDs {
 				delete(t.targetHoneypotProbed, riskID)
