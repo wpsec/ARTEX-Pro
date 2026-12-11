@@ -452,6 +452,35 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
   };
 }
 
+function targetHoneypotAssessmentLabel(risk: TaskTargetHoneypot): string | null {
+  const assessment = risk.llm_assessment;
+  if (assessment?.state !== "displayed") return null;
+  switch (assessment.assessment) {
+    case "confirmed_honeypot":
+      return "已确认蜜罐";
+    case "suspected":
+      return "疑似蜜罐";
+    case "normal":
+      return "正常服务";
+    case "inconclusive":
+    case "needs_verification":
+      return "证据不足";
+    default:
+      return null;
+  }
+}
+
+function targetHoneypotSignalBadgeLabel(risk: TaskTargetHoneypot): string {
+  if (
+    risk.signal === "service_observation" &&
+    risk.llm_assessment?.state === "displayed" &&
+    risk.llm_assessment.assessment === "suspected"
+  ) {
+    return "模型疑似";
+  }
+  return risk.signal === "service_observation" ? "普通服务观察" : "蜜罐线索";
+}
+
 function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string; className: string } | null {
   if (risk.signal !== "service_observation") return null;
   switch (risk.probe_status) {
@@ -764,6 +793,8 @@ function TaskTargetHoneypotsCard({
             {visibleRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
               const probeCoverage = targetHoneypotProbeCoverage(risk);
+              const llmAssessmentLabel = targetHoneypotAssessmentLabel(risk);
+              const signalBadgeLabel = targetHoneypotSignalBadgeLabel(risk);
               const legacy = risk.port == null || risk.scheme === "unknown";
               const missingEndpointFields = [
                 risk.port == null ? "端口" : null,
@@ -785,9 +816,7 @@ function TaskTargetHoneypotsCard({
                 >
                   <div className="flex min-w-0 flex-1 flex-col gap-2">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-xs">
-                        {risk.signal === "service_observation" ? "普通服务观察" : "蜜罐线索"}
-                      </span>
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{signalBadgeLabel}</span>
                       <span className={status.className}>{legacy ? "历史范围" : status.label}</span>
                       {legacy && <span className={status.className}>{status.label}</span>}
                       {probeCoverage && <span className={probeCoverage.className}>{probeCoverage.label}</span>}
@@ -801,6 +830,21 @@ function TaskTargetHoneypotsCard({
                         {TARGET_HONEYPOT_SOURCE_LABELS[risk.source]} · {TARGET_HONEYPOT_SIGNAL_LABELS[risk.signal]} ·
                         置信度：{TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.confidence]}
                       </p>
+                      {llmAssessmentLabel && risk.llm_assessment && (
+                        <p>
+                          <span className="text-foreground">模型评估：</span>
+                          {llmAssessmentLabel}
+                          {risk.llm_assessment.confidence
+                            ? ` · 置信度：${TARGET_HONEYPOT_CONFIDENCE_LABELS[risk.llm_assessment.confidence]}`
+                            : ""}
+                        </p>
+                      )}
+                      {risk.llm_assessment?.state === "displayed" && risk.llm_assessment.adversarial_analysis && (
+                        <p>
+                          <span className="text-foreground">评估说明：</span>
+                          {risk.llm_assessment.adversarial_analysis}
+                        </p>
+                      )}
                       {risk.application_protocol ? (
                         <p>
                           <span className="text-foreground">应用协议：</span>

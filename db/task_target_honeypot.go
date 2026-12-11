@@ -309,7 +309,22 @@ func (d *DB) ListTaskTargetHoneypotsFilteredPage(taskID int64, assetIDs []int64,
 	}
 	where, args := "task_target_honeypots.task_id=$1", []any{taskID}
 	if matchingIDs == nil {
-		where += " AND task_target_honeypots.signal <> 'service_observation'"
+		where += ` AND (
+				task_target_honeypots.signal <> 'service_observation' OR (
+					task_target_honeypots.status='suspected' AND EXISTS (
+						SELECT 1 FROM task_target_honeypot_llm_assessments assessment
+						WHERE assessment.task_id=task_target_honeypots.task_id
+						  AND assessment.risk_id=task_target_honeypots.id
+						  AND assessment.state='displayed' AND assessment.assessment='suspected'
+						  AND assessment.id=(
+							SELECT latest.id FROM task_target_honeypot_llm_assessments latest
+							WHERE latest.task_id=task_target_honeypots.task_id
+							  AND latest.risk_id=task_target_honeypots.id
+							ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+						  )
+					)
+				)
+			)`
 	}
 	var filters []string
 	switch view {
