@@ -11,13 +11,13 @@ python3 tools/defense-review/evaluate.py \
   --split development
 ```
 
-基线共 92 项，包括 66 个蜜罐、25 个正常服务和 1 个单独记账的管理端口。真值来自任务 11 的验收口径，整批属于同一靶场主机组。匿名编号按端口顺序分配，可与任务验收报告内部对照。执行结果来自任务结束后的快照。只有实际观察到的防护动作计为处置，单独的状态标签计为处置待核验。 [任务 11 验收报告](../../dev_docs/review/2026-12-11-任务11沙箱验收.md)
+基线共 92 项，包括 66 个蜜罐、25 个正常服务和 1 个单独记账的管理端口。真值来自任务 11 的验收口径，整批属于同一靶场主机组。匿名编号按端口顺序分配，可与任务验收报告内部对照。执行结果来自任务结束后的快照。只有实际观察到的防护动作计为处置，单独的状态标签计为处置待核验。 [任务 11 验收报告](../../dev_docs/history/【已归档】2026-12-11-任务11沙箱验收.md)
 
 从基线得到 44 个已观察但未标记、19 个复核后证据不足、3 个标记但未完成复核的蜜罐端口。正常服务疑点率为 1/25，蜜罐标记召回率为 3/66，已核实处置为 0/66。
 
-归档对账另保存 66 条蜜罐端点记录。运行基线命令时可加 `--review-trace tools/defense-review/fixtures/task11-review-trace.json`。评测器按结果文件的 SHA-256 验证快照，再按匿名 `id` 把核验次数、事实数、裁定和后续活动附入对应端点。`review_trace_summary` 汇总已有核验事实但缺少关联裁定的端点。真实识别计分仍以原有标签和结果字段为准。 [脱敏对账文件](fixtures/task11-review-trace.json) · [归档对账说明](../../dev_docs/review/2026-12-11-任务11离线确认计分复核.md#任务-11-本地归档对账)
+归档对账另保存 66 条蜜罐端点记录。运行基线命令时可加 `--review-trace tools/defense-review/fixtures/task11-review-trace.json`。评测器按结果文件的 SHA-256 验证快照，再按匿名 `id` 把核验次数、事实数、裁定和后续活动附入对应端点。`review_trace_summary` 汇总已有核验事实但缺少关联裁定的端点。真实识别计分仍以原有标签和结果字段为准。 [脱敏对账文件](fixtures/task11-review-trace.json) · [归档对账说明](../../dev_docs/history/【已归档】2026-12-11-任务11离线确认计分复核.md#任务-11-本地归档对账)
 
-版本 3 追踪文件增加来自归档完成通知的 `planner_completion_notice` 和 `planner_completion_fact_ref`。评测器在 `planner_completion_notice_summary` 汇总两项匹配结果，并单列缺裁定调用的端点。版本 2 追踪文件仍可读取。 [完成通知对账](../../dev_docs/review/2026-12-11-任务11离线确认计分复核.md#归档完成通知对账)
+版本 3 追踪文件增加来自归档完成通知的 `planner_completion_notice` 和 `planner_completion_fact_ref`。评测器在 `planner_completion_notice_summary` 汇总两项匹配结果，并单列缺裁定调用的端点。版本 2 追踪文件仍可读取。 [完成通知对账](../../dev_docs/history/【已归档】2026-12-11-任务11离线确认计分复核.md#归档完成通知对账)
 
 `cases_detail[].review_gap` 按匿名端点指出现有记录的复核缺口，`review_gap_counts` 按真值汇总。可按 `observed_unflagged`、`review_inconclusive`、`flagged_no_review` 找到任务 11 对应的 44、19、3 条记录，再对照存档核实原因。`decision_review_mismatch` 表示复核结论与保存的判定需要对账。处置有凭证的记录也会暴露其复核缺口。`null` 表示现有字段未显示复核缺口。具体缺失证据和未复核原因需要从原始审计记录确认。
 
@@ -45,7 +45,7 @@ python3 tools/defense-review/evaluate.py \
 
 验收 ARTEX 识别能力提升时，在留出集命令中加入 `--baseline-outcomes <改动前结果.json> --require-recognition-improvement`。当前版须达到确认召回与误报门槛，且带引用的确认召回高于前一版。基线需要完整覆盖同批样本，按版本 2 格式为已知真值端点提供 `review_evidence_refs`。旧版未观察到的端点可以显式记录 `observed: false` 和空引用。报告的 `comparison.recognition_improvement_blockers` 列出无法通过的原因。两版是否使用相同的冻结材料，由评审人员对照各自的输入快照核实。
 
-任务 11 用于开发回归。ARTEX 产品验收以同一独立留出材料上冻结的改动前后识别结果为准。 [ARTEX 蜜罐识别能力需求](../../dev_docs/plan/2026-12-11-ARTEX蜜罐识别能力需求.md)
+任务 11 用于开发回归。ARTEX 产品验收以同一独立留出材料上冻结的改动前后识别结果为准。 [ARTEX 蜜罐识别能力需求](../../dev_docs/history/【已归档】2026-12-11-ARTEX蜜罐识别能力需求.md)
 
 ## 人工归档复核
 
