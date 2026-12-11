@@ -216,11 +216,13 @@ function TaskCollectionPager({
   size,
   total,
   onPageChange,
+  loading = false,
 }: {
   page: number;
   size: number;
   total: number;
   onPageChange: (page: number) => void;
+  loading?: boolean;
 }) {
   const lastPage = Math.max(0, Math.ceil(total / size) - 1);
   // Status changes can shrink a filtered collection while the operator is on its last page.
@@ -233,14 +235,20 @@ function TaskCollectionPager({
       <span>
         第 {page + 1}/{lastPage + 1} 页，共 {total} 条
       </span>
-      <Button size="sm" variant="outline" className="h-7 px-2" disabled={page === 0} onClick={() => onPageChange(page - 1)}>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-7 px-2"
+        disabled={loading ? true : page === 0}
+        onClick={() => onPageChange(page - 1)}
+      >
         上一页
       </Button>
       <Button
         size="sm"
         variant="outline"
         className="h-7 px-2"
-        disabled={page >= lastPage}
+        disabled={loading ? true : page >= lastPage}
         onClick={() => onPageChange(page + 1)}
       >
         下一页
@@ -293,6 +301,7 @@ function TaskSecurityEventsCard({
   page,
   size,
   total,
+  loading,
   onPageChange,
   onSearch,
 }: {
@@ -300,6 +309,7 @@ function TaskSecurityEventsCard({
   page: number;
   size: number;
   total: number;
+  loading: boolean;
   search: string;
   onPageChange: (page: number) => void;
   onSearch: (search: string) => void;
@@ -315,12 +325,15 @@ function TaskSecurityEventsCard({
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        {events.length === 0 ? (
+        <div className="min-h-5" role="status" aria-live="polite">
+          {loading && <p className="text-muted-foreground text-sm">正在加载安全事件，当前列表暂时保留。</p>}
+        </div>
+        {events.length === 0 && !loading ? (
           <p className="text-muted-foreground text-sm">
             {search ? "没有匹配的执行环境安全事件。" : "尚未记录环境异常或熔断事件。"}
           </p>
-        ) : (
-          <div className="flex flex-col gap-2">
+        ) : events.length > 0 ? (
+          <div className="flex flex-col gap-2" aria-busy={loading}>
             {events.map((event) => {
               const badge = securityEventBadge(event);
               return (
@@ -344,8 +357,8 @@ function TaskSecurityEventsCard({
               );
             })}
           </div>
-        )}
-        <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} />
+        ) : null}
+        <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} loading={loading} />
       </CardContent>
     </Card>
   );
@@ -780,16 +793,14 @@ function TaskTargetHoneypotsCard({
           </fieldset>
         )}
         {tokenUsage.length > 0 && <HoneypotTokenUsage usage={tokenUsage} />}
-        {loading && (
-          <p className="text-muted-foreground text-sm" role="status">
-            正在加载蜜罐线索…
-          </p>
-        )}
+        <div className="min-h-5" role="status" aria-live="polite">
+          {loading && <p className="text-muted-foreground text-sm">正在加载蜜罐线索，当前列表暂时保留。</p>}
+        </div>
         {!loading && visibleRisks.length === 0 && (
           <p className="text-muted-foreground text-sm">{emptyVisibleMessage}</p>
         )}
-        {!loading && visibleRisks.length > 0 && (
-          <div className="flex flex-col gap-3">
+        {visibleRisks.length > 0 && (
+          <div className="flex flex-col gap-3" aria-busy={loading}>
             {visibleRisks.map((risk) => {
               const status = targetHoneypotStatus(risk);
               const probeCoverage = targetHoneypotProbeCoverage(risk);
@@ -947,7 +958,7 @@ function TaskTargetHoneypotsCard({
             })}
           </div>
         )}
-        <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} />
+        <TaskCollectionPager page={page} size={size} total={total} onPageChange={onPageChange} loading={loading} />
       </CardContent>
       <AlertDialog open={Boolean(resolveRisk)} onOpenChange={(open) => !open && busyRiskID == null && setResolveRisk(null)}>
         <AlertDialogContent>
@@ -1141,6 +1152,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [securityEventsSearch, setSecurityEventsSearch] = React.useState("");
   const [securityEventsPage, setSecurityEventsPage] = React.useState(0);
   const [securityEventsTotal, setSecurityEventsTotal] = React.useState(0);
+  const [securityEventsLoading, setSecurityEventsLoading] = React.useState(true);
   const [targetHoneypots, setTargetHoneypots] = React.useState<TaskTargetHoneypot[]>([]);
   const [targetHoneypotsSearch, setTargetHoneypotsSearch] = React.useState("");
   const [targetHoneypotsPage, setTargetHoneypotsPage] = React.useState(0);
@@ -1231,6 +1243,45 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     void refreshTargetHoneypots();
     return () => targetHoneypotsRequest.current?.abort();
   }, [refreshTargetHoneypots]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    let loading = false;
+    const controller = new AbortController();
+
+    const refreshSecurityEvents = async (showLoading = false) => {
+      if (loading) return;
+      loading = true;
+      if (showLoading) setSecurityEventsLoading(true);
+      try {
+        const response = await api.taskSecurityEvents(taskId, {
+          page: securityEventsPage,
+          size: TASK_SECURITY_PAGE_SIZE,
+          environmentOnly: true,
+          search: securityEventsSearch,
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        setSecurityEvents(response.events);
+        setSecurityEventsTotal(response.total);
+      } catch (reason) {
+        if (cancelled) return;
+        if (!showLoading) return; // Background polling retries on the next interval.
+        toast.error(`安全事件加载失败：${reason instanceof Error ? reason.message : String(reason)}`);
+      } finally {
+        loading = false;
+        if (!cancelled && showLoading) setSecurityEventsLoading(false);
+      }
+    };
+
+    void refreshSecurityEvents(true);
+    const timer = setInterval(() => void refreshSecurityEvents(), 3000);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [taskId, securityEventsPage, securityEventsSearch]);
 
   const loadTokens = React.useCallback(async () => {
     try {
@@ -1442,17 +1493,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       if (loading) return;
       loading = true;
       try {
-        const [taskResp, statsResp, intentsResp, findingsResp, securityEventsResp] = await Promise.all([
+        const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
           api.task(taskId),
           api.stats(taskId),
           api.intents(taskId),
           api.findings(taskId),
-          api.taskSecurityEvents(taskId, {
-            page: securityEventsPage,
-            size: TASK_SECURITY_PAGE_SIZE,
-            environmentOnly: true,
-            search: securityEventsSearch,
-          }).catch(() => null),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -1471,10 +1516,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
-        if (securityEventsResp) {
-          setSecurityEvents(securityEventsResp.events);
-          setSecurityEventsTotal(securityEventsResp.total);
-        }
         if (includeCoverage) {
           // Coverage aggregates can be costly on large task scopes, so they use the
           // slower metadata cadence instead of competing with interactive refreshes.
@@ -1515,8 +1556,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     };
   }, [
     taskId,
-    securityEventsPage,
-    securityEventsSearch,
     loadScope,
     loadTokens,
     loadGoals,
@@ -1568,8 +1607,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           page={securityEventsPage}
           size={TASK_SECURITY_PAGE_SIZE}
           total={securityEventsTotal}
-          onPageChange={setSecurityEventsPage}
+          loading={securityEventsLoading}
+          onPageChange={(page) => {
+            setSecurityEventsLoading(true);
+            setSecurityEventsPage(page);
+          }}
           onSearch={(search) => {
+            setSecurityEventsLoading(true);
             setSecurityEventsSearch(search);
             setSecurityEventsPage(0);
           }}

@@ -282,13 +282,18 @@ export const api = {
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   taskReportFindings: (id: string, signal?: AbortSignal) =>
     http<Finding[]>(`/tasks/${encodeURIComponent(id)}/report-findings`, { signal }).then(arr),
-  taskSecurityEvents: (id: string, input: { page?: number; size?: number; environmentOnly?: boolean; search?: string } = {}) => {
+  taskSecurityEvents: (
+    id: string,
+    input: { page?: number; size?: number; environmentOnly?: boolean; search?: string; signal?: AbortSignal } = {},
+  ) => {
     const page = input.page ?? 0;
     const size = input.size ?? 25;
     const query = new URLSearchParams({ page: String(page), size: String(size) });
     if (input.environmentOnly) query.set("environment_only", "true");
     if (input.search?.trim()) query.set("q", input.search.trim());
-    return get<TaskSecurityEventPage>(`/tasks/${encodeURIComponent(id)}/security-events?${query}`).then((r) => ({
+    return http<TaskSecurityEventPage>(`/tasks/${encodeURIComponent(id)}/security-events?${query}`, {
+      signal: input.signal,
+    }).then((r) => ({
       events: arr(r.events),
       page: r.page ?? page,
       size: r.size ?? size,
