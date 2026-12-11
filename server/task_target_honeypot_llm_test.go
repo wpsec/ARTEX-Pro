@@ -143,6 +143,18 @@ func TestTargetHoneypotLLMInputRetainsOriginalHTTPContentAndHashesPayload(t *tes
 	}
 }
 
+func TestTargetHoneypotLLMPromptDoesNotUseTaskObjectiveAsEvidence(t *testing.T) {
+	for _, phrase := range []string{
+		"任务名称、描述、目标措辞和用户对目标类别的猜测只定义任务意图或授权范围，不是蜜罐证据",
+		"当前裁定应对“渗透测试”“寻找漏洞”“获取目标权限”等不同任务表述保持不变",
+		"只有能追溯到目标端点直接交换或明确记录的行为事实才可作为证据",
+	} {
+		if !strings.Contains(targetHoneypotLLMSystem, phrase) {
+			t.Errorf("honeypot assessment prompt omits task-objective independence rule %q", phrase)
+		}
+	}
+}
+
 func TestTargetHoneypotLLMInputPreservesAndBoundsBody(t *testing.T) {
 	value := `{"password":"fixture-secret","token":"fixture-token","note":"` + strings.Repeat("x", targetHoneypotLLMResponseBodyLimit) + `"}`
 	limited, truncated := targetHoneypotLimitBody(value, targetHoneypotLLMRequestBodyLimit)
