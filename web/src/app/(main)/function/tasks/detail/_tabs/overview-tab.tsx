@@ -494,7 +494,7 @@ function targetHoneypotSignalBadgeLabel(risk: TaskTargetHoneypot): string {
   return risk.signal === "service_observation" ? "普通服务观察" : "蜜罐线索";
 }
 
-function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string; className: string } | null {
+function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string; className: string; title?: string } | null {
   if (risk.signal !== "service_observation") return null;
   switch (risk.probe_status) {
     case "running":
@@ -503,11 +503,26 @@ function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string;
       return { label: "响应已采集", className: "rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 text-xs dark:text-emerald-300" };
     case "no_response":
       return { label: "未收到响应", className: "rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs" };
-    case "failed":
+    case "failed": {
+      const probeErrorLabel = {
+        runner_unavailable: "专用 Runner 不可用",
+        runner_transport: "与专用 Runner 通信失败",
+        runner_rejected: "专用 Runner 拒绝请求",
+        probe_timeout: "探测超时",
+        probe_cancelled: "任务取消导致探测中断",
+        probe_response_error: "目标响应采集失败",
+        coverage_persist_failed: "保存采集状态失败",
+        runner_error: "探测链路发生未分类错误",
+      }[risk.probe_error_class ?? "runner_error"];
       return {
-        label: risk.probe_attempts != null && risk.probe_attempts >= 2 ? "采集失败，已达重试上限" : "采集失败，可重试",
+        label:
+          risk.probe_attempts != null && risk.probe_attempts >= 2
+            ? "采集失败（自动重试已停止）"
+            : `采集失败（已尝试 ${risk.probe_attempts ?? 0}/2 次）`,
         className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+        title: `失败原因分类：${probeErrorLabel ?? "未知"}`,
       };
+    }
     default:
       return { label: "待采集", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
   }
@@ -627,7 +642,7 @@ function TaskTargetHoneypotsCard({
   const [busyRiskID, setBusyRiskID] = React.useState<number | null>(null);
   React.useEffect(() => setCurrentRisks(risks), [risks]);
 
-  const visibleRisks = filter
+  const visibleRisks = loading || filter
     ? currentRisks
     : currentRisks.filter((risk) => (risk.status === "resolved" || risk.status === "isolated") === showHandled);
   let emptyHoneypotMessage = "当前任务未启用蜜罐识别与规避。";
@@ -830,7 +845,11 @@ function TaskTargetHoneypotsCard({
                       <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{signalBadgeLabel}</span>
                       <span className={status.className}>{legacy ? "历史范围" : status.label}</span>
                       {legacy && <span className={status.className}>{status.label}</span>}
-                      {probeCoverage && <span className={probeCoverage.className}>{probeCoverage.label}</span>}
+                      {probeCoverage && (
+                        <span className={probeCoverage.className} title={probeCoverage.title}>
+                          {probeCoverage.label}
+                        </span>
+                      )}
                       <span className="font-medium text-xs">
                         <TargetHoneypotEndpoint fallback={endpoint} risk={risk} />
                       </span>
@@ -1638,17 +1657,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           onPageChange={setTargetHoneypotsPage}
           onViewChange={(showHandled) => {
             if (!targetHoneypotFilter && targetHoneypotsHandled === showHandled) return;
+            setTargetHoneypotsLoading(true);
             setTargetHoneypotsHandled(showHandled);
             setTargetHoneypotFilter(null);
             setTargetHoneypotsPage(0);
-            setTargetHoneypots([]);
-            setTargetHoneypotsTotal(0);
           }}
           onFilterChange={(filter) => {
+            setTargetHoneypotsLoading(true);
             setTargetHoneypotFilter(filter);
             setTargetHoneypotsPage(0);
-            setTargetHoneypots([]);
-            setTargetHoneypotsTotal(0);
           }}
           onRefresh={(handled) => refreshTargetHoneypots(true, handled, null)}
           onSearch={(search) => {

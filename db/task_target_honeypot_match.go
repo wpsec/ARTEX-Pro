@@ -169,6 +169,73 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargets(taskID, intentID int64, 
 	return targets, err
 }
 
+// TaskTargetHoneypotProbeTargetForActiveAttempt resolves one claimed probe by
+// its risk id. The normal candidate list deliberately omits fresh running rows,
+// so reporters must use this exact lookup after ClaimTaskTargetHoneypotProbe.
+func (s *AssetStore) TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, intentID, riskID int64) (TaskTargetHoneypotProbeTarget, bool, error) {
+	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 || riskID <= 0 {
+		return TaskTargetHoneypotProbeTarget{}, false, fmt.Errorf("task, intent, risk and asset store are required")
+	}
+	var target TaskTargetHoneypotProbeTarget
+	var assetURL, domain, ip string
+	err := s.db.QueryRow(`
+		SELECT risk.id, asset.id, COALESCE(asset.url,''), COALESCE(asset.domain,''), COALESCE(asset.ip,''),
+		       risk.target_port, risk.target_scheme, risk.application_protocol
+		FROM tasks task
+		JOIN exploration_nodes intent
+		  ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
+		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
+		JOIN assets asset ON asset.id=anchor.asset_id AND task.id=ANY(asset.task_ids)
+		JOIN task_target_honeypots risk ON risk.task_id=task.id AND risk.asset_id=asset.id
+		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
+		  AND risk.id=$3 AND risk.status='suspected' AND risk.signal='service_observation'
+		  AND risk.probe_status='running' AND risk.probe_attempts BETWEEN 1 AND 2
+		  AND risk.probe_started_at >= NOW()-INTERVAL '5 minutes'`, taskID, intentID, riskID).
+		Scan(&target.RiskID, &target.AssetID, &assetURL, &domain, &ip,
+			&target.Port, &target.Scheme, &target.ApplicationProtocol)
+	if err == sql.ErrNoRows {
+		return TaskTargetHoneypotProbeTarget{}, false, nil
+	}
+	if err != nil {
+		return TaskTargetHoneypotProbeTarget{}, false, err
+	}
+	if target.Scheme != "http" && target.Scheme != "https" && target.Scheme != "tcp" {
+		return TaskTargetHoneypotProbeTarget{}, false, nil
+	}
+	if parsed, parseErr := url.Parse(strings.TrimSpace(assetURL)); parseErr == nil &&
+		(strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) && parsed.Hostname() != "" {
+		parsedPort := 0
+		if rawPort := parsed.Port(); rawPort != "" {
+			parsedPort, _ = strconv.Atoi(rawPort)
+		} else if strings.EqualFold(parsed.Scheme, "https") {
+			parsedPort = 443
+		} else {
+			parsedPort = 80
+		}
+		if target.Scheme == strings.ToLower(parsed.Scheme) && target.Port == parsedPort {
+			target.Host = normalizeHoneypotTargetHost(parsed.Hostname())
+		}
+	}
+	if target.Host == "" {
+		target.Host = normalizeHoneypotTargetHost(domain)
+	}
+	if target.Host == "" {
+		target.Host = normalizeHoneypotTargetHost(ip)
+	}
+	if target.Host == "" {
+		return TaskTargetHoneypotProbeTarget{}, false, nil
+	}
+	if target.Scheme == "http" || target.Scheme == "https" {
+		target.TargetURL = (&url.URL{
+			Scheme: target.Scheme,
+			Host:   net.JoinHostPort(target.Host, strconv.Itoa(target.Port)),
+			Path:   "/",
+		}).String()
+	}
+	target.CoverageRiskIDs = []int64{target.RiskID}
+	return target, true, nil
+}
+
 // ListTaskTargetHoneypotProbeTargetsAfter returns one keyset-paginated batch.
 // The cursor advances over raw rows so malformed or duplicate assets cannot
 // keep later authorized candidates out of the scan.
@@ -315,16 +382,22 @@ func (s *AssetStore) ClaimTaskTargetHoneypotProbe(taskID, intentID, riskID int64
 
 // FinishTaskTargetHoneypotProbe stores only a fixed coverage result. The attempt
 // token prevents a stale Runner response from overwriting a later retry.
-func (s *AssetStore) FinishTaskTargetHoneypotProbe(taskID, intentID, riskID int64, attempt int, status string) error {
+func (s *AssetStore) FinishTaskTargetHoneypotProbe(taskID, intentID, riskID int64, attempt int, status, errorClass string) error {
 	if s == nil || s.db == nil || taskID <= 0 || intentID <= 0 || riskID <= 0 || attempt < 1 || attempt > 2 {
 		return fmt.Errorf("task, intent, risk, attempt and asset store are required")
 	}
 	if status != "observed" && status != "no_response" && status != "failed" {
 		return fmt.Errorf("invalid service probe result")
 	}
-	errorClass := ""
 	if status == "failed" {
-		errorClass = "runner_error"
+		if errorClass == "" {
+			errorClass = TaskTargetHoneypotProbeErrorRunnerError
+		}
+		if !validTaskTargetHoneypotProbeErrorClass(errorClass) {
+			return fmt.Errorf("invalid service probe error class")
+		}
+	} else if errorClass != "" {
+		return fmt.Errorf("service probe error class requires failed status")
 	}
 	result, err := s.db.Exec(`
 		UPDATE task_target_honeypots risk

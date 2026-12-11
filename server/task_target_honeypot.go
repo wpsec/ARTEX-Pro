@@ -58,13 +58,6 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 		return nil
 	}
 	return func(signal agent.TargetHoneypotSignal) (agent.TargetHoneypotReportResult, error) {
-		analysisSummary := strings.TrimSpace(signal.AnalysisSummary)
-		if analysisSummary != "" && source != "planner" {
-			return agent.TargetHoneypotReportResult{}, errors.New("规划摘要仅允许 Planner 提交")
-		}
-		if utf8.RuneCountInString(analysisSummary) > 2048 {
-			return agent.TargetHoneypotReportResult{}, errors.New("规划摘要不能超过 2048 个字符")
-		}
 		if signal.Signal == "service_observation" {
 			candidate, created, err := s.m.pg.RecordTaskTargetHoneypotCandidate(db.TaskTargetHoneypotInput{
 				TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
@@ -82,11 +75,7 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			}
 			return agent.TargetHoneypotReportResult{RiskID: candidate.ID, Status: candidate.Status}, nil
 		}
-		var evidence *targetHoneypotAssessmentEvidence
-		if analysisSummary != "" {
-			evidence = &targetHoneypotAssessmentEvidence{PlannerAnalysisSummary: analysisSummary}
-		}
-		return s.recordTargetHoneypotSignal(task, taskID, source, preserveHighConfidence, signal, evidence)
+		return s.recordTargetHoneypotSignal(task, taskID, source, preserveHighConfidence, signal, nil)
 	}
 }
 
@@ -112,7 +101,6 @@ type targetHoneypotAssessmentEvidence struct {
 	RelatedServices         []targetHoneypotLLMRelatedService
 	RelatedFacts            []targetHoneypotLLMRelatedFact
 	RelatedActivity         []targetHoneypotLLMRelatedActivity
-	PlannerAnalysisSummary  string
 }
 
 type targetHoneypotFactLock struct {
@@ -435,7 +423,6 @@ func (s *Server) reassessTargetHoneypotsAfterPlannerAnalysis(task *Task, taskID 
 		}
 		evidence.RelatedFacts = facts
 		evidence.RelatedActivity = activities
-		evidence.PlannerAnalysisSummary = summary
 		s.queueTargetHoneypotLLMAssessment(task, risk, evidence)
 	}
 	return firstErr
@@ -1261,26 +1248,21 @@ func (s *Server) targetHoneypotTCPDetectionReporter(task *Task) agent.TargetHone
 		if detection.TaskID != taskID || detection.IntentID <= 0 || detection.RiskID <= 0 || detection.Port < 1 || detection.Port > 65535 {
 			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐检测上下文无效")
 		}
-		targets, err := s.m.Assets().ListTaskTargetHoneypotProbeTargets(taskID, detection.IntentID, 64)
+		target, matched, err := s.m.Assets().TaskTargetHoneypotProbeTargetForActiveAttempt(taskID, detection.IntentID, detection.RiskID)
 		if err != nil {
 			return agent.TargetHoneypotReportResult{}, err
 		}
-		var target *db.TaskTargetHoneypotProbeTarget
+		if !matched {
+			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐信号未匹配到当前 Intent 的运行中候选服务")
+		}
 		scheme := strings.ToLower(strings.TrimSpace(detection.Scheme))
 		if scheme == "" {
 			scheme = "tcp"
 		}
-		for i := range targets {
-			candidate := &targets[i]
-			if candidate.RiskID == detection.RiskID && candidate.Host == detection.Host && candidate.Port == detection.Port && candidate.Scheme == scheme {
-				target = candidate
-				break
-			}
-		}
-		if target == nil {
+		if target.Host != detection.Host || target.Port != detection.Port || target.Scheme != scheme {
 			return agent.TargetHoneypotReportResult{}, errors.New("Runner TCP 蜜罐信号未匹配到当前 Intent 已锚定候选服务")
 		}
-		if err := validateTargetHoneypotTCPHTTPExchange(detection, *target); err != nil {
+		if err := validateTargetHoneypotTCPHTTPExchange(detection, target); err != nil {
 			return agent.TargetHoneypotReportResult{}, err
 		}
 		evidence := &targetHoneypotAssessmentEvidence{

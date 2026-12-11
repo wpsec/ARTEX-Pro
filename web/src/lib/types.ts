@@ -161,7 +161,15 @@ export interface TaskTargetHoneypot {
   probe_attempts?: number;
   probe_started_at?: string;
   probe_completed_at?: string;
-  probe_error_class?: "runner_error";
+  probe_error_class?:
+    | "runner_error"
+    | "runner_unavailable"
+    | "runner_transport"
+    | "runner_rejected"
+    | "probe_timeout"
+    | "probe_cancelled"
+    | "probe_response_error"
+    | "coverage_persist_failed";
   verified: boolean;
   verification_basis?:
     | "direct_interaction"

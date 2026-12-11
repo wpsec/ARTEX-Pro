@@ -970,3 +970,83 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 		t.Fatalf("policy-disabled probe targets=%d, err=%v; want 0", len(disabledTargets), err)
 	}
 }
+
+func TestActiveHoneypotProbeAttemptResolvesExactAnchoredCandidate(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	var taskID int64
+	var ip string
+	t.Cleanup(func() {
+		if taskID > 0 {
+			if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, taskID); err != nil {
+				t.Errorf("delete fixture task: %v", err)
+			}
+		}
+		if ip != "" {
+			if _, err := d.Exec(`DELETE FROM assets WHERE ip=$1`, ip); err != nil {
+				t.Errorf("delete fixture asset: %v", err)
+			}
+		}
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("核验运行中蜜罐候选", "按风险记录绑定探测结果", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID = task.ID
+	now := time.Now().UnixNano()
+	ip = fmt.Sprintf("198.18.%d.%d", byte(now>>8), byte(now))
+	assetID, err := assets.UpsertIP(UpsertIPReq{
+		IP: ip, OpenPorts: []PortService{{Port: 18080, Service: "tcp"}}, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"summary": "只读服务探测"}, 5, []int64{assetID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID); err != nil {
+		t.Fatalf("create anchored probe candidate: %v", err)
+	}
+	candidates, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 64)
+	if err != nil || len(candidates) != 1 {
+		t.Fatalf("initial candidates=%d, err=%v; want 1", len(candidates), err)
+	}
+	riskID := candidates[0].RiskID
+	attempt, err := assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, riskID)
+	if err != nil || attempt != 1 {
+		t.Fatalf("claim attempt=%d, err=%v; want first attempt", attempt, err)
+	}
+	listed, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 64)
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("fresh running attempt leaked into claimable candidates: count=%d err=%v", len(listed), err)
+	}
+	target, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID)
+	if err != nil || !matched {
+		t.Fatalf("resolve active attempt: matched=%v err=%v", matched, err)
+	}
+	if target.RiskID != riskID || target.AssetID != assetID || target.Host != ip || target.Port != 18080 || target.Scheme != "tcp" {
+		t.Fatalf("resolved candidate does not match the claimed endpoint: %+v", target)
+	}
+	if _, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID+1); err != nil || matched {
+		t.Fatalf("unrelated risk resolved as active: matched=%v err=%v", matched, err)
+	}
+	if err := assets.FinishTaskTargetHoneypotProbe(task.ID, intentID, riskID, attempt, "failed", TaskTargetHoneypotProbeErrorRunnerError); err != nil {
+		t.Fatalf("finish first attempt: %v", err)
+	}
+	attempt, err = assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, riskID)
+	if err != nil || attempt != 2 {
+		t.Fatalf("claim retry=%d, err=%v; want second attempt", attempt, err)
+	}
+	if _, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID); err != nil || !matched {
+		t.Fatalf("resolve second active attempt: matched=%v err=%v", matched, err)
+	}
+	if _, err := d.Exec(`UPDATE task_target_honeypots SET probe_started_at=NOW()-INTERVAL '6 minutes' WHERE id=$1`, riskID); err != nil {
+		t.Fatalf("age the active probe attempt: %v", err)
+	}
+	if _, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID); err != nil || matched {
+		t.Fatalf("stale active attempt resolved: matched=%v err=%v", matched, err)
+	}
+}

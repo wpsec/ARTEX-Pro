@@ -103,6 +103,31 @@ func TestNormalizeTargetHoneypotSignalInput(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotProbeErrorClass(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "deadline", err: context.DeadlineExceeded, want: db.TaskTargetHoneypotProbeErrorTimeout},
+		{name: "cancelled", err: context.Canceled, want: db.TaskTargetHoneypotProbeErrorCancelled},
+		{name: "runner unavailable", err: errors.New("authorized HTTP Runner is unavailable"), want: db.TaskTargetHoneypotProbeErrorRunnerUnavailable},
+		{name: "runner rejected", err: errors.New("runner rejected HTTP operation: status 403"), want: db.TaskTargetHoneypotProbeErrorRunnerRejected},
+		{name: "runner transport", err: errors.New("runner HTTP request: connection reset"), want: db.TaskTargetHoneypotProbeErrorRunnerTransport},
+		{name: "coverage persistence", err: errors.New("保存服务探测覆盖状态失败: database unavailable"), want: db.TaskTargetHoneypotProbeErrorCoveragePersist},
+		{name: "unknown", err: errors.New("unexpected internal error"), want: db.TaskTargetHoneypotProbeErrorRunnerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := targetHoneypotProbeErrorClass(tt.err); got != tt.want {
+				t.Fatalf("targetHoneypotProbeErrorClass(%v)=%q, want %q", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAutomaticTargetHoneypotAvoidanceApplies(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {

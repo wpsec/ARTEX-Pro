@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -343,6 +344,33 @@ const (
 	maxTargetHoneypotPathAttempts    = 2
 )
 
+func targetHoneypotProbeErrorClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return db.TaskTargetHoneypotProbeErrorTimeout
+	case errors.Is(err, context.Canceled):
+		return db.TaskTargetHoneypotProbeErrorCancelled
+	}
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "authorized http runner is unavailable"),
+		strings.Contains(message, "authorized tcp runner is unavailable"):
+		return db.TaskTargetHoneypotProbeErrorRunnerUnavailable
+	case strings.Contains(message, "runner rejected"):
+		return db.TaskTargetHoneypotProbeErrorRunnerRejected
+	case strings.Contains(message, "runner http request"),
+		strings.Contains(message, "runner tcp probe request"):
+		return db.TaskTargetHoneypotProbeErrorRunnerTransport
+	case strings.Contains(message, "保存服务探测覆盖状态失败"):
+		return db.TaskTargetHoneypotProbeErrorCoveragePersist
+	default:
+		return db.TaskTargetHoneypotProbeErrorRunnerError
+	}
+}
+
 func (t *ToolSet) cachedTargetHoneypotServiceProbeResults(targets []db.TaskTargetHoneypotProbeTarget) ([]map[string]any, int) {
 	results := make([]map[string]any, 0, len(targets))
 	omitted := 0
@@ -641,14 +669,19 @@ func (t *ToolSet) runTargetHoneypotServiceProbesWithCoverage(ctx context.Context
 				probeStatus = "no_response"
 			}
 		}
+		probeErrorClass := targetHoneypotProbeErrorClass(job.err)
+		if probeStatus == "failed" && probeErrorClass == "" {
+			probeErrorClass = db.TaskTargetHoneypotProbeErrorResponse
+		}
 		var persistenceErr error
 		for _, item := range job.coverageAttempts {
-			if err := t.as.FinishTaskTargetHoneypotProbe(t.taskID, t.ownerNode, item.riskID, item.attempt, probeStatus); err != nil && persistenceErr == nil {
+			if err := t.as.FinishTaskTargetHoneypotProbe(t.taskID, t.ownerNode, item.riskID, item.attempt, probeStatus, probeErrorClass); err != nil && persistenceErr == nil {
 				persistenceErr = err
 			}
 		}
 		if persistenceErr != nil {
 			job.err = fmt.Errorf("保存服务探测覆盖状态失败: %w", persistenceErr)
+			probeErrorClass = targetHoneypotProbeErrorClass(job.err)
 		}
 		if job.err != nil {
 			failed++
@@ -657,7 +690,10 @@ func (t *ToolSet) runTargetHoneypotServiceProbesWithCoverage(ctx context.Context
 				delete(t.targetHoneypotProbed, riskID)
 			}
 			t.targetHoneypotProbeMu.Unlock()
-			results = append(results, map[string]any{"risk_id": job.target.RiskID, "port": job.target.Port, "scheme": job.target.Scheme, "error": "服务探测失败"})
+			results = append(results, map[string]any{
+				"risk_id": job.target.RiskID, "port": job.target.Port, "scheme": job.target.Scheme,
+				"error": "服务探测失败", "error_class": probeErrorClass,
+			})
 			continue
 		}
 		completed++

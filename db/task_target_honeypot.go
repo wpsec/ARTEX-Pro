@@ -14,16 +14,40 @@ import (
 // HTTP and HTTPS are not independent behavior classes, so corroboration relies
 // on distinct service ports and signal categories instead of protocol count.
 const (
-	TaskTargetHoneypotStatusSuspected = "suspected"
-	TaskTargetHoneypotStatusAvoided   = "avoided"
-	TaskTargetHoneypotStatusIsolated  = "isolated"
-	TaskTargetHoneypotStatusResolved  = "resolved"
-	maxTaskTargetHoneypotPageSize     = 100
-	maxTaskTargetHoneypotAssetFilter  = 200
+	TaskTargetHoneypotStatusSuspected             = "suspected"
+	TaskTargetHoneypotStatusAvoided               = "avoided"
+	TaskTargetHoneypotStatusIsolated              = "isolated"
+	TaskTargetHoneypotStatusResolved              = "resolved"
+	TaskTargetHoneypotProbeErrorRunnerError       = "runner_error"
+	TaskTargetHoneypotProbeErrorRunnerUnavailable = "runner_unavailable"
+	TaskTargetHoneypotProbeErrorRunnerTransport   = "runner_transport"
+	TaskTargetHoneypotProbeErrorRunnerRejected    = "runner_rejected"
+	TaskTargetHoneypotProbeErrorTimeout           = "probe_timeout"
+	TaskTargetHoneypotProbeErrorCancelled         = "probe_cancelled"
+	TaskTargetHoneypotProbeErrorResponse          = "probe_response_error"
+	TaskTargetHoneypotProbeErrorCoveragePersist   = "coverage_persist_failed"
+	maxTaskTargetHoneypotPageSize                 = 100
+	maxTaskTargetHoneypotAssetFilter              = 200
 
 	// IntentBlockedTargetHoneypot is retained for persisted legacy cancellation causes.
 	IntentBlockedTargetHoneypot = "target_honeypot_avoided"
 )
+
+func validTaskTargetHoneypotProbeErrorClass(value string) bool {
+	switch value {
+	case TaskTargetHoneypotProbeErrorRunnerError,
+		TaskTargetHoneypotProbeErrorRunnerUnavailable,
+		TaskTargetHoneypotProbeErrorRunnerTransport,
+		TaskTargetHoneypotProbeErrorRunnerRejected,
+		TaskTargetHoneypotProbeErrorTimeout,
+		TaskTargetHoneypotProbeErrorCancelled,
+		TaskTargetHoneypotProbeErrorResponse,
+		TaskTargetHoneypotProbeErrorCoveragePersist:
+		return true
+	default:
+		return false
+	}
+}
 
 var (
 	ErrTaskTargetHoneypotInvalid  = errors.New("invalid task target honeypot")
