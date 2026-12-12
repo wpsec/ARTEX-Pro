@@ -20,3 +20,15 @@
 4.83.0 界面与 4.102.0 backend 混用，是当前最有力的状态错报解释；截图中的报错不能证明当前 VM 仍然停止。VM 父进程为何消失尚未定位，混装是否造成第一次 VM 退出也尚未证实。
 
 当前 Engine、PostgreSQL 和 4.102.0 Dashboard 进程均正常；ARTEX 服务仍未运行，需继续单独诊断其容器启动失败。未读取或输出数据库密码、Token 等配置值。
+
+## 再次异常后的恢复（15:13 Asia/Shanghai）
+
+- `docker desktop restart` 未能正常退出：backend 的 VM shutdown IPC 等待 2 分钟超时。CLI 随后报告 Dashboard/backend 进程仍在运行。该超时发生在本次手动重启过程中，不能用来解释更早的 VM 异常。
+- `docker desktop stop --force` 成功结束卡住的 Desktop 进程；`docker desktop start` 因尝试打开 `/Applications/Docker.app` 超时失败。直接从已配置的 `~/Applications/Docker.app` 启动后，4.102.0、Docker Engine 29.10.1 和 PostgreSQL 均恢复，PostgreSQL 健康，数据卷仍挂载。
+- 这次异常涉及 `linux/virtualization-framework` 引擎。macOS 的 Hypervisor Framework 可用，宿主盘尚有约 92 GiB 可用空间，系统内存空闲比例约 58%；现有日志没有记录导致此前 VM 停止的底层 VMM 错误或崩溃报告，具体触发原因未定位。
+- ARTEX 容器仍处于 `created`，`docker compose start artex` 等待期间未启动成功，`127.0.0.1:8787` 不可用。PostgreSQL 与 ARTEX 的容器启动情况分开处理；本次没有删除容器、镜像或数据卷，也没有启动扫描。
+- 诊断时新增的 `artex-local-artex-recovery` 与 `artex-docker-start-check` 容器仍处于 `created`。它们未启动、未挂载数据卷；按仓库破坏性操作要求，未擅自删除。
+
+## 当前判断
+
+Docker Desktop/VM 异常与 ARTEX 容器启动失败是两个已观察到的故障层次。Docker Desktop 已恢复运行，但根因尚不能仅凭当前日志确认；重复出现时需要保留异常窗口中的原始 VM 日志或 Docker Diagnostics，才能区分 Apple 虚拟化层崩溃、宿主进程退出及其他原因。ARTEX 容器尚未通过功能验收。
