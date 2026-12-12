@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -191,6 +192,110 @@ func TestSinkRequestheadersBlocksHTTPSWhenPathPolicyRejects(t *testing.T) {
 	sink.Requestheaders(inner)
 	if inner.Response == nil || inner.Response.StatusCode != http.StatusUnavailableForLegalReasons {
 		t.Fatalf("HTTPS request response=%+v, want path-policy denial", inner.Response)
+	}
+}
+
+func TestSinkRequestheadersBlocksHTTPSWhenPathPolicyUnavailable(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		upstream func() string
+	}{
+		{
+			name: "unexpected status",
+			upstream: func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, "policy unavailable", http.StatusInternalServerError)
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			},
+		},
+		{
+			name: "unreachable policy",
+			upstream: func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+				address := server.URL
+				server.Close()
+				return address
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			traffic := &Traffic{}
+			if err := traffic.SetSandboxUpstreamProxy(test.upstream()); err != nil {
+				t.Fatal(err)
+			}
+			sink := &sink{t: traffic}
+			connection := &mproxy.ConnContext{ClientConn: &mproxy.ClientConn{}}
+			connect := &mproxy.Flow{
+				Request: &mproxy.Request{Method: http.MethodConnect, Header: http.Header{
+					"Proxy-Authorization":          []string{trafficSandboxProxyAuthorization("fixture-capability")},
+					"X-Sandbox-Honeypot-Detection": []string{"enabled"},
+				}},
+				ConnContext: connection,
+			}
+			sink.Requestheaders(connect)
+			inner := &mproxy.Flow{
+				Request: &mproxy.Request{
+					Method: http.MethodGet,
+					URL:    &url.URL{Scheme: "https", Host: "api.example.test", Path: "/v1/collect"},
+					Header: make(http.Header),
+				},
+				ConnContext: connection,
+			}
+			sink.Requestheaders(inner)
+			if inner.Response == nil || inner.Response.StatusCode != http.StatusUnavailableForLegalReasons {
+				t.Fatalf("HTTPS request response=%+v, want fail-closed policy denial", inner.Response)
+			}
+			if !strings.Contains(string(inner.Response.Body), "request blocked") {
+				t.Fatalf("HTTPS denial body=%q, want blocked reason", inner.Response.Body)
+			}
+		})
+	}
+}
+
+func TestSinkRequestheadersAllowsHTTPSWhenPathPolicyAllows(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	traffic := &Traffic{}
+	if err := traffic.SetSandboxUpstreamProxy(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	sink := &sink{t: traffic}
+	connection := &mproxy.ConnContext{ClientConn: &mproxy.ClientConn{}}
+	connect := &mproxy.Flow{
+		Request: &mproxy.Request{Method: http.MethodConnect, Header: http.Header{
+			"Proxy-Authorization":          []string{trafficSandboxProxyAuthorization("fixture-capability")},
+			"X-Sandbox-Honeypot-Detection": []string{"enabled"},
+		}},
+		ConnContext: connection,
+	}
+	sink.Requestheaders(connect)
+	inner := &mproxy.Flow{
+		Request: &mproxy.Request{
+			Method: http.MethodGet,
+			URL:    &url.URL{Scheme: "https", Host: "api.example.test", Path: "/v1/collect"},
+			Header: make(http.Header),
+		},
+		ConnContext: connection,
+	}
+	sink.Requestheaders(inner)
+	if inner.Response != nil {
+		t.Fatalf("allowed HTTPS request was blocked: %+v", inner.Response)
+	}
+}
+
+func TestSinkRequestheadersLeavesUnmarkedHTTPSAlone(t *testing.T) {
+	flow := &mproxy.Flow{Request: &mproxy.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: "https", Host: "api.example.test", Path: "/v1/collect"},
+		Header: make(http.Header),
+	}}
+	(&sink{t: &Traffic{}}).Requestheaders(flow)
+	if flow.Response != nil {
+		t.Fatalf("unmarked HTTPS request was blocked: %+v", flow.Response)
 	}
 }
 
