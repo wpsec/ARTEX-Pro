@@ -244,16 +244,27 @@ func Open(dir, addr string) (*Traffic, error) {
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
 	p.SetUpstreamProxy(t.upstreamProxyForRequest)
-	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
-	// can't intercept without breaking (see maybePassthrough). Those are tunneled
-	// transparently so the request still reaches the target instead of being killed.
-	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		_, tunnel := t.pass.Load(hostOnly(req.Host))
-		return !tunnel
-	})
+	// Preserve ordinary traffic when a host cannot be intercepted, but keep
+	// task-bound honeypot-detection CONNECT requests inside the path policy.
+	p.SetShouldInterceptRule(t.shouldIntercept)
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	return t, nil
+}
+
+func (t *Traffic) shouldIntercept(req *http.Request) bool {
+	if req == nil {
+		return true
+	}
+	if req.Method == http.MethodConnect {
+		token, marked := trafficSandboxProxyToken(req.Header.Get("Proxy-Authorization"))
+		if marked && token != "" &&
+			strings.EqualFold(req.Header.Get("X-Sandbox-Honeypot-Detection"), "enabled") {
+			return true
+		}
+	}
+	_, tunnel := t.pass.Load(hostOnly(req.Host))
+	return !tunnel
 }
 
 func restorePublicCACertificate(proxy *mproxy.Proxy, path string) error {
