@@ -41,3 +41,9 @@ Docker 本地诊断包（未上传）采集时记录 `vmRunning=true`，同时 A
 - 当前只有 PostgreSQL 容器在运行；`artex-local-artex-1` 仍是 `created`，`127.0.0.1:8787` 不可用。数据卷没有改动，也没有启动任务或扫描。
 - 本地 `hypervisor.error.json` 的创建时间为 09:25，早于本次截图，不能解释当前弹窗。当前宿主日志仍未记录 `Internal Virtualization error` 的底层原因。
 - 本机仍安装 Docker Desktop 4.83.0 与 4.102.0 两个版本；本轮运行中的 backend/VM 属于 4.102.0。版本混用可能造成界面状态混淆，但这次弹窗对应哪个 Dashboard 进程、VM 错误的具体触发原因均未证实。
+
+## 15:42 Dashboard 启动
+
+- 外层 `Docker.app` 的 `CFBundleExecutable` 是 `com.docker.backend`；真正的桌面界面位于 `Contents/MacOS/Docker Desktop.app`。之前打开外层 bundle 没有启动 Dashboard。
+- 从内嵌的 4.102.0 bundle 启动 Dashboard 后，主界面与 Helper 进程均出现。Docker Engine 29.10.1 继续响应，虚拟机 PID 和 PostgreSQL 启动时间未变化，因此本次只是恢复界面，没有重启 VM 或数据库。
+- PostgreSQL 仍健康；ARTEX 容器仍为 `created`，8787 端口不可用。VM 在 15:13 前为何停止仍未从现有日志中定位；截图错误窗是否来自旧版界面也无法确认。
