@@ -216,6 +216,44 @@ func TestTargetHoneypotFeatureBodyStructureSeparatesJSONShapes(t *testing.T) {
 	}
 }
 
+func TestTargetHoneypotHTMLStructureSimilarityIsWeakAndPrivacyPreserving(t *testing.T) {
+	t.Parallel()
+	first := targetHoneypotFeatureHTTPBodyForTest(t, "text/html", `<html><head><title>alpha</title></head><body><main class="wrap"><form action="/first"><input type="text" name="user"><button>enter</button></form></main></body></html>`)
+	second := targetHoneypotFeatureHTTPBodyForTest(t, "text/html", `<html><head><title>beta</title></head><body><main id="wrap"><form action="/second"><input type="password" name="user"><button>open</button></form><footer data-status="ready">status</footer></main></body></html>`)
+	if first.HTTP.ResponseBodyStructureSHA256 == "" || first.HTTP.ResponseBodyStructureSHA256 == second.HTTP.ResponseBodyStructureSHA256 {
+		t.Fatal("slightly different HTML structures should not share the exact structure fingerprint")
+	}
+	if len(first.HTTP.ResponseBodyStructureTokensSHA256) < 5 || len(second.HTTP.ResponseBodyStructureTokensSHA256) < 5 {
+		t.Fatal("bounded HTML structure tokens were not extracted")
+	}
+	for _, token := range append(first.HTTP.ResponseBodyStructureTokensSHA256, second.HTTP.ResponseBodyStructureTokensSHA256...) {
+		if !validTargetHoneypotSHA256(token) {
+			t.Fatalf("HTML structure token is not a SHA-256 fingerprint: %q", token)
+		}
+	}
+	kinds, score := targetHoneypotFeatureSnapshotSimilarity(*first, *second)
+	if !containsTestString(kinds, "http.response_body_structure_similar") || containsTestString(kinds, "http.response_body_structure_match") || score < 4 {
+		t.Fatalf("near-match did not produce only a weak structure clue plus same exchange context: kinds=%v score=%d", kinds, score)
+	}
+	if !targetHoneypotReviewedFeatureHasAnchor(kinds) {
+		t.Fatalf("HTML near-match plus matching status and MIME type should be usable for reviewed-case retrieval: %v", kinds)
+	}
+
+	unrelated := targetHoneypotFeatureHTTPBodyForTest(t, "text/html", `<html><body><article><table><tr><td><pre>other</pre></td></tr></table></article></body></html>`)
+	if targetHoneypotFeatureHashListsSimilar(first.HTTP.ResponseBodyStructureTokensSHA256, unrelated.HTTP.ResponseBodyStructureTokensSHA256) {
+		t.Fatal("different HTML structures were treated as a near-match")
+	}
+	encoded, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"alpha", "/first", "/second", "enter", "open"} {
+		if strings.Contains(string(encoded), value) {
+			t.Fatalf("raw HTML content leaked into structure features: %s", encoded)
+		}
+	}
+}
+
 func TestTargetHoneypotReviewedFeatureRequiresReusableAnchor(t *testing.T) {
 	t.Parallel()
 	if targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_header_shape_similar", "http.content_type_match"}) {
@@ -223,6 +261,16 @@ func TestTargetHoneypotReviewedFeatureRequiresReusableAnchor(t *testing.T) {
 	}
 	if !targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_body_structure_match"}) {
 		t.Fatal("dynamic body structure did not qualify as a reusable feature anchor")
+	}
+	if targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_body_structure_similar"}) {
+		t.Fatal("HTML near-match alone qualified as a reviewed sample anchor")
+	}
+	if targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_body_structure_similar", "http.response_status_match"}) ||
+		targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_body_structure_similar", "http.content_type_match"}) {
+		t.Fatal("HTML near-match qualified without both matching status and MIME type")
+	}
+	if !targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_body_structure_similar", "http.response_status_match", "http.content_type_match"}) {
+		t.Fatal("HTML near-match with matching status and MIME type was not recognized as a composite anchor")
 	}
 }
 
@@ -310,7 +358,16 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 		t.Fatalf("legacy v2 snapshot was not reused: kinds=%v score=%d", kinds, score)
 	}
 
-	baseSnapshot.SchemaVersion = 4
+	baseSnapshot.SchemaVersion = 3
+	legacyV3Snapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, legacyV3Snapshot); score != scoreSamePort || !reflect.DeepEqual(kinds, kindsSamePort) {
+		t.Fatalf("legacy v3 snapshot was not reused: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 5
 	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)

@@ -565,7 +565,7 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 					FROM task_target_honeypot_feature_snapshots feature
 					WHERE feature.task_id=reviewed.task_id
 					  AND feature.risk_id=reviewed.risk_id
-					  AND feature.feature_version IN ('v1','v2','v3')
+					  AND feature.feature_version IN ('v1','v2','v3','v4')
 					ORDER BY feature.id DESC
 					LIMIT 8
 				) snapshot

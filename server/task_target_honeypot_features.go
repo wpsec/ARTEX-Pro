@@ -19,16 +19,17 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion       = "v3"
-	targetHoneypotFeatureSchemaVersion = 3
-	targetHoneypotFeatureHashByteLimit = 64 << 10
-	targetHoneypotFeatureHeaderLimit   = 64
-	targetHoneypotFeatureListLimit     = 64
-	targetHoneypotSetCookieLimit       = 8
-	targetHoneypotSetCookieValueLimit  = 4096
-	targetHoneypotFeatureSnapshotBytes = 32 << 10
-	targetHoneypotReviewedFeatureLimit = 8
-	targetHoneypotReviewedFeatureBytes = 256 << 10
+	targetHoneypotFeatureVersion          = "v4"
+	targetHoneypotFeatureSchemaVersion    = 4
+	targetHoneypotFeatureHashByteLimit    = 64 << 10
+	targetHoneypotFeatureHeaderLimit      = 64
+	targetHoneypotFeatureListLimit        = 64
+	targetHoneypotHTMLStructureTokenLimit = 128
+	targetHoneypotSetCookieLimit          = 8
+	targetHoneypotSetCookieValueLimit     = 4096
+	targetHoneypotFeatureSnapshotBytes    = 32 << 10
+	targetHoneypotReviewedFeatureLimit    = 8
+	targetHoneypotReviewedFeatureBytes    = 256 << 10
 )
 
 type targetHoneypotFeatureVector struct {
@@ -49,28 +50,29 @@ type targetHoneypotFeatureEndpoint struct {
 }
 
 type targetHoneypotHTTPFeatureSnapshot struct {
-	Attempted                   bool     `json:"attempted"`
-	Failed                      bool     `json:"failed"`
-	Method                      string   `json:"method,omitempty"`
-	PathSegmentCount            int      `json:"path_segment_count"`
-	PathSegmentShapes           []string `json:"path_segment_shapes,omitempty"`
-	PathHasTrailingSlash        bool     `json:"path_has_trailing_slash"`
-	QueryPresent                bool     `json:"query_present"`
-	QueryKeyCount               int      `json:"query_key_count"`
-	RequestBodyBytes            int      `json:"request_body_bytes"`
-	RequestHeaderNames          []string `json:"request_header_names,omitempty"`
-	ResponseStatus              int      `json:"response_status,omitempty"`
-	ResponseHeaderNames         []string `json:"response_header_names,omitempty"`
-	SetCookieShapeSHA256        []string `json:"set_cookie_shape_sha256,omitempty"`
-	ResponseContentType         string   `json:"response_content_type,omitempty"`
-	ResponseLocationPresent     bool     `json:"response_location_present"`
-	ResponseBodyBytes           int      `json:"response_body_bytes"`
-	ResponseBodySHA256          string   `json:"response_body_sha256,omitempty"`
-	ResponseBodyStructureSHA256 string   `json:"response_body_structure_sha256,omitempty"`
-	ResponseBodyHashIsComplete  bool     `json:"response_body_hash_is_complete"`
-	ServerHeaderSHA256          string   `json:"server_header_sha256,omitempty"`
-	PoweredByHeaderSHA256       string   `json:"powered_by_header_sha256,omitempty"`
-	AuthChallengeSchemes        []string `json:"auth_challenge_schemes,omitempty"`
+	Attempted                         bool     `json:"attempted"`
+	Failed                            bool     `json:"failed"`
+	Method                            string   `json:"method,omitempty"`
+	PathSegmentCount                  int      `json:"path_segment_count"`
+	PathSegmentShapes                 []string `json:"path_segment_shapes,omitempty"`
+	PathHasTrailingSlash              bool     `json:"path_has_trailing_slash"`
+	QueryPresent                      bool     `json:"query_present"`
+	QueryKeyCount                     int      `json:"query_key_count"`
+	RequestBodyBytes                  int      `json:"request_body_bytes"`
+	RequestHeaderNames                []string `json:"request_header_names,omitempty"`
+	ResponseStatus                    int      `json:"response_status,omitempty"`
+	ResponseHeaderNames               []string `json:"response_header_names,omitempty"`
+	SetCookieShapeSHA256              []string `json:"set_cookie_shape_sha256,omitempty"`
+	ResponseContentType               string   `json:"response_content_type,omitempty"`
+	ResponseLocationPresent           bool     `json:"response_location_present"`
+	ResponseBodyBytes                 int      `json:"response_body_bytes"`
+	ResponseBodySHA256                string   `json:"response_body_sha256,omitempty"`
+	ResponseBodyStructureSHA256       string   `json:"response_body_structure_sha256,omitempty"`
+	ResponseBodyStructureTokensSHA256 []string `json:"response_body_structure_tokens_sha256,omitempty"`
+	ResponseBodyHashIsComplete        bool     `json:"response_body_hash_is_complete"`
+	ServerHeaderSHA256                string   `json:"server_header_sha256,omitempty"`
+	PoweredByHeaderSHA256             string   `json:"powered_by_header_sha256,omitempty"`
+	AuthChallengeSchemes              []string `json:"auth_challenge_schemes,omitempty"`
 }
 
 type targetHoneypotTCPFeatureSnapshot struct {
@@ -172,7 +174,9 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 	}
 	if left, right := current.HTTP, previous.HTTP; left != nil && right != nil {
 		add(left.ResponseBodyHashIsComplete && right.ResponseBodyHashIsComplete && targetHoneypotFeatureHashMatch(left.ResponseBodySHA256, right.ResponseBodySHA256), "http.response_body_fingerprint_match", 5)
-		add(targetHoneypotFeatureHashMatch(left.ResponseBodyStructureSHA256, right.ResponseBodyStructureSHA256), "http.response_body_structure_match", 3)
+		structureMatch := targetHoneypotFeatureHashMatch(left.ResponseBodyStructureSHA256, right.ResponseBodyStructureSHA256)
+		add(structureMatch, "http.response_body_structure_match", 3)
+		add(!structureMatch && targetHoneypotFeatureHashListsSimilar(left.ResponseBodyStructureTokensSHA256, right.ResponseBodyStructureTokensSHA256), "http.response_body_structure_similar", 2)
 		add(targetHoneypotFeatureStringListsOverlap(left.ResponseHeaderNames, right.ResponseHeaderNames), "http.response_header_shape_similar", 2)
 		add(targetHoneypotFeatureAnyHashMatch(left.SetCookieShapeSHA256, right.SetCookieShapeSHA256), "http.set_cookie_shape_match", 1)
 		add(left.ResponseContentType != "" && left.ResponseContentType == right.ResponseContentType, "http.content_type_match", 1)
@@ -222,6 +226,36 @@ func targetHoneypotFeatureAnyHashMatch(left, right []string) bool {
 		}
 	}
 	return false
+}
+
+func targetHoneypotFeatureHashListsSimilar(left, right []string) bool {
+	const minimumCommonTokens = 5
+	if len(left) > targetHoneypotHTMLStructureTokenLimit || len(right) > targetHoneypotHTMLStructureTokenLimit {
+		return false
+	}
+	leftSet := validTargetHoneypotFeatureHashSet(left)
+	rightSet := validTargetHoneypotFeatureHashSet(right)
+	if len(leftSet) < minimumCommonTokens || len(rightSet) < minimumCommonTokens {
+		return false
+	}
+	common := 0
+	for value := range leftSet {
+		if _, exists := rightSet[value]; exists {
+			common++
+		}
+	}
+	union := len(leftSet) + len(rightSet) - common
+	return common >= minimumCommonTokens && 3*common >= 2*union
+}
+
+func validTargetHoneypotFeatureHashSet(values []string) map[string]struct{} {
+	result := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if value = targetHoneypotFeatureFingerprint(value); value != "" {
+			result[value] = struct{}{}
+		}
+	}
+	return result
 }
 
 func targetHoneypotSetCookieShapes(headers map[string][]string) []string {
@@ -430,7 +464,7 @@ func targetHoneypotFeatureListOverlap(left, right []string, hashes bool) bool {
 func validTargetHoneypotFeatureMatchKind(value string) bool {
 	switch value {
 	case "endpoint.application_protocol_match", "endpoint.transport_match",
-		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_header_shape_similar", "http.set_cookie_shape_match", "http.content_type_match",
+		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_body_structure_similar", "http.response_header_shape_similar", "http.set_cookie_shape_match", "http.content_type_match",
 		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
 		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
 		"tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
@@ -443,6 +477,7 @@ func validTargetHoneypotFeatureMatchKind(value string) bool {
 }
 
 func targetHoneypotReviewedFeatureHasAnchor(kinds []string) bool {
+	structureSimilar, statusMatch, contentTypeMatch := false, false, false
 	for _, kind := range kinds {
 		switch kind {
 		case "http.response_body_fingerprint_match", "http.response_body_structure_match",
@@ -450,9 +485,15 @@ func targetHoneypotReviewedFeatureHasAnchor(kinds []string) bool {
 			"tcp.response_fingerprint_match", "tls.certificate_fingerprint_match",
 			"asset.favicon_match", "asset.technology_overlap":
 			return true
+		case "http.response_body_structure_similar":
+			structureSimilar = true
+		case "http.response_status_match":
+			statusMatch = true
+		case "http.content_type_match":
+			contentTypeMatch = true
 		}
 	}
-	return false
+	return structureSimilar && statusMatch && contentTypeMatch
 }
 
 func targetHoneypotFeatureSnapshot(source string, signal agent.TargetHoneypotSignal, evidence *targetHoneypotAssessmentEvidence) ([]byte, error) {
@@ -530,7 +571,7 @@ func targetHoneypotHTTPFeatures(evidence *targetHoneypotAssessmentEvidence) *tar
 	if len(evidence.ResponseBody) > 0 {
 		features.ResponseBodySHA256 = targetHoneypotFeatureBytesHash(evidence.ResponseBody)
 		if features.ResponseBodyHashIsComplete {
-			features.ResponseBodyStructureSHA256 = targetHoneypotFeatureBodyStructureHash(evidence.ResponseBody, features.ResponseContentType)
+			features.ResponseBodyStructureSHA256, features.ResponseBodyStructureTokensSHA256 = targetHoneypotFeatureBodyStructure(evidence.ResponseBody, features.ResponseContentType)
 		}
 	}
 	if targetURL, err := url.Parse(strings.TrimSpace(evidence.TargetURL)); err == nil {
@@ -551,29 +592,34 @@ func targetHoneypotHTTPFeatures(evidence *targetHoneypotAssessmentEvidence) *tar
 }
 
 func targetHoneypotFeatureBodyStructureHash(body []byte, contentType string) string {
+	structureHash, _ := targetHoneypotFeatureBodyStructure(body, contentType)
+	return structureHash
+}
+
+func targetHoneypotFeatureBodyStructure(body []byte, contentType string) (string, []string) {
 	if len(body) == 0 || len(body) > targetHoneypotFeatureHashByteLimit {
-		return ""
+		return "", nil
 	}
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		mediaType = ""
 	}
 	if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
-		return targetHoneypotFeatureJSONStructureHash(body)
+		return targetHoneypotFeatureJSONStructureHash(body), nil
 	}
 	if mediaType == "text/html" || mediaType == "application/xhtml+xml" {
-		return targetHoneypotFeatureHTMLStructureHash(body)
+		return targetHoneypotFeatureHTMLStructure(body)
 	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
-		return targetHoneypotFeatureJSONStructureHash(body)
+		return targetHoneypotFeatureJSONStructureHash(body), nil
 	}
 	lowerPrefix := bytes.ToLower(trimmed[:min(len(trimmed), 32)])
 	if bytes.HasPrefix(lowerPrefix, []byte("<!doctype html")) || bytes.HasPrefix(lowerPrefix, []byte("<html")) ||
 		bytes.HasPrefix(lowerPrefix, []byte("<head")) || bytes.HasPrefix(lowerPrefix, []byte("<body")) {
-		return targetHoneypotFeatureHTMLStructureHash(body)
+		return targetHoneypotFeatureHTMLStructure(body)
 	}
-	return ""
+	return "", nil
 }
 
 func targetHoneypotFeatureJSONStructureHash(body []byte) string {
@@ -660,6 +706,11 @@ func targetHoneypotFeatureJSONValueShape(value any, depth int, nodes, fields *in
 }
 
 func targetHoneypotFeatureHTMLStructureHash(body []byte) string {
+	structureHash, _ := targetHoneypotFeatureHTMLStructure(body)
+	return structureHash
+}
+
+func targetHoneypotFeatureHTMLStructure(body []byte) (string, []string) {
 	tokenizer := htmlparser.NewTokenizer(bytes.NewReader(body))
 	tagCounts := make(map[string]int)
 	attributeNames := make(map[string]struct{})
@@ -668,7 +719,7 @@ func targetHoneypotFeatureHTMLStructureHash(body []byte) string {
 		tokenType := tokenizer.Next()
 		if tokenType == htmlparser.ErrorToken {
 			if tokenizer.Err() != io.EOF {
-				return ""
+				return "", nil
 			}
 			break
 		}
@@ -683,7 +734,7 @@ func targetHoneypotFeatureHTMLStructureHash(body []byte) string {
 		tagCounts[tagName]++
 		tokenCount++
 		if len(tagCounts) > 64 || tokenCount > 512 {
-			return ""
+			return "", nil
 		}
 		if tokenType == htmlparser.StartTagToken || tokenType == htmlparser.SelfClosingTagToken {
 			for {
@@ -693,7 +744,7 @@ func targetHoneypotFeatureHTMLStructureHash(body []byte) string {
 					if targetHoneypotFeatureSafeToken(name, 128) != "" {
 						attributeNames[name] = struct{}{}
 						if len(attributeNames) > 64 {
-							return ""
+							return "", nil
 						}
 					}
 				}
@@ -704,7 +755,7 @@ func targetHoneypotFeatureHTMLStructureHash(body []byte) string {
 		}
 	}
 	if len(tagCounts) < 3 || tokenCount < 5 {
-		return ""
+		return "", nil
 	}
 	tags := make([]string, 0, len(tagCounts))
 	for tag, count := range tagCounts {
@@ -727,9 +778,22 @@ func targetHoneypotFeatureHTMLStructureHash(body []byte) string {
 		Attributes []string `json:"attributes"`
 	}{Tags: tags, Attributes: attributes})
 	if err != nil {
-		return ""
+		return "", nil
 	}
-	return targetHoneypotFeatureBytesHash(append([]byte("html\x00"), canonical...))
+	tokens := make([]string, 0, len(tags)+len(attributes))
+	for _, tag := range tags {
+		tokens = append(tokens, "tag:"+tag)
+	}
+	for _, attribute := range attributes {
+		tokens = append(tokens, "attribute:"+attribute)
+	}
+	tokens = targetHoneypotFeatureUniqueStrings(tokens, targetHoneypotHTMLStructureTokenLimit)
+	hashes := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		hashes = append(hashes, targetHoneypotFeatureBytesHash(append([]byte("html-structure-token\x00"), []byte(token)...)))
+	}
+	sort.Strings(hashes)
+	return targetHoneypotFeatureBytesHash(append([]byte("html\x00"), canonical...)), hashes
 }
 
 func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targetHoneypotTCPFeatureSnapshot {
