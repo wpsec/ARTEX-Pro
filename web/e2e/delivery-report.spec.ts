@@ -129,7 +129,12 @@ test("task report uses only report-scoped findings", async ({ context, page, bas
             "影响范围与限制：现有记录无法确认响应包含用户列表。",
             "仍可查看这条内部台账的处理结果。",
             "## Burp 复现",
-            "Burp 不适用：本次证据为本地运行记录。",
+            "步骤 1：使用普通账号请求其他部门文档的预览页。",
+            "目标地址：https://app.example:9443",
+            "```http",
+            "GET /documents/42/preview HTTP/1.1",
+            "Host: app.example:9443",
+            "```",
             "## 修复建议",
             "<!-- artex:developer-report-fields-v1 -->",
             "修复措施：查询目录时校验访问范围。",
@@ -191,6 +196,8 @@ test("task report uses only report-scoped findings", async ({ context, page, bas
   expect(copied).toContain("## #1002 · 附件预览范围异常");
   expect(copied).toContain("交付报告未保存，以下为登记摘要。详细报告未保存。");
   expect(copied).not.toContain("交付报告读取失败");
+  expect(copied).toContain("### PoC 脚本（Python）");
+  expect(copied).toContain('TARGET_URL = "https://app.example:9443/documents/42/preview"');
   expect(copied).toContain("## #1003 · 目录展示 \\| 范围异常");
   expect(copied).toContain("### 漏洞描述");
   expect(copied).toContain("触发位置：文档中心 → 预览页");

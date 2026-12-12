@@ -10,7 +10,7 @@
 
 ## 开发环境
 
-需要 Docker Engine、Docker Compose、Go 1.26.11+、Node.js/npm 和 `rsync`。开发和测试只使用隔离的 PostgreSQL，禁止连接生产数据库。
+需要 Docker Engine、Docker Compose、Go 1.26.12+、Node.js/npm 和 `rsync`。开发和测试只使用隔离的 PostgreSQL，禁止连接生产数据库。
 
 创建本地 Compose 配置：
 
