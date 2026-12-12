@@ -20,9 +20,25 @@ func (s *Server) taskHoneypotReportData(taskID int64) ([]report.HoneypotSignal, 
 		return nil, nil, err
 	}
 	riskIDs := make([]int64, 0, len(risks))
+	assetIDs := make([]int64, 0, len(risks))
+	seenAssetIDs := make(map[int64]struct{}, len(risks))
 	for _, risk := range risks {
 		if risk != nil {
 			riskIDs = append(riskIDs, risk.ID)
+			if _, exists := seenAssetIDs[risk.AssetID]; !exists {
+				seenAssetIDs[risk.AssetID] = struct{}{}
+				assetIDs = append(assetIDs, risk.AssetID)
+			}
+		}
+	}
+	assets, err := s.m.Assets().GetByIDsInScope(taskID, assetIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	assetByID := make(map[int64]*db.Asset, len(assets))
+	for _, asset := range assets {
+		if asset != nil {
+			assetByID[asset.ID] = asset
 		}
 	}
 	assessments, err := pg.LatestTaskTargetHoneypotLLMAssessments(taskID, riskIDs)
@@ -50,9 +66,11 @@ func (s *Server) taskHoneypotReportData(taskID int64) ([]report.HoneypotSignal, 
 				assessmentFailureClass = safeHoneypotReportLabel(assessment.FailureClass)
 			}
 		}
+		host := targetHoneypotAssetHost(assetByID[risk.AssetID])
 		signals = append(signals, report.HoneypotSignal{
 			Label: targetHoneypotReportLabel(risk, assessment), Endpoint: fmt.Sprintf("资产 #%d · %s/%d", risk.AssetID, risk.Scheme, *risk.Port),
-			Signal: targetHoneypotSignalLabel(risk.Signal), Source: safeHoneypotReportLabel(risk.Source),
+			EndpointKey: targetHoneypotReportEndpointKey(host, risk.Scheme, *risk.Port, risk.AssetID),
+			Signal:      targetHoneypotSignalLabel(risk.Signal), Source: safeHoneypotReportLabel(risk.Source),
 			Confidence: safeHoneypotReportLabel(risk.Confidence), Status: targetHoneypotStatusLabel(risk.Status),
 			ProbeStatus: risk.ProbeStatus, ProbeAttempts: risk.ProbeAttempts,
 			ProbeErrorClass:        probeErrorClass,
@@ -71,6 +89,14 @@ func (s *Server) taskHoneypotReportData(taskID int64) ([]report.HoneypotSignal, 
 
 	captures, err := s.taskHoneypotCaptureReportData(taskID)
 	return signals, captures, err
+}
+
+func targetHoneypotReportEndpointKey(host, scheme string, port int, assetID int64) string {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return fmt.Sprintf("asset:%d|%s|%d", assetID, strings.ToLower(strings.TrimSpace(scheme)), port)
+	}
+	return fmt.Sprintf("host:%s|%s|%d", host, strings.ToLower(strings.TrimSpace(scheme)), port)
 }
 
 func targetHoneypotReportLabel(risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) string {
@@ -160,7 +186,10 @@ func deduplicateTaskHoneypotReportSignals(signals []report.HoneypotSignal) []rep
 	sources := make(map[string]map[string]struct{}, len(signals))
 	assessmentFailureClasses := make(map[string]map[string]struct{}, len(signals))
 	for _, candidate := range signals {
-		key := candidate.Endpoint
+		key := candidate.EndpointKey
+		if key == "" {
+			key = candidate.Endpoint
+		}
 		index, exists := indexes[key]
 		if !exists {
 			indexes[key] = len(entries)

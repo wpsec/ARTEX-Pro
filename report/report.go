@@ -29,6 +29,7 @@ type Input struct {
 type HoneypotSignal struct {
 	Label                  string
 	Endpoint               string
+	EndpointKey            string
 	Signal                 string
 	Source                 string
 	Confidence             string

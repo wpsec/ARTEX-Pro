@@ -271,7 +271,7 @@ export default function NotifyPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">通知推送</h1>
           <p className="text-muted-foreground text-sm">
-            发现漏洞或任务 LLM 异常、Token 上限暂停时推送到钉钉 / 飞书 / 企业微信等渠道 ·
+            发现漏洞或 Token 预算暂停告警可推送到钉钉 / 飞书 / 企业微信等渠道；普通任务 LLM 异常可单独设置 ·
             每个渠道可独立设推送时机与过滤规则
           </p>
         </div>
@@ -585,9 +585,9 @@ export default function NotifyPage() {
                     <Switch
                       checked={form.onLLMError}
                       onCheckedChange={(v) => setF({ onLLMError: v })}
-                      aria-label="接收任务 LLM 异常与 Token 上限暂停"
+                      aria-label="接收普通任务 LLM 异常"
                     />
-                    任务因 LLM 超时、额度耗尽或 Token 上限暂停时推送（始终实时）
+                    任务因 LLM 请求超时或供应商额度耗尽时推送（Token 预算暂停始终通知；实时）
                   </div>
                 </div>
               </div>

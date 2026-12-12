@@ -170,6 +170,33 @@ func TestMatchLLMErrorRequiresOptInAndRespectsTaskScope(t *testing.T) {
 	}
 }
 
+func TestMatchTokenBudgetPauseNotifiesByDefaultAndRespectsTaskScope(t *testing.T) {
+	for _, kind := range []string{"token_limit_reached", "token_usage_unavailable"} {
+		t.Run(kind, func(t *testing.T) {
+			ev := Snapshot{
+				Kind:         EventTaskLLMError,
+				TaskID:       7,
+				Severity:     "high",
+				LLMErrorKind: kind,
+			}
+			if !Match(Filter{}, ev) {
+				t.Fatal("Token 预算导致的自动暂停应默认通知已启用渠道")
+			}
+			if Match(Filter{TaskIDs: []int64{8}}, ev) {
+				t.Fatal("Token 暂停通知仍应遵循渠道的任务范围")
+			}
+			if !Match(Filter{
+				TaskIDs:          []int64{7},
+				MinSeverity:      "critical",
+				AssetIDs:         []int64{99},
+				VulnClassExclude: []string{"Token"},
+			}, ev) {
+				t.Fatal("Token 暂停告警不应被漏洞级别、资产或漏洞类型过滤器拦截")
+			}
+		})
+	}
+}
+
 func TestMatchTaskHoneypotUsesSafetyFilters(t *testing.T) {
 	ev := Snapshot{
 		Kind:      EventTaskHoneypotDetected,

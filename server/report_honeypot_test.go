@@ -105,6 +105,26 @@ func TestDeduplicateTaskHoneypotReportSignalsKeepsEvidenceAndBestProbe(t *testin
 	}
 }
 
+func TestDeduplicateTaskHoneypotReportSignalsUsesHostEndpointIdentity(t *testing.T) {
+	firstKey := targetHoneypotReportEndpointKey("NODE-A.", "HTTP", 8441, 1)
+	secondKey := targetHoneypotReportEndpointKey("node-a", "http", 8441, 2)
+	otherHostKey := targetHoneypotReportEndpointKey("node-b", "http", 8441, 3)
+	got := deduplicateTaskHoneypotReportSignals([]report.HoneypotSignal{
+		{Label: "【弱线索】", Endpoint: "资产 #1 · http/8441", EndpointKey: firstKey, Signal: "候选端点原始服务观测", Confidence: "low"},
+		{Label: "【疑似蜜罐】", Endpoint: "资产 #2 · http/8441", EndpointKey: secondKey, Signal: "服务行为偏离预期", Confidence: "medium"},
+		{Label: "【弱线索】", Endpoint: "资产 #3 · http/8441", EndpointKey: otherHostKey, Signal: "候选端点原始服务观测", Confidence: "low"},
+	})
+	if len(got) != 2 {
+		t.Fatalf("got %d endpoint rows, want 2", len(got))
+	}
+	if got[0].Label != "【疑似蜜罐】" || !strings.Contains(got[0].Signal, "服务行为偏离预期") {
+		t.Fatalf("same-host endpoint evidence was not merged: %#v", got[0])
+	}
+	if got[1].EndpointKey != otherHostKey {
+		t.Fatalf("different host endpoint was merged: %#v", got[1])
+	}
+}
+
 func TestGetReportExcludesAvoidedTargetFinding(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
