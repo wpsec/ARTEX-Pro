@@ -26,6 +26,7 @@ const (
 	TaskTargetHoneypotProbeErrorCancelled         = "probe_cancelled"
 	TaskTargetHoneypotProbeErrorResponse          = "probe_response_error"
 	TaskTargetHoneypotProbeErrorCoveragePersist   = "coverage_persist_failed"
+	TaskTargetHoneypotProbeErrorInterrupted       = "probe_interrupted"
 	maxTaskTargetHoneypotPageSize                 = 100
 	maxTaskTargetHoneypotAssetFilter              = 200
 
@@ -42,7 +43,8 @@ func validTaskTargetHoneypotProbeErrorClass(value string) bool {
 		TaskTargetHoneypotProbeErrorTimeout,
 		TaskTargetHoneypotProbeErrorCancelled,
 		TaskTargetHoneypotProbeErrorResponse,
-		TaskTargetHoneypotProbeErrorCoveragePersist:
+		TaskTargetHoneypotProbeErrorCoveragePersist,
+		TaskTargetHoneypotProbeErrorInterrupted:
 		return true
 	default:
 		return false

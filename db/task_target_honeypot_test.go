@@ -1048,6 +1048,7 @@ func TestActiveHoneypotProbeAttemptResolvesExactAnchoredCandidate(t *testing.T) 
 		TaskTargetHoneypotProbeErrorCancelled,
 		TaskTargetHoneypotProbeErrorResponse,
 		TaskTargetHoneypotProbeErrorCoveragePersist,
+		TaskTargetHoneypotProbeErrorInterrupted,
 	}
 	for index, errorClass := range errorClasses {
 		if index > 0 {
@@ -1075,5 +1076,12 @@ func TestActiveHoneypotProbeAttemptResolvesExactAnchoredCandidate(t *testing.T) 
 	}
 	if _, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID); err != nil || matched {
 		t.Fatalf("stale active attempt resolved: matched=%v err=%v", matched, err)
+	}
+	if candidates, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 64); err != nil || len(candidates) != 0 {
+		t.Fatalf("exhausted stale attempt remained claimable: candidates=%d err=%v", len(candidates), err)
+	}
+	finished, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, riskID))
+	if err != nil || finished.ProbeStatus != "failed" || finished.ProbeErrorClass != TaskTargetHoneypotProbeErrorInterrupted {
+		t.Fatalf("stale attempt classification=%+v err=%v; want probe_interrupted", finished, err)
 	}
 }

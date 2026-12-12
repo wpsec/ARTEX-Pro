@@ -557,6 +557,7 @@ function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string;
         probe_cancelled: "任务取消导致探测中断",
         probe_response_error: "目标响应采集失败",
         coverage_persist_failed: "保存采集状态失败",
+        probe_interrupted: "探测执行中断（超过 5 分钟未收尾）",
         runner_error: "探测链路发生未分类错误",
       }[risk.probe_error_class ?? "runner_error"];
       return {
@@ -565,7 +566,10 @@ function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string;
             ? "采集失败（自动重试已停止）"
             : `采集失败（已尝试 ${risk.probe_attempts ?? 0}/2 次）`,
         className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
-        title: `失败原因分类：${probeErrorLabel ?? "未知"}`,
+        title:
+          risk.probe_error_class === "probe_interrupted"
+            ? "系统发现第二次尝试超过 5 分钟仍未完成，按执行中断关闭该记录；这不是目标响应结论。"
+            : `失败原因分类：${probeErrorLabel ?? "未知"}`,
       };
     }
     default:

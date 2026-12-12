@@ -180,7 +180,8 @@ export interface TaskTargetHoneypot {
     | "probe_timeout"
     | "probe_cancelled"
     | "probe_response_error"
-    | "coverage_persist_failed";
+    | "coverage_persist_failed"
+    | "probe_interrupted";
   verified: boolean;
   verification_basis?:
     | "direct_interaction"

@@ -277,7 +277,7 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 	}
 	if _, err := s.db.Exec(`
 		UPDATE task_target_honeypots risk
-		SET probe_status='failed', probe_completed_at=NOW(), probe_error_class='runner_error'
+		SET probe_status='failed', probe_completed_at=NOW(), probe_error_class=$3
 		FROM tasks task
 		JOIN exploration_nodes intent ON intent.id=$2 AND intent.exploration_id=task.exploration_id AND intent.kind='intent'
 		JOIN exploration_anchors anchor ON anchor.node_id=intent.id
@@ -285,7 +285,8 @@ func (s *AssetStore) ListTaskTargetHoneypotProbeTargetsAfter(taskID, intentID, a
 		WHERE task.id=$1 AND task.deleted_at IS NULL AND task.anti_honeypot_enabled
 		  AND risk.task_id=task.id AND risk.asset_id=asset.id
 		  AND risk.signal='service_observation' AND risk.probe_status='running'
-		  AND risk.probe_attempts >= 2 AND risk.probe_started_at < NOW()-INTERVAL '5 minutes'`, taskID, intentID); err != nil {
+		  AND risk.probe_attempts >= 2 AND risk.probe_started_at < NOW()-INTERVAL '5 minutes'`,
+		taskID, intentID, TaskTargetHoneypotProbeErrorInterrupted); err != nil {
 		return nil, afterRiskID, err
 	}
 	rows, err := s.db.Query(`
