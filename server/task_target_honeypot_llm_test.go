@@ -1908,12 +1908,17 @@ func TestTargetHoneypotLLMAssessmentFailureClass(t *testing.T) {
 }
 
 func TestTargetHoneypotLLMAssessmentRetryable(t *testing.T) {
-	legacy := &db.TaskTargetHoneypotLLMAssessment{
-		State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: "target-honeypot-assessment-v2",
-	}
 	risk := &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusSuspected}
-	if !targetHoneypotLLMAssessmentRetryable(true, risk, legacy) {
-		t.Fatal("legacy failed assessment should be retryable")
+	for _, version := range []string{"target-honeypot-assessment-v2", "target-honeypot-assessment-v33"} {
+		legacy := &db.TaskTargetHoneypotLLMAssessment{
+			State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: version,
+		}
+		if !targetHoneypotLLMAssessmentRetryable(true, risk, legacy) {
+			t.Fatalf("failed assessment at %s should be retryable", version)
+		}
+	}
+	legacy := &db.TaskTargetHoneypotLLMAssessment{
+		State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: "target-honeypot-assessment-v33",
 	}
 	for _, test := range []struct {
 		name       string
