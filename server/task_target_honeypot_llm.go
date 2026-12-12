@@ -251,6 +251,30 @@ type targetHoneypotAssetContext struct {
 
 var errTargetHoneypotLLMInvalidOutput = errors.New("蜜罐 LLM 输出格式无效")
 
+type targetHoneypotLLMOutputError struct {
+	reasonCode string
+	message    string
+}
+
+func (e *targetHoneypotLLMOutputError) Error() string { return e.message }
+
+func (e *targetHoneypotLLMOutputError) Unwrap() error { return errTargetHoneypotLLMInvalidOutput }
+
+func targetHoneypotLLMInvalidOutput(reasonCode, message string) error {
+	return &targetHoneypotLLMOutputError{reasonCode: reasonCode, message: message}
+}
+
+func targetHoneypotLLMOutputFailureReason(err error) string {
+	var outputErr *targetHoneypotLLMOutputError
+	if errors.As(err, &outputErr) && outputErr.reasonCode != "" {
+		return outputErr.reasonCode
+	}
+	if errors.Is(err, errTargetHoneypotLLMInvalidOutput) {
+		return db.TaskTargetHoneypotLLMFailureReasonUnclassifiedOutput
+	}
+	return ""
+}
+
 type targetHoneypotLLMOutput struct {
 	Assessment              string   `json:"assessment"`
 	Confidence              string   `json:"confidence"`
@@ -1186,7 +1210,7 @@ func targetHoneypotLLMSummaryHash(summary targetHoneypotLLMSummary) (string, []b
 
 func parseTargetHoneypotLLMOutput(text string, summary targetHoneypotLLMSummary) (targetHoneypotLLMOutput, error) {
 	if len(text) == 0 || len(text) > 16<<10 {
-		return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出长度无效")
+		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonEmptyOrOversized, "蜜罐 LLM 输出长度无效")
 	}
 	valid := make(map[string]targetHoneypotLLMOutput)
 	var bestErr error
@@ -1204,12 +1228,12 @@ func parseTargetHoneypotLLMOutput(text string, summary targetHoneypotLLMSummary)
 		return targetHoneypotLLMOutput{}, bestErr
 	}
 	if len(valid) != 1 {
-		return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出不是唯一的受限 JSON")
+		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonAmbiguousJSON, "蜜罐 LLM 输出不是唯一的受限 JSON")
 	}
 	for _, output := range valid {
 		return output, nil
 	}
-	return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出不是受限 JSON")
+	return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidJSON, "蜜罐 LLM 输出不是受限 JSON")
 }
 
 func targetHoneypotLLMJSONCandidates(text string) []string {
@@ -1269,25 +1293,25 @@ func parseTargetHoneypotLLMJSONObject(text string, summary targetHoneypotLLMSumm
 	var fields map[string]json.RawMessage
 	decoder := json.NewDecoder(strings.NewReader(text))
 	if err := decoder.Decode(&fields); err != nil || decoder.Decode(new(any)) != io.EOF {
-		return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出不是受限 JSON")
+		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidJSON, "蜜罐 LLM 输出不是受限 JSON")
 	}
 	expected := map[string]struct{}{
 		"assessment": {}, "confidence": {}, "supporting_signal_ids": {}, "counter_signal_ids": {},
 		"recommended_verification": {}, "reason_code": {}, "adversarial_analysis": {},
 	}
 	if len(fields) != len(expected) {
-		return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出字段不完整或包含额外字段")
+		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidFields, "蜜罐 LLM 输出字段不完整或包含额外字段")
 	}
 	for name := range expected {
 		value, ok := fields[name]
 		if !ok || (name == "supporting_signal_ids" || name == "counter_signal_ids") && !strings.HasPrefix(strings.TrimSpace(string(value)), "[") {
-			return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出字段类型无效")
+			return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidFields, "蜜罐 LLM 输出字段类型无效")
 		}
 	}
 	decoder = json.NewDecoder(strings.NewReader(text))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&output); err != nil || decoder.Decode(new(any)) != io.EOF {
-		return targetHoneypotLLMOutput{}, errors.New("蜜罐 LLM 输出不是受限 JSON")
+		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidFields, "蜜罐 LLM 输出不是受限 JSON")
 	}
 	result := db.TaskTargetHoneypotLLMAssessmentResult{
 		Assessment: output.Assessment, Confidence: output.Confidence,
@@ -1308,25 +1332,25 @@ func normalizeTargetHoneypotLLMOutput(result db.TaskTargetHoneypotLLMAssessmentR
 	result.ReasonCode = strings.TrimSpace(result.ReasonCode)
 	result.AdversarialAnalysis = strings.TrimSpace(strings.ToValidUTF8(result.AdversarialAnalysis, ""))
 	if result.AdversarialAnalysis == "" || len([]rune(result.AdversarialAnalysis)) > 1000 {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 对抗性分析缺失或超出长度限制")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidFields, "蜜罐 LLM 对抗性分析缺失或超出长度限制")
 	}
 	if result.Assessment != "normal" && result.Assessment != "suspected" && result.Assessment != "confirmed_honeypot" && result.Assessment != "inconclusive" ||
 		(result.Confidence != "low" && result.Confidence != "medium" && result.Confidence != "high") {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 输出枚举无效")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidEnums, "蜜罐 LLM 输出枚举无效")
 	}
 	switch result.RecommendedVerification {
 	case "none", "independent_request", "cross_service_comparison":
 	default:
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 输出验证建议无效")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidEnums, "蜜罐 LLM 输出验证建议无效")
 	}
 	switch result.ReasonCode {
 	case "confirmed_honeypot_evidence", "suspicious_behavior", "normal_behavior_explained", "evidence_inconclusive", "prioritize_independent_verification":
 	default:
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 输出原因码无效")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidEnums, "蜜罐 LLM 输出原因码无效")
 	}
 	if result.Assessment != "inconclusive" && result.Assessment != "suspected" && result.RecommendedVerification != "none" ||
 		(result.Assessment == "inconclusive" || result.Assessment == "suspected") && result.RecommendedVerification == "none" {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 输出建议与裁定不一致")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInconsistentDecision, "蜜罐 LLM 输出建议与裁定不一致")
 	}
 	allowed := make(map[string]struct{}, len(summary.SignalIDs))
 	for _, signalID := range summary.SignalIDs {
@@ -1334,15 +1358,15 @@ func normalizeTargetHoneypotLLMOutput(result db.TaskTargetHoneypotLLMAssessmentR
 	}
 	for _, ids := range [][]string{result.SupportingSignalIDs, result.CounterSignalIDs} {
 		if len(ids) > len(summary.SignalIDs) {
-			return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 输出引用了未提供的信号")
+			return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences, "蜜罐 LLM 输出引用了未提供的信号")
 		}
 		seen := make(map[string]struct{}, len(ids))
 		for _, signalID := range ids {
 			if _, ok := allowed[signalID]; !ok {
-				return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 输出引用了未提供的信号")
+				return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences, "蜜罐 LLM 输出引用了未提供的信号")
 			}
 			if _, exists := seen[signalID]; exists {
-				return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 输出有重复信号")
+				return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences, "蜜罐 LLM 输出有重复信号")
 			}
 			seen[signalID] = struct{}{}
 		}
@@ -1353,38 +1377,38 @@ func normalizeTargetHoneypotLLMOutput(result db.TaskTargetHoneypotLLMAssessmentR
 	}
 	for _, signalID := range result.SupportingSignalIDs {
 		if _, conflicts := counterSignals[signalID]; conflicts {
-			return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 信号不能同时支持和反对裁定")
+			return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences, "蜜罐 LLM 信号不能同时支持和反对裁定")
 		}
 	}
 	if result.Assessment == "confirmed_honeypot" && (result.Confidence != "high" || len(result.SupportingSignalIDs) == 0) {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 确认缺少高置信支持信号")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence, "蜜罐 LLM 确认缺少高置信支持信号")
 	}
 	if result.Assessment == "suspected" && (result.Confidence == "low" || len(result.SupportingSignalIDs) == 0) {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 疑似裁定缺少中高置信支持信号")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence, "蜜罐 LLM 疑似裁定缺少中高置信支持信号")
 	}
 	hasDirectNetworkEvidence := summary.HTTPExchangeAvailable || summary.TCPProbeAvailable &&
 		(summary.TCPResponse != "" || summary.TCPResponseBase64 != "")
 	if result.Assessment == "confirmed_honeypot" {
 		for _, signalID := range result.SupportingSignalIDs {
 			if signalID == "target_honeypot:service_observation" && !hasDirectNetworkEvidence {
-				return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("服务覆盖候选不能单独支持蜜罐确认")
+				return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence, "服务覆盖候选不能单独支持蜜罐确认")
 			}
 		}
 	}
 	if !hasDirectNetworkEvidence && result.Assessment != "inconclusive" {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 只有固定信号或探测失败时不能给出最终裁定")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence, "蜜罐 LLM 只有固定信号或探测失败时不能给出最终裁定")
 	}
 	if result.Assessment == "normal" && (result.Confidence != "high" || len(result.CounterSignalIDs) == 0) {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 正常裁定缺少高置信反对信号")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence, "蜜罐 LLM 正常裁定缺少高置信反对信号")
 	}
 	if result.Assessment == "inconclusive" && result.Confidence == "high" {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 证据不足或需核验裁定不能为高置信度")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence, "蜜罐 LLM 证据不足或需核验裁定不能为高置信度")
 	}
 	if result.Assessment == "confirmed_honeypot" && result.ReasonCode != "confirmed_honeypot_evidence" ||
 		result.Assessment == "suspected" && result.ReasonCode != "suspicious_behavior" ||
 		result.Assessment == "normal" && result.ReasonCode != "normal_behavior_explained" ||
 		result.Assessment == "inconclusive" && result.ReasonCode != "evidence_inconclusive" && result.ReasonCode != "prioritize_independent_verification" {
-		return db.TaskTargetHoneypotLLMAssessmentResult{}, errors.New("蜜罐 LLM 原因码与裁定不一致")
+		return db.TaskTargetHoneypotLLMAssessmentResult{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInconsistentDecision, "蜜罐 LLM 原因码与裁定不一致")
 	}
 	return result, nil
 }
@@ -1713,13 +1737,13 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 	}
 	releaseSlot, acquired := s.acquireTargetHoneypotLLMSlot(base)
 	if !acquired {
-		s.failTargetHoneypotLLMAssessment(record, "provider_error", 0)
+		s.failTargetHoneypotLLMAssessment(record, "provider_error", 0, "")
 		return
 	}
 	defer releaseSlot()
 	provider, cfg, ok := s.targetHoneypotLLMProvider(record.TaskID)
 	if !ok || provider == nil {
-		s.failTargetHoneypotLLMAssessment(record, "provider_unavailable", 0)
+		s.failTargetHoneypotLLMAssessment(record, "provider_unavailable", 0, "")
 		return
 	}
 	ctx, cancel := context.WithTimeout(base, targetHoneypotLLMTimeout)
@@ -1736,7 +1760,8 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 	}
 	output, latency, err := requestTargetHoneypotLLMOutput(ctx, provider, payload, summary, maxTokens)
 	if err != nil {
-		s.failTargetHoneypotLLMAssessment(record, targetHoneypotLLMAssessmentFailureClass(ctx, err), latency)
+		failureClass := targetHoneypotLLMAssessmentFailureClass(ctx, err)
+		s.failTargetHoneypotLLMAssessment(record, failureClass, latency, targetHoneypotLLMOutputFailureReason(err))
 		return
 	}
 	modelID := strings.TrimSpace(cfg.Model)
@@ -1755,7 +1780,7 @@ func (s *Server) runTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLM
 		ModelID:             modelID, LatencyMS: latency,
 	})
 	if err != nil {
-		s.failTargetHoneypotLLMAssessment(record, "verdict_action_failed", latency)
+		s.failTargetHoneypotLLMAssessment(record, "verdict_action_failed", latency, "")
 		return
 	}
 	if assessment != nil && assessment.State == db.TaskTargetHoneypotLLMAssessmentDisplayed {
@@ -1914,8 +1939,8 @@ func targetHoneypotLLMResponseText(message llm.Message) (string, error) {
 	return string(toolInput), nil
 }
 
-func (s *Server) failTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLMAssessment, failureClass string, latencyMS int) {
-	if err := s.m.pg.FailTaskTargetHoneypotLLMAssessment(record.ID, failureClass, latencyMS); err != nil {
+func (s *Server) failTargetHoneypotLLMAssessment(record *db.TaskTargetHoneypotLLMAssessment, failureClass string, latencyMS int, failureReasonCode string) {
+	if err := s.m.pg.FailTaskTargetHoneypotLLMAssessmentWithReason(record.ID, failureClass, failureReasonCode, latencyMS); err != nil {
 		logTargetHoneypotLLMAssessmentFailure(record.RiskID, "record_failed")
 		return
 	}

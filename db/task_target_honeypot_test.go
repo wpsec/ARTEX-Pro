@@ -234,8 +234,14 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 		if err != nil || !created || assessment == nil {
 			t.Fatalf("create legacy assessment=(%+v, %v), err=%v", assessment, created, err)
 		}
-		if err := d.FailTaskTargetHoneypotLLMAssessment(assessment.ID, "invalid_output", 10); err != nil {
+		if err := d.FailTaskTargetHoneypotLLMAssessmentWithReason(
+			assessment.ID, "invalid_output", TaskTargetHoneypotLLMFailureReasonInvalidJSON, 10,
+		); err != nil {
 			t.Fatalf("mark legacy assessment failed: %v", err)
+		}
+		latest, err := d.LatestTaskTargetHoneypotLLMAssessments(task.ID, []int64{risk.ID})
+		if err != nil || latest[risk.ID] == nil || latest[risk.ID].FailureReasonCode != TaskTargetHoneypotLLMFailureReasonInvalidJSON {
+			t.Fatalf("assessment failure reason was not persisted: latest=%+v err=%v", latest[risk.ID], err)
 		}
 		retry, retried, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
 			RiskID: risk.ID, TaskID: task.ID, SummaryHash: strings.Repeat(string(hashByte[0]+1), 64),

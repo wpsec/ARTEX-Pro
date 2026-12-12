@@ -495,11 +495,36 @@ function targetHoneypotAssessmentFailureLabel(risk: TaskTargetHoneypot): string 
     case "provider_error":
       return "模型请求失败";
     case "invalid_output":
-      return "模型输出未通过格式校验";
+      return `模型输出未通过格式校验：${targetHoneypotAssessmentFailureReasonLabel(risk.llm_assessment?.failure_reason_code)}`;
     case "verdict_action_failed":
       return "评估结论应用失败";
     default:
       return "原因未记录";
+  }
+}
+
+function targetHoneypotAssessmentFailureReasonLabel(code?: string): string {
+  switch (code) {
+    case "empty_or_oversized":
+      return "响应为空或超出长度限制";
+    case "invalid_json":
+      return "返回内容不是合法 JSON";
+    case "ambiguous_json":
+      return "返回了多个 JSON 对象";
+    case "invalid_fields":
+      return "字段缺失、额外字段或类型不符";
+    case "invalid_enums":
+      return "裁定枚举值无效";
+    case "invalid_signal_references":
+      return "线索引用不符合输入";
+    case "inconsistent_decision":
+      return "裁定、原因码或核验建议不一致";
+    case "insufficient_direct_evidence":
+      return "缺少支持裁定的直接证据";
+    case "unclassified_output":
+      return "未归类的输出校验错误";
+    default:
+      return "具体原因未记录";
   }
 }
 

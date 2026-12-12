@@ -1734,6 +1734,48 @@ func TestTargetHoneypotLLMProbeFailureAndTLSMetadataCannotProduceFinalVerdict(t 
 	}
 }
 
+func TestTargetHoneypotLLMOutputFailureReasonCodes(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		SignalIDs: []string{"target_honeypot:service_observation"}, HTTPExchangeAvailable: true,
+	}
+	summaryWithoutDirectEvidence := targetHoneypotLLMSummary{
+		SignalIDs: []string{"target_honeypot:service_observation"},
+	}
+	valid := `{"assessment":"suspected","confidence":"medium","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"suspicious_behavior","adversarial_analysis":"直接响应存在可疑行为。正常部署差异无法解释该特征。结论为疑似，建议独立复核。"}`
+	changed := func(from, to string) string { return strings.Replace(valid, from, to, 1) }
+	inconclusiveHigh := strings.Replace(strings.Replace(strings.Replace(valid,
+		`"assessment":"suspected"`, `"assessment":"inconclusive"`, 1),
+		`"confidence":"medium"`, `"confidence":"high"`, 1),
+		`"reason_code":"suspicious_behavior"`, `"reason_code":"evidence_inconclusive"`, 1)
+	cases := []struct {
+		name    string
+		text    string
+		summary targetHoneypotLLMSummary
+		want    string
+	}{
+		{name: "invalid JSON", text: "not-json", summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidJSON},
+		{name: "ambiguous JSON", text: valid + "\n" + changed("建议独立复核", "需要跨服务对照"), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonAmbiguousJSON},
+		{name: "invalid fields", text: changed(`,"counter_signal_ids":[]`, ""), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidFields},
+		{name: "invalid enum", text: changed(`"assessment":"suspected"`, `"assessment":"unknown"`), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidEnums},
+		{name: "invalid signal reference", text: changed("target_honeypot:service_observation", "target_honeypot:unknown"), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences},
+		{name: "inconsistent decision", text: changed(`"recommended_verification":"independent_request"`, `"recommended_verification":"none"`), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInconsistentDecision},
+		{name: "insufficient direct evidence", text: valid, summary: summaryWithoutDirectEvidence, want: db.TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence},
+		{name: "high confidence inconclusive verdict", text: inconclusiveHigh, summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence},
+		{name: "oversized response", text: strings.Repeat("x", 16<<10+1), summary: summary, want: db.TaskTargetHoneypotLLMFailureReasonEmptyOrOversized},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseTargetHoneypotLLMOutput(tc.text, tc.summary)
+			if err == nil {
+				t.Fatal("invalid assessment output was accepted")
+			}
+			if got := targetHoneypotLLMOutputFailureReason(err); got != tc.want {
+				t.Fatalf("failure reason=%q want=%q err=%v", got, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 	summary := targetHoneypotLLMSummary{
 		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},

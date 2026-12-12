@@ -18,6 +18,18 @@ const (
 	TaskTargetHoneypotLLMAssessmentFailed    = "failed"
 )
 
+const (
+	TaskTargetHoneypotLLMFailureReasonEmptyOrOversized           = "empty_or_oversized"
+	TaskTargetHoneypotLLMFailureReasonInvalidJSON                = "invalid_json"
+	TaskTargetHoneypotLLMFailureReasonAmbiguousJSON              = "ambiguous_json"
+	TaskTargetHoneypotLLMFailureReasonInvalidFields              = "invalid_fields"
+	TaskTargetHoneypotLLMFailureReasonInvalidEnums               = "invalid_enums"
+	TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences    = "invalid_signal_references"
+	TaskTargetHoneypotLLMFailureReasonInconsistentDecision       = "inconsistent_decision"
+	TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence = "insufficient_direct_evidence"
+	TaskTargetHoneypotLLMFailureReasonUnclassifiedOutput         = "unclassified_output"
+)
+
 // TaskTargetHoneypotLLMAssessment exposes the bounded result while keeping the
 // original model input in a separate task-scoped database column.
 type TaskTargetHoneypotLLMAssessment struct {
@@ -38,6 +50,7 @@ type TaskTargetHoneypotLLMAssessment struct {
 	State                   string    `json:"state"`
 	LatencyMS               int       `json:"latency_ms,omitempty"`
 	FailureClass            string    `json:"failure_class,omitempty"`
+	FailureReasonCode       string    `json:"failure_reason_code,omitempty"`
 	CreatedAt               time.Time `json:"created_at"`
 	UpdatedAt               time.Time `json:"updated_at"`
 }
@@ -93,6 +106,7 @@ const taskTargetHoneypotLLMAssessmentCols = `id, risk_id, task_id,
 COALESCE(assessment,''), COALESCE(confidence,''), supporting_signal_ids, counter_signal_ids,
 	COALESCE(recommended_verification,''), COALESCE(reason_code,''), COALESCE(adversarial_analysis,''), summary_hash, rule_version,
 prompt_version, COALESCE(model_id,''), state, COALESCE(latency_ms,0), COALESCE(failure_class,''),
+COALESCE(failure_reason_code,''),
 created_at, updated_at`
 
 func scanTaskTargetHoneypotLLMAssessment(row interface{ Scan(...any) error }) (*TaskTargetHoneypotLLMAssessment, error) {
@@ -103,7 +117,8 @@ func scanTaskTargetHoneypotLLMAssessment(row interface{ Scan(...any) error }) (*
 		&assessment.Assessment, &assessment.Confidence, &supporting, &counter,
 		&assessment.RecommendedVerification, &assessment.ReasonCode, &assessment.AdversarialAnalysis, &assessment.SummaryHash,
 		&assessment.RuleVersion, &assessment.PromptVersion, &assessment.ModelID, &assessment.State,
-		&assessment.LatencyMS, &assessment.FailureClass, &assessment.CreatedAt, &assessment.UpdatedAt,
+		&assessment.LatencyMS, &assessment.FailureClass, &assessment.FailureReasonCode,
+		&assessment.CreatedAt, &assessment.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -445,7 +460,12 @@ func applyTaskTargetHoneypotLLMVerdictTx(tx *sql.Tx, taskID, riskID, assessmentI
 }
 
 func (d *DB) FailTaskTargetHoneypotLLMAssessment(id int64, failureClass string, latencyMS int) error {
+	return d.FailTaskTargetHoneypotLLMAssessmentWithReason(id, failureClass, "", latencyMS)
+}
+
+func (d *DB) FailTaskTargetHoneypotLLMAssessmentWithReason(id int64, failureClass, failureReasonCode string, latencyMS int) error {
 	failureClass = strings.TrimSpace(failureClass)
+	failureReasonCode = strings.TrimSpace(failureReasonCode)
 	if id <= 0 || latencyMS < 0 || latencyMS > 120000 {
 		return fmt.Errorf("%w: invalid LLM assessment failure", ErrTaskTargetHoneypotInvalid)
 	}
@@ -454,9 +474,21 @@ func (d *DB) FailTaskTargetHoneypotLLMAssessment(id int64, failureClass string, 
 	default:
 		return fmt.Errorf("%w: invalid LLM assessment failure class", ErrTaskTargetHoneypotInvalid)
 	}
+	switch failureReasonCode {
+	case "", TaskTargetHoneypotLLMFailureReasonEmptyOrOversized,
+		TaskTargetHoneypotLLMFailureReasonInvalidJSON, TaskTargetHoneypotLLMFailureReasonAmbiguousJSON,
+		TaskTargetHoneypotLLMFailureReasonInvalidFields, TaskTargetHoneypotLLMFailureReasonInvalidEnums,
+		TaskTargetHoneypotLLMFailureReasonInvalidSignalReferences, TaskTargetHoneypotLLMFailureReasonInconsistentDecision,
+		TaskTargetHoneypotLLMFailureReasonInsufficientDirectEvidence, TaskTargetHoneypotLLMFailureReasonUnclassifiedOutput:
+	default:
+		return fmt.Errorf("%w: invalid LLM assessment failure reason", ErrTaskTargetHoneypotInvalid)
+	}
+	if failureReasonCode != "" && failureClass != "invalid_output" {
+		return fmt.Errorf("%w: failure reason requires invalid output class", ErrTaskTargetHoneypotInvalid)
+	}
 	_, err := d.Exec(`UPDATE task_target_honeypot_llm_assessments
-		SET state='failed', failure_class=$2, latency_ms=$3
-		WHERE id=$1 AND state='shadow'`, id, failureClass, latencyMS)
+		SET state='failed', failure_class=$2, failure_reason_code=$3, latency_ms=$4
+		WHERE id=$1 AND state='shadow'`, id, failureClass, failureReasonCode, latencyMS)
 	return err
 }
 
