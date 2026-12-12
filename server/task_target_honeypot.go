@@ -73,6 +73,10 @@ func (s *Server) targetHoneypotSignalReporterWithSource(task *Task, source strin
 			}
 			if created {
 				task.Notify()
+				featureSignal := targetHoneypotFeatureSignalForRisk(signal, candidate)
+				if err := s.persistTargetHoneypotFeatureSnapshot(taskID, candidate.ID, source, featureSignal, nil); err != nil {
+					log.Printf("[target-honeypot-features] task %d risk %d 保存特征快照失败: %v", taskID, candidate.ID, err)
+				}
 			}
 			return agent.TargetHoneypotReportResult{RiskID: candidate.ID, Status: candidate.Status}, nil
 		}
@@ -636,6 +640,7 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 	if !preserveHighConfidence && confidence == "high" {
 		confidence = "medium"
 	}
+	signal.Confidence = confidence
 	input := db.TaskTargetHoneypotInput{
 		TaskID: taskID, AssetID: signal.AssetID, IntentID: signal.IntentID,
 		Port: signal.Port, Scheme: signal.Scheme, ApplicationProtocol: signal.ApplicationProtocol,
@@ -646,7 +651,12 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 		if err != nil {
 			return agent.TargetHoneypotReportResult{}, err
 		}
-		return targetHoneypotReportResult(result), nil
+		report := targetHoneypotReportResult(result)
+		featureSignal := targetHoneypotFeatureSignalForRisk(signal, result.Risk)
+		if err := s.persistTargetHoneypotFeatureSnapshot(taskID, report.RiskID, source, featureSignal, evidence); err != nil {
+			log.Printf("[target-honeypot-features] task %d risk %d 保存特征快照失败: %v", taskID, report.RiskID, err)
+		}
+		return report, nil
 	}
 	decision, recordErr := s.m.pg.RecordTaskTargetHoneypotWithDecision(input)
 	if recordErr != nil {
@@ -654,6 +664,10 @@ func (s *Server) recordTargetHoneypotSignal(task *Task, taskID int64, source str
 	}
 	if decision.Changed {
 		task.Notify()
+	}
+	featureSignal := targetHoneypotFeatureSignalForRisk(signal, decision.Risk)
+	if err := s.persistTargetHoneypotFeatureSnapshot(taskID, decision.Risk.ID, source, featureSignal, evidence); err != nil {
+		log.Printf("[target-honeypot-features] task %d risk %d 保存特征快照失败: %v", taskID, decision.Risk.ID, err)
 	}
 	// Planner signals are hypotheses, so they cannot independently trigger the model review.
 	if source != "planner" {

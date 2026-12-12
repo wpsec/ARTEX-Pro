@@ -1,0 +1,119 @@
+package db
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNormalizeTaskTargetHoneypotFeatureSnapshotInput(t *testing.T) {
+	t.Parallel()
+	base := TaskTargetHoneypotFeatureSnapshotInput{
+		TaskID: 1, RiskID: 2, IntentID: 3, FeatureVersion: " v1 ",
+		Features: []byte(`{"z":{"y":2,"x":1},"a":1}`),
+	}
+	first, firstHash, err := normalizeTaskTargetHoneypotFeatureSnapshotInput(base)
+	if err != nil {
+		t.Fatalf("normalize valid snapshot: %v", err)
+	}
+	base.Features = []byte(`{"a":1,"z":{"x":1,"y":2}}`)
+	second, secondHash, err := normalizeTaskTargetHoneypotFeatureSnapshotInput(base)
+	if err != nil {
+		t.Fatalf("normalize reordered snapshot: %v", err)
+	}
+	if firstHash != secondHash || string(first.Features) != string(second.Features) || first.FeatureVersion != "v1" {
+		t.Fatalf("snapshot canonicalization differs: first=%s/%s second=%s/%s", first.Features, firstHash, second.Features, secondHash)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(first.Features, &decoded); err != nil || decoded["z"] == nil {
+		t.Fatalf("canonical snapshot is not a JSON object: %s, err=%v", first.Features, err)
+	}
+
+	invalid := []TaskTargetHoneypotFeatureSnapshotInput{
+		{TaskID: 0, RiskID: 2, IntentID: 3, FeatureVersion: "v1", Features: []byte(`{}`)},
+		{TaskID: 1, RiskID: 0, IntentID: 3, FeatureVersion: "v1", Features: []byte(`{}`)},
+		{TaskID: 1, RiskID: 2, IntentID: 0, FeatureVersion: "v1", Features: []byte(`{}`)},
+		{TaskID: 1, RiskID: 2, IntentID: 3, FeatureVersion: "V1", Features: []byte(`{}`)},
+		{TaskID: 1, RiskID: 2, IntentID: 3, FeatureVersion: "v1", Features: []byte(`[]`)},
+		{TaskID: 1, RiskID: 2, IntentID: 3, FeatureVersion: "v1", Features: []byte(`{"x":1} {"y":2}`)},
+		{TaskID: 1, RiskID: 2, IntentID: 3, FeatureVersion: "v1", Features: []byte(strings.Repeat("x", maxTaskTargetHoneypotFeatureSnapshotBytes+1))},
+	}
+	for _, input := range invalid {
+		if _, _, err := normalizeTaskTargetHoneypotFeatureSnapshotInput(input); !errors.Is(err, ErrTaskTargetHoneypotInvalid) {
+			t.Fatalf("invalid feature snapshot accepted or misclassified: %+v, err=%v", input, err)
+		}
+	}
+}
+
+func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("蜜罐特征快照测试", "检查快照边界", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("honeypot-features-%d.example.test", time.Now().UnixNano())
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: task.ID, AssetID: assetID, IntentID: 72391, Port: 8443, Scheme: "https",
+		Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := TaskTargetHoneypotFeatureSnapshotInput{
+		TaskID: task.ID, RiskID: risk.ID, IntentID: 72391, FeatureVersion: "v1", Features: []byte(`{"status":200}`),
+	}
+	created, err := d.CreateTaskTargetHoneypotFeatureSnapshot(input)
+	if err != nil || !created {
+		t.Fatalf("create snapshot created=%t, err=%v", created, err)
+	}
+	created, err = d.CreateTaskTargetHoneypotFeatureSnapshot(input)
+	if err != nil || created {
+		t.Fatalf("duplicate snapshot created=%t, err=%v", created, err)
+	}
+	wrongIntent := input
+	wrongIntent.IntentID++
+	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(wrongIntent); !errors.Is(err, ErrTaskTargetHoneypotNotFound) {
+		t.Fatalf("mismatched intent was not rejected: %v", err)
+	}
+	wrongTask := input
+	wrongTask.TaskID++
+	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(wrongTask); !errors.Is(err, ErrTaskTargetHoneypotNotFound) {
+		t.Fatalf("mismatched task was not rejected: %v", err)
+	}
+
+	for index := 0; index < maxTaskTargetHoneypotFeatureSnapshotsRisk; index++ {
+		features := []byte(fmt.Sprintf(`{"observation":%d}`, index))
+		if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
+			TaskID: task.ID, RiskID: risk.ID, IntentID: 72391, FeatureVersion: "v1", Features: features,
+		}); err != nil {
+			t.Fatalf("add bounded snapshot %d: %v", index, err)
+		}
+	}
+	var count int
+	if err := d.QueryRow(`SELECT count(*) FROM task_target_honeypot_feature_snapshots WHERE risk_id=$1`, risk.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != maxTaskTargetHoneypotFeatureSnapshotsRisk {
+		t.Fatalf("snapshot count=%d, want cap %d", count, maxTaskTargetHoneypotFeatureSnapshotsRisk)
+	}
+}

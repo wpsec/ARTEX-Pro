@@ -1742,6 +1742,24 @@ DROP TRIGGER IF EXISTS trg_task_target_honeypot_llm_assessments_upd ON task_targ
 CREATE TRIGGER trg_task_target_honeypot_llm_assessments_upd BEFORE UPDATE ON task_target_honeypot_llm_assessments
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+-- 蜜罐复用特征仅保存归一化结构与指纹，供后续离线聚类和评估使用；
+-- 不重复保存目标 URL/IP、原始请求/响应正文或凭据，也不参与在线分类与拦截。
+CREATE TABLE IF NOT EXISTS task_target_honeypot_feature_snapshots (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    risk_id         BIGINT NOT NULL REFERENCES task_target_honeypots(id) ON DELETE CASCADE,
+    intent_id       BIGINT NOT NULL CHECK (intent_id > 0),
+    feature_version TEXT NOT NULL CHECK (feature_version ~ '^[a-z0-9._-]{1,32}$'),
+    snapshot_hash   TEXT NOT NULL CHECK (snapshot_hash ~ '^[0-9a-f]{64}$'),
+    features        JSONB NOT NULL CHECK (jsonb_typeof(features)='object' AND octet_length(features::text) <= 49152),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(risk_id, intent_id, feature_version, snapshot_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_feature_snapshots_task
+    ON task_target_honeypot_feature_snapshots(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_target_honeypot_feature_snapshots_risk
+    ON task_target_honeypot_feature_snapshots(risk_id, created_at DESC);
+
 -- =====================================================================
 -- M. 漏洞 IM 推送
 --
