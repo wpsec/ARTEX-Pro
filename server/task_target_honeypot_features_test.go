@@ -65,11 +65,11 @@ func TestTargetHoneypotFeatureSnapshotKeepsReusableFeaturesWithoutRawEvidence(t 
 	if !bytes.Equal(first, second) {
 		t.Fatalf("feature snapshot is not deterministic:\nfirst:  %s\nsecond: %s", first, second)
 	}
-	var snapshot targetHoneypotFeatureSnapshotV1
+	var snapshot targetHoneypotFeatureVector
 	if err := json.Unmarshal(first, &snapshot); err != nil {
 		t.Fatalf("decode feature snapshot: %v", err)
 	}
-	if snapshot.SchemaVersion != 1 || snapshot.Source != "worker" || snapshot.Signal != "inconsistent_service" || snapshot.Confidence != "medium" {
+	if snapshot.SchemaVersion != targetHoneypotFeatureSchemaVersion || snapshot.Source != "worker" || snapshot.Signal != "inconsistent_service" || snapshot.Confidence != "medium" {
 		t.Fatalf("unexpected fixed labels: %+v", snapshot)
 	}
 	if snapshot.Endpoint.Port != 8443 || snapshot.Endpoint.Scheme != "https" || snapshot.Endpoint.ApplicationProtocol != "" {
@@ -118,7 +118,7 @@ func TestTargetHoneypotFeatureSnapshotAcceptsBoundedUnlistedProtocol(t *testing.
 	if err != nil {
 		t.Fatalf("create feature snapshot for an unlisted protocol: %v", err)
 	}
-	var snapshot targetHoneypotFeatureSnapshotV1
+	var snapshot targetHoneypotFeatureVector
 	if err := json.Unmarshal(encoded, &snapshot); err != nil {
 		t.Fatalf("decode feature snapshot: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestTargetHoneypotFeatureSnapshotAcceptsBoundedUnlistedProtocol(t *testing.
 	if strings.Contains(string(encoded), "secret") || strings.Contains(string(encoded), "host") {
 		t.Fatalf("unsafe protocol metadata was persisted: %s", encoded)
 	}
-	snapshot = targetHoneypotFeatureSnapshotV1{}
+	snapshot = targetHoneypotFeatureVector{}
 	if err := json.Unmarshal(encoded, &snapshot); err != nil {
 		t.Fatalf("decode sanitized feature snapshot: %v", err)
 	}
@@ -154,6 +154,97 @@ func TestTargetHoneypotFeatureHeaderNamesAreSortedAndBounded(t *testing.T) {
 	if got := targetHoneypotFeatureProtocolToken("TLS 1.3", 32); got != "TLS_1.3" {
 		t.Fatalf("TLS version token=%q", got)
 	}
+}
+
+func TestTargetHoneypotFeatureBodyStructureMatchesDynamicJSONAndHTML(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name        string
+		contentType string
+		first       string
+		second      string
+	}{
+		{
+			name:        "json values",
+			contentType: "application/json",
+			first:       `{"session":"abc123","user":{"id":101,"name":"alice"},"state":"running"}`,
+			second:      `{"session":"xyz789","user":{"id":902,"name":"bob"},"state":"done"}`,
+		},
+		{
+			name:        "html text and attributes",
+			contentType: "text/html",
+			first:       `<html><head><title>alpha</title></head><body><form action="/a"><input name="user" value="alice"><button>enter</button></form></body></html>`,
+			second:      `<html><head><title>beta</title></head><body><form action="/b"><input name="user" value="bob"><button>continue</button></form></body></html>`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			first := targetHoneypotFeatureHTTPBodyForTest(t, test.contentType, test.first)
+			second := targetHoneypotFeatureHTTPBodyForTest(t, test.contentType, test.second)
+			firstHash := first.HTTP.ResponseBodyStructureSHA256
+			secondHash := second.HTTP.ResponseBodyStructureSHA256
+			if firstHash == "" || firstHash != secondHash {
+				t.Fatalf("dynamic values changed structural signature: first=%q second=%q", firstHash, secondHash)
+			}
+			if first.HTTP.ResponseBodySHA256 == second.HTTP.ResponseBodySHA256 {
+				t.Fatal("exact body fingerprints unexpectedly matched for different bodies")
+			}
+			kinds, score := targetHoneypotFeatureSnapshotSimilarity(*first, *second)
+			if score < 3 || !containsTestString(kinds, "http.response_body_structure_match") {
+				t.Fatalf("dynamic body structure was not reusable: kinds=%v score=%d", kinds, score)
+			}
+			encoded, err := json.Marshal(first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), test.first) || strings.Contains(string(encoded), "alice") || strings.Contains(string(encoded), "abc123") {
+				t.Fatalf("feature snapshot retained raw response values: %s", encoded)
+			}
+		})
+	}
+}
+
+func TestTargetHoneypotFeatureBodyStructureSeparatesJSONShapes(t *testing.T) {
+	t.Parallel()
+	first := targetHoneypotFeatureHTTPBodyForTest(t, "application/json", `{"session":"abc123","user":{"id":101,"name":"alice"}}`)
+	second := targetHoneypotFeatureHTTPBodyForTest(t, "application/json", `{"session":"xyz789","users":[{"id":902,"name":"bob"}]}`)
+	if first.HTTP.ResponseBodyStructureSHA256 == "" || second.HTTP.ResponseBodyStructureSHA256 == "" {
+		t.Fatal("JSON structure signature was not generated")
+	}
+	if first.HTTP.ResponseBodyStructureSHA256 == second.HTTP.ResponseBodyStructureSHA256 {
+		t.Fatal("different JSON key and nesting shapes received the same signature")
+	}
+}
+
+func TestTargetHoneypotReviewedFeatureRequiresReusableAnchor(t *testing.T) {
+	t.Parallel()
+	if targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_header_shape_similar", "http.content_type_match"}) {
+		t.Fatal("generic header and content-type overlap alone qualified a reviewed sample")
+	}
+	if !targetHoneypotReviewedFeatureHasAnchor([]string{"http.response_body_structure_match"}) {
+		t.Fatal("dynamic body structure did not qualify as a reusable feature anchor")
+	}
+}
+
+func targetHoneypotFeatureHTTPBodyForTest(t *testing.T, contentType, body string) *targetHoneypotFeatureVector {
+	t.Helper()
+	port := 8080
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, Port: &port, Scheme: "http",
+		Signal: "service_observation", Confidence: "low",
+	}
+	summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+		TargetURL: "http://target.example.test/", RequestMethod: "GET", ResponseStatus: 200,
+		ResponseHeaders: map[string][]string{"Content-Type": {contentType}}, ResponseBody: []byte(body),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := targetHoneypotFeatureSnapshotFromSummary(summary)
+	if snapshot == nil || snapshot.HTTP == nil {
+		t.Fatal("response did not produce HTTP feature snapshot")
+	}
+	return snapshot
 }
 
 func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
@@ -182,7 +273,7 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	baseSnapshot.Source = "planner"
 	baseSnapshot.Signal = "inconsistent_service"
 	baseSnapshot.Confidence = "high"
-	firstPortSnapshot, err := json.Marshal([]targetHoneypotFeatureSnapshotV1{*baseSnapshot})
+	firstPortSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +283,7 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	}
 
 	baseSnapshot.Endpoint.Port = port
-	secondPortSnapshot, err := json.Marshal([]targetHoneypotFeatureSnapshotV1{*baseSnapshot})
+	secondPortSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,13 +292,39 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 		t.Fatalf("port changed feature similarity: different-port=%v/%d same-port=%v/%d", kinds, score, kindsSamePort, scoreSamePort)
 	}
 
-	baseSnapshot.SchemaVersion = 2
-	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureSnapshotV1{*baseSnapshot})
+	baseSnapshot.SchemaVersion = 1
+	legacySnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, legacySnapshot); score != scoreSamePort || !reflect.DeepEqual(kinds, kindsSamePort) {
+		t.Fatalf("legacy v1 snapshot was not reused: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 3
+	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if kinds, score := targetHoneypotReviewedFeatureMatches(current, unsupportedSnapshot); score != 0 || len(kinds) != 0 {
 		t.Fatalf("unsupported feature version was used: kinds=%v score=%d", kinds, score)
+	}
+
+	risk.ApplicationProtocol = "redis"
+	protocolSummary, err := targetHoneypotLLMSummaryForRisk(risk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocolOnly := targetHoneypotFeatureVector{
+		SchemaVersion: targetHoneypotFeatureSchemaVersion,
+		Endpoint:      targetHoneypotFeatureEndpoint{Scheme: "http", ApplicationProtocol: "redis"},
+	}
+	protocolOnlyJSON, err := json.Marshal([]targetHoneypotFeatureVector{protocolOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(protocolSummary, protocolOnlyJSON); score != 0 || len(kinds) != 0 {
+		t.Fatalf("protocol-only example was treated as learned similarity: kinds=%v score=%d", kinds, score)
 	}
 }
 

@@ -1,21 +1,26 @@
 package server
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"mime"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 
+	htmlparser "golang.org/x/net/html"
+
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 )
 
 const (
-	targetHoneypotFeatureVersion       = "v1"
+	targetHoneypotFeatureVersion       = "v2"
+	targetHoneypotFeatureSchemaVersion = 2
 	targetHoneypotFeatureHashByteLimit = 64 << 10
 	targetHoneypotFeatureHeaderLimit   = 64
 	targetHoneypotFeatureListLimit     = 64
@@ -24,7 +29,7 @@ const (
 	targetHoneypotReviewedFeatureBytes = 256 << 10
 )
 
-type targetHoneypotFeatureSnapshotV1 struct {
+type targetHoneypotFeatureVector struct {
 	SchemaVersion int                                 `json:"schema_version"`
 	Source        string                              `json:"source"`
 	Signal        string                              `json:"signal"`
@@ -42,26 +47,27 @@ type targetHoneypotFeatureEndpoint struct {
 }
 
 type targetHoneypotHTTPFeatureSnapshot struct {
-	Attempted                  bool     `json:"attempted"`
-	Failed                     bool     `json:"failed"`
-	Method                     string   `json:"method,omitempty"`
-	PathSegmentCount           int      `json:"path_segment_count"`
-	PathSegmentShapes          []string `json:"path_segment_shapes,omitempty"`
-	PathHasTrailingSlash       bool     `json:"path_has_trailing_slash"`
-	QueryPresent               bool     `json:"query_present"`
-	QueryKeyCount              int      `json:"query_key_count"`
-	RequestBodyBytes           int      `json:"request_body_bytes"`
-	RequestHeaderNames         []string `json:"request_header_names,omitempty"`
-	ResponseStatus             int      `json:"response_status,omitempty"`
-	ResponseHeaderNames        []string `json:"response_header_names,omitempty"`
-	ResponseContentType        string   `json:"response_content_type,omitempty"`
-	ResponseLocationPresent    bool     `json:"response_location_present"`
-	ResponseBodyBytes          int      `json:"response_body_bytes"`
-	ResponseBodySHA256         string   `json:"response_body_sha256,omitempty"`
-	ResponseBodyHashIsComplete bool     `json:"response_body_hash_is_complete"`
-	ServerHeaderSHA256         string   `json:"server_header_sha256,omitempty"`
-	PoweredByHeaderSHA256      string   `json:"powered_by_header_sha256,omitempty"`
-	AuthChallengeSchemes       []string `json:"auth_challenge_schemes,omitempty"`
+	Attempted                   bool     `json:"attempted"`
+	Failed                      bool     `json:"failed"`
+	Method                      string   `json:"method,omitempty"`
+	PathSegmentCount            int      `json:"path_segment_count"`
+	PathSegmentShapes           []string `json:"path_segment_shapes,omitempty"`
+	PathHasTrailingSlash        bool     `json:"path_has_trailing_slash"`
+	QueryPresent                bool     `json:"query_present"`
+	QueryKeyCount               int      `json:"query_key_count"`
+	RequestBodyBytes            int      `json:"request_body_bytes"`
+	RequestHeaderNames          []string `json:"request_header_names,omitempty"`
+	ResponseStatus              int      `json:"response_status,omitempty"`
+	ResponseHeaderNames         []string `json:"response_header_names,omitempty"`
+	ResponseContentType         string   `json:"response_content_type,omitempty"`
+	ResponseLocationPresent     bool     `json:"response_location_present"`
+	ResponseBodyBytes           int      `json:"response_body_bytes"`
+	ResponseBodySHA256          string   `json:"response_body_sha256,omitempty"`
+	ResponseBodyStructureSHA256 string   `json:"response_body_structure_sha256,omitempty"`
+	ResponseBodyHashIsComplete  bool     `json:"response_body_hash_is_complete"`
+	ServerHeaderSHA256          string   `json:"server_header_sha256,omitempty"`
+	PoweredByHeaderSHA256       string   `json:"powered_by_header_sha256,omitempty"`
+	AuthChallengeSchemes        []string `json:"auth_challenge_schemes,omitempty"`
 }
 
 type targetHoneypotTCPFeatureSnapshot struct {
@@ -112,8 +118,9 @@ func targetHoneypotReviewedFeatureMatches(summary targetHoneypotLLMSummary, snap
 		if len(raw) == 0 || len(raw) > targetHoneypotFeatureSnapshotBytes {
 			continue
 		}
-		var previous targetHoneypotFeatureSnapshotV1
-		if err := json.Unmarshal(raw, &previous); err != nil || previous.SchemaVersion != 1 {
+		var previous targetHoneypotFeatureVector
+		if err := json.Unmarshal(raw, &previous); err != nil ||
+			(previous.SchemaVersion != 1 && previous.SchemaVersion != targetHoneypotFeatureSchemaVersion) {
 			continue
 		}
 		kinds, score := targetHoneypotFeatureSnapshotSimilarity(*current, previous)
@@ -124,9 +131,9 @@ func targetHoneypotReviewedFeatureMatches(summary targetHoneypotLLMSummary, snap
 	return bestKinds, bestScore
 }
 
-func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) *targetHoneypotFeatureSnapshotV1 {
-	snapshot := &targetHoneypotFeatureSnapshotV1{
-		SchemaVersion: 1,
+func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) *targetHoneypotFeatureVector {
+	snapshot := &targetHoneypotFeatureVector{
+		SchemaVersion: targetHoneypotFeatureSchemaVersion,
 		Endpoint: targetHoneypotFeatureEndpoint{
 			Scheme: summary.TransportProtocol, ApplicationProtocol: summary.ApplicationProtocol,
 		},
@@ -151,7 +158,7 @@ func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) 
 	return snapshot
 }
 
-func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFeatureSnapshotV1) ([]string, int) {
+func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFeatureVector) ([]string, int) {
 	var kinds []string
 	score := 0
 	add := func(matches bool, kind string, weight int) {
@@ -160,10 +167,9 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 			score += weight
 		}
 	}
-	add(current.Endpoint.ApplicationProtocol != "" && current.Endpoint.ApplicationProtocol == previous.Endpoint.ApplicationProtocol, "endpoint.application_protocol_match", 1)
-	add(current.Endpoint.Scheme != "" && current.Endpoint.Scheme == previous.Endpoint.Scheme, "endpoint.transport_match", 1)
 	if left, right := current.HTTP, previous.HTTP; left != nil && right != nil {
 		add(left.ResponseBodyHashIsComplete && right.ResponseBodyHashIsComplete && targetHoneypotFeatureHashMatch(left.ResponseBodySHA256, right.ResponseBodySHA256), "http.response_body_fingerprint_match", 5)
+		add(targetHoneypotFeatureHashMatch(left.ResponseBodyStructureSHA256, right.ResponseBodyStructureSHA256), "http.response_body_structure_match", 3)
 		add(targetHoneypotFeatureStringListsOverlap(left.ResponseHeaderNames, right.ResponseHeaderNames), "http.response_header_shape_similar", 2)
 		add(left.ResponseContentType != "" && left.ResponseContentType == right.ResponseContentType, "http.content_type_match", 1)
 		add(left.ResponseStatus > 0 && left.ResponseStatus == right.ResponseStatus, "http.response_status_match", 1)
@@ -232,7 +238,7 @@ func targetHoneypotFeatureListOverlap(left, right []string, hashes bool) bool {
 func validTargetHoneypotFeatureMatchKind(value string) bool {
 	switch value {
 	case "endpoint.application_protocol_match", "endpoint.transport_match",
-		"http.response_body_fingerprint_match", "http.response_header_shape_similar", "http.content_type_match",
+		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_header_shape_similar", "http.content_type_match",
 		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
 		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
 		"tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
@@ -242,6 +248,19 @@ func validTargetHoneypotFeatureMatchKind(value string) bool {
 	default:
 		return false
 	}
+}
+
+func targetHoneypotReviewedFeatureHasAnchor(kinds []string) bool {
+	for _, kind := range kinds {
+		switch kind {
+		case "http.response_body_fingerprint_match", "http.response_body_structure_match",
+			"http.server_header_fingerprint_match", "http.powered_by_fingerprint_match",
+			"tcp.response_fingerprint_match", "tls.certificate_fingerprint_match",
+			"asset.favicon_match", "asset.technology_overlap":
+			return true
+		}
+	}
+	return false
 }
 
 func targetHoneypotFeatureSnapshot(source string, signal agent.TargetHoneypotSignal, evidence *targetHoneypotAssessmentEvidence) ([]byte, error) {
@@ -263,8 +282,8 @@ func targetHoneypotFeatureSnapshot(source string, signal agent.TargetHoneypotSig
 		return nil, db.ErrTaskTargetHoneypotInvalid
 	}
 
-	snapshot := targetHoneypotFeatureSnapshotV1{
-		SchemaVersion: 1,
+	snapshot := targetHoneypotFeatureVector{
+		SchemaVersion: targetHoneypotFeatureSchemaVersion,
 		Source:        source,
 		Signal:        signal.Signal,
 		Confidence:    signal.Confidence,
@@ -317,6 +336,9 @@ func targetHoneypotHTTPFeatures(evidence *targetHoneypotAssessmentEvidence) *tar
 	}
 	if len(evidence.ResponseBody) > 0 {
 		features.ResponseBodySHA256 = targetHoneypotFeatureBytesHash(evidence.ResponseBody)
+		if features.ResponseBodyHashIsComplete {
+			features.ResponseBodyStructureSHA256 = targetHoneypotFeatureBodyStructureHash(evidence.ResponseBody, features.ResponseContentType)
+		}
 	}
 	if targetURL, err := url.Parse(strings.TrimSpace(evidence.TargetURL)); err == nil {
 		path := targetURL.Path
@@ -333,6 +355,188 @@ func targetHoneypotHTTPFeatures(evidence *targetHoneypotAssessmentEvidence) *tar
 		features.QueryKeyCount = len(query)
 	}
 	return features
+}
+
+func targetHoneypotFeatureBodyStructureHash(body []byte, contentType string) string {
+	if len(body) == 0 || len(body) > targetHoneypotFeatureHashByteLimit {
+		return ""
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mediaType = ""
+	}
+	if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
+		return targetHoneypotFeatureJSONStructureHash(body)
+	}
+	if mediaType == "text/html" || mediaType == "application/xhtml+xml" {
+		return targetHoneypotFeatureHTMLStructureHash(body)
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		return targetHoneypotFeatureJSONStructureHash(body)
+	}
+	lowerPrefix := bytes.ToLower(trimmed[:min(len(trimmed), 32)])
+	if bytes.HasPrefix(lowerPrefix, []byte("<!doctype html")) || bytes.HasPrefix(lowerPrefix, []byte("<html")) ||
+		bytes.HasPrefix(lowerPrefix, []byte("<head")) || bytes.HasPrefix(lowerPrefix, []byte("<body")) {
+		return targetHoneypotFeatureHTMLStructureHash(body)
+	}
+	return ""
+}
+
+func targetHoneypotFeatureJSONStructureHash(body []byte) string {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil || decoder.Decode(new(any)) != io.EOF {
+		return ""
+	}
+	nodes, fields := 0, 0
+	shape, ok := targetHoneypotFeatureJSONValueShape(value, 0, &nodes, &fields)
+	if !ok || fields < 2 {
+		return ""
+	}
+	canonical, err := json.Marshal(shape)
+	if err != nil {
+		return ""
+	}
+	return targetHoneypotFeatureBytesHash(append([]byte("json\x00"), canonical...))
+}
+
+func targetHoneypotFeatureJSONValueShape(value any, depth int, nodes, fields *int) (any, bool) {
+	*nodes++
+	if depth > 8 || *nodes > 512 {
+		return nil, false
+	}
+	switch typed := value.(type) {
+	case map[string]any:
+		if len(typed) > 128 {
+			return nil, false
+		}
+		*fields += len(typed)
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		members := make(map[string]any, len(typed))
+		for _, key := range keys {
+			child, ok := targetHoneypotFeatureJSONValueShape(typed[key], depth+1, nodes, fields)
+			if !ok {
+				return nil, false
+			}
+			members[key] = child
+		}
+		return map[string]any{"object": members}, true
+	case []any:
+		if len(typed) > 128 {
+			return nil, false
+		}
+		unique := make(map[string]any, len(typed))
+		for _, item := range typed {
+			child, ok := targetHoneypotFeatureJSONValueShape(item, depth+1, nodes, fields)
+			if !ok {
+				return nil, false
+			}
+			encoded, err := json.Marshal(child)
+			if err != nil {
+				return nil, false
+			}
+			unique[string(encoded)] = child
+		}
+		keys := make([]string, 0, len(unique))
+		for key := range unique {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		items := make([]any, 0, len(keys))
+		for _, key := range keys {
+			items = append(items, unique[key])
+		}
+		return map[string]any{"array": items}, true
+	case nil:
+		return "null", true
+	case bool:
+		return "boolean", true
+	case json.Number:
+		return "number", true
+	case string:
+		return "string", true
+	default:
+		return nil, false
+	}
+}
+
+func targetHoneypotFeatureHTMLStructureHash(body []byte) string {
+	tokenizer := htmlparser.NewTokenizer(bytes.NewReader(body))
+	tagCounts := make(map[string]int)
+	attributeNames := make(map[string]struct{})
+	tokenCount := 0
+	for {
+		tokenType := tokenizer.Next()
+		if tokenType == htmlparser.ErrorToken {
+			if tokenizer.Err() != io.EOF {
+				return ""
+			}
+			break
+		}
+		if tokenType != htmlparser.StartTagToken && tokenType != htmlparser.SelfClosingTagToken && tokenType != htmlparser.EndTagToken {
+			continue
+		}
+		tagBytes, _ := tokenizer.TagName()
+		tagName := strings.ToLower(string(tagBytes))
+		if targetHoneypotFeatureSafeToken(tagName, 128) == "" {
+			continue
+		}
+		tagCounts[tagName]++
+		tokenCount++
+		if len(tagCounts) > 64 || tokenCount > 512 {
+			return ""
+		}
+		if tokenType == htmlparser.StartTagToken || tokenType == htmlparser.SelfClosingTagToken {
+			for {
+				key, _, more := tokenizer.TagAttr()
+				if len(key) > 0 {
+					name := strings.ToLower(string(key))
+					if targetHoneypotFeatureSafeToken(name, 128) != "" {
+						attributeNames[name] = struct{}{}
+						if len(attributeNames) > 64 {
+							return ""
+						}
+					}
+				}
+				if !more {
+					break
+				}
+			}
+		}
+	}
+	if len(tagCounts) < 3 || tokenCount < 5 {
+		return ""
+	}
+	tags := make([]string, 0, len(tagCounts))
+	for tag, count := range tagCounts {
+		bucket := "1"
+		if count >= 5 {
+			bucket = "5+"
+		} else if count >= 2 {
+			bucket = "2-4"
+		}
+		tags = append(tags, tag+":"+bucket)
+	}
+	sort.Strings(tags)
+	attributes := make([]string, 0, len(attributeNames))
+	for name := range attributeNames {
+		attributes = append(attributes, name)
+	}
+	sort.Strings(attributes)
+	canonical, err := json.Marshal(struct {
+		Tags       []string `json:"tags"`
+		Attributes []string `json:"attributes"`
+	}{Tags: tags, Attributes: attributes})
+	if err != nil {
+		return ""
+	}
+	return targetHoneypotFeatureBytesHash(append([]byte("html\x00"), canonical...))
 }
 
 func targetHoneypotTCPFeatures(evidence *targetHoneypotAssessmentEvidence) *targetHoneypotTCPFeatureSnapshot {
