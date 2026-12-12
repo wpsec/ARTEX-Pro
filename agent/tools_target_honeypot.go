@@ -345,11 +345,15 @@ const (
 	maxTargetHoneypotPathAttempts    = 2
 )
 
+var errTargetHoneypotProbeFailedObservation = errors.New("service probe returned a failed observation")
+
 func targetHoneypotProbeErrorClass(err error) string {
 	if err == nil {
 		return ""
 	}
 	switch {
+	case errors.Is(err, errTargetHoneypotProbeFailedObservation):
+		return db.TaskTargetHoneypotProbeErrorResponse
 	case errors.Is(err, context.DeadlineExceeded):
 		return db.TaskTargetHoneypotProbeErrorTimeout
 	case errors.Is(err, context.Canceled):
@@ -658,6 +662,11 @@ func (t *ToolSet) runTargetHoneypotServiceProbesWithCoverage(ctx context.Context
 		}(i)
 	}
 	wg.Wait()
+	for index := range jobs {
+		if jobs[index].err == nil && jobs[index].result != nil && jobs[index].result["observation_status"] == "failed" {
+			jobs[index].err = errTargetHoneypotProbeFailedObservation
+		}
+	}
 	completed, failed := 0, 0
 	results := make([]map[string]any, 0, len(jobs))
 	for _, job := range jobs {

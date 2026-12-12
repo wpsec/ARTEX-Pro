@@ -426,6 +426,29 @@ func TestRunTargetHoneypotServiceProbesReturnsProbeResults(t *testing.T) {
 	}
 }
 
+func TestRunTargetHoneypotServiceProbesTreatsFailedObservationAsFailure(t *testing.T) {
+	tools := NewToolSet(nil, "worker")
+	probeCalls := 0
+	tools.SetTargetHoneypotServiceProbe(func(_ context.Context, _ db.TaskTargetHoneypotProbeTarget) (map[string]any, error) {
+		probeCalls++
+		if probeCalls == 1 {
+			return map[string]any{"observation_status": "failed"}, nil
+		}
+		return map[string]any{"observation_status": "observed"}, nil
+	})
+	targets := []db.TaskTargetHoneypotProbeTarget{{RiskID: 7, AssetID: 9, Host: "192.0.2.4", Port: 8007, Scheme: "tcp"}}
+
+	results, completed, failed := tools.runTargetHoneypotServiceProbes(context.Background(), targets)
+	if completed != 0 || failed != 1 || len(results) != 1 || results[0]["error_class"] != db.TaskTargetHoneypotProbeErrorResponse {
+		t.Fatalf("failed observation=(%v, %d completed, %d failed), want one response failure", results, completed, failed)
+	}
+
+	results, completed, failed = tools.runTargetHoneypotServiceProbes(context.Background(), targets)
+	if completed != 1 || failed != 0 || len(results) != 1 || probeCalls != 2 {
+		t.Fatalf("retry after failed observation=(%v, %d completed, %d failed, %d calls), want one successful retry", results, completed, failed, probeCalls)
+	}
+}
+
 func TestHoneypotServiceToolReplaysPreflightResponseWithoutAnotherRequest(t *testing.T) {
 	tools := NewToolSet(nil, "worker")
 	tools.SetTaskID(12)
