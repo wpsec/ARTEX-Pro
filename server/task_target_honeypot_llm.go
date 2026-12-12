@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion                          = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v37"
+	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v38"
 	targetHoneypotLLMTimeout                              = 60 * time.Second
 	targetHoneypotLLMConcurrency                          = 3
 	targetHoneypotLLMMaxOutputTokens                      = 2048
@@ -124,6 +124,7 @@ type targetHoneypotPriorObservation struct {
 	HTTPStatus                int                           `json:"http_status,omitempty"`
 	ResponseHeaders           map[string][]string           `json:"response_headers,omitempty"`
 	ResponseHeaderNames       []string                      `json:"response_header_names,omitempty"`
+	SetCookieShapes           []string                      `json:"set_cookie_shapes,omitempty"`
 	ResponseHeaderValueHashes map[string][]string           `json:"response_header_value_hashes,omitempty"`
 	ResponseBody              string                        `json:"response_body,omitempty"`
 	ResponseBodyBase64        string                        `json:"response_body_base64,omitempty"`
@@ -154,6 +155,8 @@ type targetHoneypotRelatedEndpointBehavior struct {
 	ComparedHTTPExchangeCount      int `json:"compared_http_exchange_count"`
 	MatchingHTTPResponseShapeCount int `json:"matching_http_response_shape_count"`
 	MatchingHTTPBodyCount          int `json:"matching_http_body_count"`
+	ComparedSetCookieShapeCount    int `json:"compared_set_cookie_shape_count"`
+	MatchingSetCookieShapeCount    int `json:"matching_set_cookie_shape_count"`
 	ComparedTCPProbeCount          int `json:"compared_tcp_probe_count"`
 	MatchingTCPResponseCount       int `json:"matching_tcp_response_count"`
 	ComparedTLSCertificateCount    int `json:"compared_tls_certificate_count"`
@@ -378,7 +381,7 @@ const targetHoneypotLLMActivityEndpointSystem = `matched_endpoint 是控制面�
 
 const targetHoneypotLLMActivityMatchBasisSystem = `endpoint_match_basis=scheme_host_port 表示工具记录明确包含当前候选的协议、主机和端口；host_port 表示只明确包含主机和端口，记录没有写明协议，不能从这个字段单独推断 HTTP 与 HTTPS。若记录明确出现相同主机端口但使用另一协议，控制面不会将它关联到当前候选。`
 
-const targetHoneypotLLMRelatedEndpointBehaviorSystem = `related_endpoint_behavior 是控制面对同一任务、同一精确主机的历史端点观察所做的有界统计。HTTP 仅比较请求方法和路径兼容的交换；响应形状只比较状态码与响应头名称，响应正文仅在完整且无查询参数时比较精确摘要；TCP 响应只比较相同探测类型且双方均有完整响应摘要的探测；TLS 只比较有效证书指纹。它是跨端点辅助线索，不代表这些服务必然由同一实现提供，也不能单独确认蜜罐。共享反向代理、默认站点、负载均衡或证书复用都可能形成相似结果；结合当前端点直接证据判断，并说明这些替代解释是否有输入事实支持。`
+const targetHoneypotLLMRelatedEndpointBehaviorSystem = `related_endpoint_behavior 是控制面对同一任务、同一精确主机的历史端点观察所做的有界统计。HTTP 仅比较请求方法和路径兼容的交换；响应形状只比较状态码与响应头名称，响应正文仅在完整且无查询参数时比较精确摘要；Set-Cookie 形状只包含 Cookie 值的字符类别、长度区间和标准属性名称，不包含 Cookie 名称或值，仅在双方都有此类形状时比较。Cookie 形状重合是弱辅助相关性，不能单独确认蜜罐。TCP 响应只比较相同探测类型且双方均有完整响应摘要的探测；TLS 只比较有效证书指纹。跨端点相似不代表这些服务必然由同一实现提供，也不能单独确认蜜罐。共享反向代理、默认站点、负载均衡或证书复用都可能形成相似结果；结合当前端点直接证据判断，并说明这些替代解释是否有输入事实支持。`
 
 const targetHoneypotLLMAdversarialSystem = `裁定时必须做双向反证，不能把“出现特征”直接当成蜜罐：先列出最强的蜜罐解释，再认真尝试用正常服务解释同一现象。正常解释至少检查：资产指纹或服务名过期/误报、反向代理或负载均衡、Host/SNI/虚拟主机差异、认证与权限边界、维护或部分部署、版本差异、协议协商阶段、错误路由和默认站点。对服务与行为不一致，判断该差异是否能由这些正常机制具体解释；对服务不完整，区分真实的部分部署/受限接口与诱饵式假实现。TLS 证书字段仅是未验证的观测元数据；若 http_allow_invalid_tls_cert=true，HTTP 页面也是在未验证证书链的条件下读取，不能把证书是否可信作为蜜罐证据。仅当正常解释无法解释本次直接交换明确呈现的协议语义矛盾，或当前直接交换与符合证据分级的多路径历史行为共同呈现的跨请求矛盾、稳定模拟行为或明确诱捕动作时，才确认蜜罐。正常结论必须指出输入中哪种具体正常机制解释了可疑现象及其支持证据；若两边都说得通或关键条件未验证，使用 inconclusive。adversarial_analysis 必须用中文写 2 至 4 句，依次概括最强蜜罐证据、最强正常解释及其是否成立、当前结论为何胜出或还缺什么证据；只能引用输入中实际存在的事实，不得臆测。`
 
@@ -921,6 +924,8 @@ func validateTargetHoneypotLLMSummary(summary targetHoneypotLLMSummary) error {
 			behavior.ComparedHTTPExchangeCount < 0 || behavior.ComparedHTTPExchangeCount > len(summary.RelatedEndpointObservations) ||
 			behavior.MatchingHTTPResponseShapeCount < 0 || behavior.MatchingHTTPResponseShapeCount > behavior.ComparedHTTPExchangeCount ||
 			behavior.MatchingHTTPBodyCount < 0 || behavior.MatchingHTTPBodyCount > behavior.ComparedHTTPExchangeCount ||
+			behavior.ComparedSetCookieShapeCount < 0 || behavior.ComparedSetCookieShapeCount > behavior.ComparedHTTPExchangeCount ||
+			behavior.MatchingSetCookieShapeCount < 0 || behavior.MatchingSetCookieShapeCount > behavior.ComparedSetCookieShapeCount ||
 			behavior.ComparedTCPProbeCount < 0 || behavior.ComparedTCPProbeCount > len(summary.RelatedEndpointObservations) ||
 			behavior.MatchingTCPResponseCount < 0 || behavior.MatchingTCPResponseCount > behavior.ComparedTCPProbeCount ||
 			behavior.ComparedTLSCertificateCount < 0 || behavior.ComparedTLSCertificateCount > len(summary.RelatedEndpointObservations) ||

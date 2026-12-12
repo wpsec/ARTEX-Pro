@@ -301,7 +301,16 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 		t.Fatalf("legacy v1 snapshot was not reused: kinds=%v score=%d", kinds, score)
 	}
 
-	baseSnapshot.SchemaVersion = 3
+	baseSnapshot.SchemaVersion = 2
+	legacyV2Snapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, legacyV2Snapshot); score != scoreSamePort || !reflect.DeepEqual(kinds, kindsSamePort) {
+		t.Fatalf("legacy v2 snapshot was not reused: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.SchemaVersion = 4
 	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureVector{*baseSnapshot})
 	if err != nil {
 		t.Fatal(err)
@@ -325,6 +334,84 @@ func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
 	}
 	if kinds, score := targetHoneypotReviewedFeatureMatches(protocolSummary, protocolOnlyJSON); score != 0 || len(kinds) != 0 {
 		t.Fatalf("protocol-only example was treated as learned similarity: kinds=%v score=%d", kinds, score)
+	}
+}
+
+func TestTargetHoneypotSetCookieShapesOmitCookieValues(t *testing.T) {
+	t.Parallel()
+	firstValue := "abcdef0123456789abcdef0123456789"
+	secondValue := "0123456789abcdef0123456789abcdef"
+	first := targetHoneypotSetCookieShapes(map[string][]string{
+		"Set-Cookie": {"session=" + firstValue + "; Path=/private; HttpOnly; Secure; SameSite=Lax"},
+	})
+	second := targetHoneypotSetCookieShapes(map[string][]string{
+		"set-cookie": {"session=" + secondValue + "; Path=/different; Secure; SameSite=Strict; HttpOnly"},
+	})
+	if !reflect.DeepEqual(first, second) || len(first) != 1 {
+		t.Fatalf("randomized cookie values or attribute values changed the structural feature: first=%v second=%v", first, second)
+	}
+	if first[0] != "value=hex:32-63;attrs=httponly,path,samesite,secure;other_attributes=0" {
+		t.Fatalf("unexpected cookie shape: %q", first[0])
+	}
+	encoded, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal cookie shape: %v", err)
+	}
+	if strings.Contains(string(encoded), firstValue) || strings.Contains(string(encoded), secondValue) ||
+		strings.Contains(string(encoded), "/private") || strings.Contains(string(encoded), "/different") {
+		t.Fatalf("cookie values or attribute values leaked into the feature: %s", encoded)
+	}
+	if !validTargetHoneypotSetCookieShape(first[0]) ||
+		validTargetHoneypotSetCookieShape("value=hex:32-63;attrs=instruction;other_attributes=0") {
+		t.Fatal("cookie shape validation accepted an unsafe or malformed value")
+	}
+}
+
+func TestTargetHoneypotCookieShapeIsWeakAndNotAnAnchor(t *testing.T) {
+	t.Parallel()
+	makeSnapshot := func(cookie string) *targetHoneypotFeatureVector {
+		port := 18001
+		risk := &db.TaskTargetHoneypot{
+			ID: 1, TaskID: 2, Port: &port, Scheme: "http",
+			Signal: "service_observation", Confidence: "low",
+		}
+		summary, err := targetHoneypotLLMSummaryForRisk(risk, &targetHoneypotAssessmentEvidence{
+			TargetURL: "http://target.example.test/", RequestMethod: "GET", ResponseStatus: 200,
+			ResponseHeaders: map[string][]string{
+				"Set-Cookie":   {cookie},
+				"Content-Type": {"text/plain"},
+			},
+			ResponseBody: []byte("same body"),
+		})
+		if err != nil {
+			t.Fatalf("create cookie assessment summary: %v", err)
+		}
+		return targetHoneypotFeatureSnapshotFromSummary(summary)
+	}
+
+	first := makeSnapshot("sid=abcdef0123456789abcdef0123456789; HttpOnly; Secure")
+	second := makeSnapshot("sid=0123456789abcdef0123456789abcdef; Secure; HttpOnly")
+	if first == nil || second == nil || first.HTTP == nil || second.HTTP == nil ||
+		!reflect.DeepEqual(first.HTTP.SetCookieShapeSHA256, second.HTTP.SetCookieShapeSHA256) {
+		t.Fatal("randomized cookie values did not produce a reusable hashed shape")
+	}
+	encoded, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal reusable features: %v", err)
+	}
+	if strings.Contains(string(encoded), "abcdef0123456789abcdef0123456789") {
+		t.Fatalf("raw cookie value was persisted: %s", encoded)
+	}
+
+	onlyCookie := func(source targetHoneypotFeatureVector) targetHoneypotFeatureVector {
+		return targetHoneypotFeatureVector{HTTP: &targetHoneypotHTTPFeatureSnapshot{
+			SetCookieShapeSHA256: source.HTTP.SetCookieShapeSHA256,
+		}}
+	}
+	kinds, score := targetHoneypotFeatureSnapshotSimilarity(onlyCookie(*first), onlyCookie(*second))
+	if score != 1 || !containsTestString(kinds, "http.set_cookie_shape_match") ||
+		targetHoneypotReviewedFeatureHasAnchor(kinds) {
+		t.Fatalf("cookie shape must remain weak and non-anchor: kinds=%v score=%d", kinds, score)
 	}
 }
 

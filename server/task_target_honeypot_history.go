@@ -129,6 +129,7 @@ func targetHoneypotPriorObservationFromAssessment(id int64, createdAt time.Time,
 		observation.RequestPath = targetHoneypotPriorRequestPath(previous.TargetURL)
 		observation.TargetURLHash = targetHoneypotSHA256([]byte(previous.TargetURL))
 		observation.ResponseHeaderNames = targetHoneypotPriorHeaderNames(previous.ResponseHeaders)
+		observation.SetCookieShapes = targetHoneypotSetCookieShapes(previous.ResponseHeaders)
 		observation.ResponseHeaders, observation.ResponseHeaderValueHashes = targetHoneypotPriorHeaders(previous.ResponseHeaders)
 		body, err := targetHoneypotDecodeBody(previous.ResponseBody, previous.ResponseBodyBase64)
 		if err != nil {
@@ -171,6 +172,7 @@ func targetHoneypotPriorObservationFromAssessment(id int64, createdAt time.Time,
 		RequestMethod       string
 		HTTPStatus          int
 		ResponseHeaderNames []string
+		SetCookieShapes     []string
 		ResponseHeaders     map[string][]string
 		HeaderValueHashes   map[string][]string
 		ResponseBodySHA256  string
@@ -180,7 +182,7 @@ func targetHoneypotPriorObservationFromAssessment(id int64, createdAt time.Time,
 	}{
 		observation.TransportProtocol, observation.ApplicationProtocol,
 		observation.RequestPath, observation.RequestMethod,
-		observation.HTTPStatus, observation.ResponseHeaderNames, observation.ResponseHeaders,
+		observation.HTTPStatus, observation.ResponseHeaderNames, observation.SetCookieShapes, observation.ResponseHeaders,
 		observation.ResponseHeaderValueHashes, observation.ResponseBodySHA256,
 		observation.TCPProbeKind, observation.TCPResponseSHA256, observation.TLS,
 	}
@@ -318,6 +320,7 @@ func validateTargetHoneypotPriorObservation(observation targetHoneypotPriorObser
 		!validTargetHoneypotLLMApplicationProtocol(observation.ApplicationProtocol) ||
 		len(observation.SignalIDs) > 8 || len(observation.RequestPath) > 512 || len(observation.RequestMethod) > 16 ||
 		observation.HTTPStatus < 0 || observation.HTTPStatus > 999 || len(observation.ResponseHeaderNames) > 64 ||
+		len(observation.SetCookieShapes) > targetHoneypotSetCookieLimit ||
 		len(observation.ResponseHeaders) > 16 || len(observation.ResponseHeaderValueHashes) > 16 ||
 		len(observation.ResponseBody) > targetHoneypotLLMPriorBodyLimit ||
 		len(observation.ResponseBodyBase64) > base64.StdEncoding.EncodedLen(targetHoneypotLLMPriorBodyLimit) ||
@@ -333,6 +336,14 @@ func validateTargetHoneypotPriorObservation(observation targetHoneypotPriorObser
 	}
 	for _, signalID := range observation.SignalIDs {
 		if !validTargetHoneypotLLMSignalID(signalID) {
+			return errTargetHoneypotLLMInvalidOutput
+		}
+	}
+	if len(observation.SetCookieShapes) > 0 && observation.TransportProtocol != "http" && observation.TransportProtocol != "https" {
+		return errTargetHoneypotLLMInvalidOutput
+	}
+	for _, shape := range observation.SetCookieShapes {
+		if !validTargetHoneypotSetCookieShape(shape) {
 			return errTargetHoneypotLLMInvalidOutput
 		}
 	}

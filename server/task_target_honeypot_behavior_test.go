@@ -78,6 +78,45 @@ func TestTargetHoneypotRelatedEndpointBehaviorSkipsTruncatedHTTPBodyMatch(t *tes
 	}
 }
 
+func TestTargetHoneypotRelatedEndpointBehaviorComparesSetCookieShapes(t *testing.T) {
+	t.Parallel()
+	summary := targetHoneypotLLMSummary{
+		HTTPExchangeAvailable: true, TargetURL: "http://lab.invalid/health", RequestMethod: "GET",
+		ResponseStatus: 200,
+		ResponseHeaders: map[string][]string{
+			"Set-Cookie": {"sid=abcdef0123456789abcdef0123456789; HttpOnly; Secure"},
+		},
+	}
+	related := []targetHoneypotRelatedEndpointObservation{
+		{
+			RiskID: 1, Port: 8080, Scheme: "http",
+			Observation: targetHoneypotPriorObservation{
+				TransportProtocol: "http", RequestPath: "/health", RequestMethod: "GET", HTTPStatus: 200,
+				SetCookieShapes: targetHoneypotSetCookieShapes(map[string][]string{
+					"Set-Cookie": {"sid=0123456789abcdef0123456789abcdef; Secure; HttpOnly"},
+				}),
+			},
+		},
+		{
+			RiskID: 2, Port: 8081, Scheme: "http",
+			Observation: targetHoneypotPriorObservation{
+				TransportProtocol: "http", RequestPath: "/health", RequestMethod: "GET", HTTPStatus: 200,
+				SetCookieShapes: targetHoneypotSetCookieShapes(map[string][]string{
+					"Set-Cookie": {"sid=0123456789abcdef0123456789abcdef; SameSite=Lax"},
+				}),
+			},
+		},
+	}
+	behavior, err := targetHoneypotRelatedEndpointBehaviorForSummary(summary, related)
+	if err != nil {
+		t.Fatalf("compare related Set-Cookie shapes: %v", err)
+	}
+	if behavior == nil || behavior.ComparedHTTPExchangeCount != 2 ||
+		behavior.ComparedSetCookieShapeCount != 2 || behavior.MatchingSetCookieShapeCount != 1 {
+		t.Fatalf("unexpected Set-Cookie comparison: %+v", behavior)
+	}
+}
+
 func TestTargetHoneypotRelatedEndpointBehaviorComparesTCPAndTLS(t *testing.T) {
 	fingerprint := strings.Repeat("a", 64)
 	response := []byte("banner response")
@@ -134,6 +173,7 @@ func TestValidateTargetHoneypotLLMSummaryRejectsImpossibleRelatedBehaviorCounts(
 		}},
 		RelatedEndpointBehavior: &targetHoneypotRelatedEndpointBehavior{
 			ComparedHTTPExchangeCount: 1, MatchingHTTPResponseShapeCount: 2,
+			ComparedSetCookieShapeCount: 1, MatchingSetCookieShapeCount: 2,
 		},
 	}
 	if err := validateTargetHoneypotLLMSummary(summary); err == nil {

@@ -17,6 +17,7 @@ func targetHoneypotRelatedEndpointBehaviorForSummary(
 	currentMethod := strings.ToUpper(strings.TrimSpace(summary.RequestMethod))
 	currentPath := targetHoneypotPriorRequestPath(summary.TargetURL)
 	currentHeaderNames := targetHoneypotNormalizedHeaderNamesFromMap(summary.ResponseHeaders)
+	currentSetCookieShapes := targetHoneypotSetCookieShapes(summary.ResponseHeaders)
 	currentBodyHash := ""
 	// Historical query values are intentionally omitted, so query-bearing paths cannot be compared losslessly.
 	if summary.HTTPExchangeAvailable && currentMethod != "" && currentPath != "" &&
@@ -52,6 +53,12 @@ func targetHoneypotRelatedEndpointBehaviorForSummary(
 				validTargetHoneypotSHA256(observation.ResponseBodySHA256) &&
 				strings.EqualFold(currentBodyHash, observation.ResponseBodySHA256) {
 				behavior.MatchingHTTPBodyCount++
+			}
+			if len(currentSetCookieShapes) > 0 && len(observation.SetCookieShapes) > 0 {
+				behavior.ComparedSetCookieShapeCount++
+				if targetHoneypotStringSlicesOverlap(currentSetCookieShapes, observation.SetCookieShapes) {
+					behavior.MatchingSetCookieShapeCount++
+				}
 			}
 		}
 	}
@@ -99,6 +106,19 @@ func targetHoneypotRelatedEndpointBehaviorForSummary(
 		return nil, nil
 	}
 	return behavior, nil
+}
+
+func targetHoneypotStringSlicesOverlap(left, right []string) bool {
+	seen := make(map[string]struct{}, len(left))
+	for _, value := range left {
+		seen[value] = struct{}{}
+	}
+	for _, value := range right {
+		if _, exists := seen[value]; exists {
+			return true
+		}
+	}
+	return false
 }
 
 func targetHoneypotNormalizedHeaderNamesFromMap(headers map[string][]string) []string {

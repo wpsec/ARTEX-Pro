@@ -61,3 +61,11 @@ Docker 本地诊断包（未上传）采集时记录 `vmRunning=true`，同时 A
 - Desktop 启动流程仍有 `osascript` 等待 macOS 管理员授权“配置特权端口映射”。授权尚未完成，因此 Engine 和容器状态当前不可查询。
 - 本轮没有找到新的 VM 崩溃报告。这个启动授权等待解释了当前 Engine 未恢复，但不能据此解释截图中更早的 `Internal Virtualization error` 根因。
 - 本次没有重置 Docker、删除容器或修改数据卷，也没有启动 ARTEX 任务或扫描。恢复启动仍需完成本机 macOS 授权。
+
+## 19:13 本机日志追查
+
+- Docker Engine socket 仍不存在，`docker info` 无法连接；Docker Desktop 的日志显示 Engine 状态为 `stopped`。
+- 18:32:02，`com.docker.backend` 收到 `docker-desktop-cli` 发来的 `/app/quit`；随后 `linux/virtualization-framework` 进入停止流程并向 VM 发送 `/shutdown`。该请求等待 2 分钟后超时，backend 显式取消 `com.docker.virtualization` 进程，Engine 状态转为 `stopped`。
+- 现有日志能证明退出流程及 VM 关闭超时，未记录最初触发 `/app/quit` 的调用者动作；也没有找到对应时刻的 VM 内核 panic、宿主崩溃报告或底层虚拟化错误。因此不能认定是 ARTEX 容器或蜜罐扫描导致。
+- 18:39 的再次启动流程停在配置 `vmnetd`/Docker socket 的管理员授权；本机 `osascript` 仍等待系统授权，Docker API socket 尚未恢复。
+- 没有确认管理员授权、重置 Docker、删除容器或数据卷，也没有启动 ARTEX 任务或扫描。

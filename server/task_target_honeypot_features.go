@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	targetHoneypotFeatureVersion       = "v2"
-	targetHoneypotFeatureSchemaVersion = 2
+	targetHoneypotFeatureVersion       = "v3"
+	targetHoneypotFeatureSchemaVersion = 3
 	targetHoneypotFeatureHashByteLimit = 64 << 10
 	targetHoneypotFeatureHeaderLimit   = 64
 	targetHoneypotFeatureListLimit     = 64
+	targetHoneypotSetCookieLimit       = 8
+	targetHoneypotSetCookieValueLimit  = 4096
 	targetHoneypotFeatureSnapshotBytes = 32 << 10
 	targetHoneypotReviewedFeatureLimit = 8
 	targetHoneypotReviewedFeatureBytes = 256 << 10
@@ -59,6 +61,7 @@ type targetHoneypotHTTPFeatureSnapshot struct {
 	RequestHeaderNames          []string `json:"request_header_names,omitempty"`
 	ResponseStatus              int      `json:"response_status,omitempty"`
 	ResponseHeaderNames         []string `json:"response_header_names,omitempty"`
+	SetCookieShapeSHA256        []string `json:"set_cookie_shape_sha256,omitempty"`
 	ResponseContentType         string   `json:"response_content_type,omitempty"`
 	ResponseLocationPresent     bool     `json:"response_location_present"`
 	ResponseBodyBytes           int      `json:"response_body_bytes"`
@@ -120,7 +123,7 @@ func targetHoneypotReviewedFeatureMatches(summary targetHoneypotLLMSummary, snap
 		}
 		var previous targetHoneypotFeatureVector
 		if err := json.Unmarshal(raw, &previous); err != nil ||
-			(previous.SchemaVersion != 1 && previous.SchemaVersion != targetHoneypotFeatureSchemaVersion) {
+			(previous.SchemaVersion < 1 || previous.SchemaVersion > targetHoneypotFeatureSchemaVersion) {
 			continue
 		}
 		kinds, score := targetHoneypotFeatureSnapshotSimilarity(*current, previous)
@@ -171,6 +174,7 @@ func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFea
 		add(left.ResponseBodyHashIsComplete && right.ResponseBodyHashIsComplete && targetHoneypotFeatureHashMatch(left.ResponseBodySHA256, right.ResponseBodySHA256), "http.response_body_fingerprint_match", 5)
 		add(targetHoneypotFeatureHashMatch(left.ResponseBodyStructureSHA256, right.ResponseBodyStructureSHA256), "http.response_body_structure_match", 3)
 		add(targetHoneypotFeatureStringListsOverlap(left.ResponseHeaderNames, right.ResponseHeaderNames), "http.response_header_shape_similar", 2)
+		add(targetHoneypotFeatureAnyHashMatch(left.SetCookieShapeSHA256, right.SetCookieShapeSHA256), "http.set_cookie_shape_match", 1)
 		add(left.ResponseContentType != "" && left.ResponseContentType == right.ResponseContentType, "http.content_type_match", 1)
 		add(left.ResponseStatus > 0 && left.ResponseStatus == right.ResponseStatus, "http.response_status_match", 1)
 		add(left.PathSegmentCount == right.PathSegmentCount && left.PathSegmentCount > 0 &&
@@ -209,6 +213,194 @@ func targetHoneypotFeatureHashListsOverlap(left, right []string) bool {
 	return targetHoneypotFeatureListOverlap(left, right, true)
 }
 
+func targetHoneypotFeatureAnyHashMatch(left, right []string) bool {
+	for _, leftValue := range left {
+		for _, rightValue := range right {
+			if targetHoneypotFeatureHashMatch(leftValue, rightValue) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func targetHoneypotSetCookieShapes(headers map[string][]string) []string {
+	var shapes []string
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		if strings.EqualFold(strings.TrimSpace(name), "set-cookie") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	valuesSeen := 0
+	for _, name := range names {
+		for _, value := range headers[name] {
+			if valuesSeen >= targetHoneypotSetCookieLimit {
+				return targetHoneypotFeatureUniqueStrings(shapes, targetHoneypotSetCookieLimit)
+			}
+			valuesSeen++
+			if len(value) > targetHoneypotSetCookieValueLimit {
+				continue
+			}
+			if shape, ok := targetHoneypotSetCookieShape(value); ok {
+				shapes = append(shapes, shape)
+			}
+		}
+	}
+	return targetHoneypotFeatureUniqueStrings(shapes, targetHoneypotSetCookieLimit)
+}
+
+func targetHoneypotSetCookieShape(raw string) (string, bool) {
+	pair, attributes, _ := strings.Cut(raw, ";")
+	name, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+	if !ok || !targetHoneypotCookieNameValid(name) {
+		return "", false
+	}
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
+	}
+	if len(value) > targetHoneypotSetCookieValueLimit {
+		return "", false
+	}
+
+	valueClass := targetHoneypotCookieValueClass(value)
+	lengthBucket := targetHoneypotCookieValueLengthBucket(len(value))
+	knownAttributes := map[string]struct{}{}
+	otherAttributes := 0
+	for _, attribute := range strings.Split(attributes, ";") {
+		attributeName, _, _ := strings.Cut(strings.TrimSpace(attribute), "=")
+		attributeName = strings.ToLower(strings.TrimSpace(attributeName))
+		if attributeName == "" {
+			continue
+		}
+		switch attributeName {
+		case "domain", "expires", "httponly", "max-age", "partitioned", "path", "samesite", "secure":
+			knownAttributes[attributeName] = struct{}{}
+		default:
+			otherAttributes = min(otherAttributes+1, 8)
+		}
+	}
+	attributesList := make([]string, 0, len(knownAttributes))
+	for attribute := range knownAttributes {
+		attributesList = append(attributesList, attribute)
+	}
+	sort.Strings(attributesList)
+	return "value=" + valueClass + ":" + lengthBucket + ";attrs=" + strings.Join(attributesList, ",") +
+		";other_attributes=" + string(rune('0'+otherAttributes)), true
+}
+
+func targetHoneypotCookieNameValid(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, char := range []byte(value) {
+		if char <= 0x20 || char >= 0x7f {
+			return false
+		}
+		switch char {
+		case '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=', '{', '}':
+			return false
+		}
+	}
+	return true
+}
+
+func targetHoneypotCookieValueClass(value string) string {
+	if value == "" {
+		return "empty"
+	}
+	allHex, allDigits, allLetters, token := true, true, true, true
+	for _, char := range []byte(value) {
+		isDigit := char >= '0' && char <= '9'
+		isLower := char >= 'a' && char <= 'z'
+		isUpper := char >= 'A' && char <= 'Z'
+		isHex := isDigit || char >= 'a' && char <= 'f' || char >= 'A' && char <= 'F'
+		allHex = allHex && isHex
+		allDigits = allDigits && isDigit
+		allLetters = allLetters && (isLower || isUpper)
+		token = token && (isDigit || isLower || isUpper || strings.ContainsRune("_-./+=", rune(char)))
+	}
+	switch {
+	case len(value) >= 16 && allHex:
+		return "hex"
+	case allDigits:
+		return "digits"
+	case allLetters:
+		return "letters"
+	case token:
+		return "token"
+	default:
+		return "other"
+	}
+}
+
+func targetHoneypotCookieValueLengthBucket(length int) string {
+	switch {
+	case length == 0:
+		return "0"
+	case length < 8:
+		return "1-7"
+	case length < 16:
+		return "8-15"
+	case length < 32:
+		return "16-31"
+	case length < 64:
+		return "32-63"
+	default:
+		return "64+"
+	}
+}
+
+func validTargetHoneypotSetCookieShape(shape string) bool {
+	if len(shape) > 256 {
+		return false
+	}
+	parts := strings.Split(shape, ";")
+	if len(parts) != 3 || !strings.HasPrefix(parts[0], "value=") ||
+		!strings.HasPrefix(parts[1], "attrs=") || !strings.HasPrefix(parts[2], "other_attributes=") {
+		return false
+	}
+	classAndLength := strings.Split(strings.TrimPrefix(parts[0], "value="), ":")
+	if len(classAndLength) != 2 {
+		return false
+	}
+	validClass, validLength := false, false
+	for _, value := range []string{"empty", "hex", "digits", "letters", "token", "other"} {
+		validClass = validClass || classAndLength[0] == value
+	}
+	for _, value := range []string{"0", "1-7", "8-15", "16-31", "32-63", "64+"} {
+		validLength = validLength || classAndLength[1] == value
+	}
+	if !validClass || !validLength {
+		return false
+	}
+	attributes := strings.TrimPrefix(parts[1], "attrs=")
+	if attributes != "" {
+		values := strings.Split(attributes, ",")
+		if len(values) > 8 {
+			return false
+		}
+		for i, value := range values {
+			if value == "" || (i > 0 && values[i-1] >= value) {
+				return false
+			}
+			switch value {
+			case "domain", "expires", "httponly", "max-age", "partitioned", "path", "samesite", "secure":
+			default:
+				return false
+			}
+		}
+	}
+	for _, count := range []string{"0", "1", "2", "3", "4", "5", "6", "7", "8"} {
+		if parts[2] == "other_attributes="+count {
+			return true
+		}
+	}
+	return false
+}
+
 func targetHoneypotFeatureListOverlap(left, right []string, hashes bool) bool {
 	if len(left) == 0 || len(right) == 0 {
 		return false
@@ -238,7 +430,7 @@ func targetHoneypotFeatureListOverlap(left, right []string, hashes bool) bool {
 func validTargetHoneypotFeatureMatchKind(value string) bool {
 	switch value {
 	case "endpoint.application_protocol_match", "endpoint.transport_match",
-		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_header_shape_similar", "http.content_type_match",
+		"http.response_body_fingerprint_match", "http.response_body_structure_match", "http.response_header_shape_similar", "http.set_cookie_shape_match", "http.content_type_match",
 		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
 		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
 		"tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
@@ -326,6 +518,7 @@ func targetHoneypotHTTPFeatures(evidence *targetHoneypotAssessmentEvidence) *tar
 		RequestHeaderNames:         targetHoneypotFeatureHeaderNames(evidence.RequestHeaders),
 		ResponseStatus:             evidence.ResponseStatus,
 		ResponseHeaderNames:        targetHoneypotFeatureResponseHeaderNames(evidence.ResponseHeaders),
+		SetCookieShapeSHA256:       targetHoneypotFeatureStringHashes(targetHoneypotSetCookieShapes(evidence.ResponseHeaders)),
 		ResponseContentType:        targetHoneypotFeatureContentType(evidence.ResponseHeaders),
 		ResponseLocationPresent:    targetHoneypotFeatureHasHeader(evidence.ResponseHeaders, "location"),
 		ResponseBodyBytes:          len(evidence.ResponseBody),
