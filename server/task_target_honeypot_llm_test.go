@@ -1825,6 +1825,10 @@ func TestParseTargetHoneypotLLMOutputRejectsUnboundedValues(t *testing.T) {
 			t.Fatalf("compatible structured output rejected: %q err=%v", raw, err)
 		}
 	}
+	extendedFields := strings.TrimSuffix(valid, "}") + `,"provider_metadata":{"finish_reason":"stop"}}`
+	if parsed, err := parseTargetHoneypotLLMOutput(extendedFields, summary); err != nil || parsed.Assessment != "inconclusive" {
+		t.Fatalf("valid assessment with harmless provider metadata rejected: assessment=%q err=%v", parsed.Assessment, err)
+	}
 	missingField := strings.Replace(valid, `,"counter_signal_ids":[]`, "", 1)
 	if _, err := parseTargetHoneypotLLMOutput(missingField, summary); err == nil || !strings.Contains(err.Error(), "字段不完整") {
 		t.Fatalf("parse error should preserve the actionable field failure, got %v", err)

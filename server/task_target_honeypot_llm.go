@@ -26,7 +26,7 @@ import (
 
 const (
 	targetHoneypotLLMRuleVersion                          = "target-honeypot-rules-v2"
-	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v39"
+	targetHoneypotLLMPromptVersion                        = "target-honeypot-assessment-v40"
 	targetHoneypotLLMTimeout                              = 60 * time.Second
 	targetHoneypotLLMConcurrency                          = 3
 	targetHoneypotLLMMaxOutputTokens                      = 2048
@@ -1329,8 +1329,8 @@ func parseTargetHoneypotLLMJSONObject(text string, summary targetHoneypotLLMSumm
 		"assessment": {}, "confidence": {}, "supporting_signal_ids": {}, "counter_signal_ids": {},
 		"recommended_verification": {}, "reason_code": {}, "adversarial_analysis": {},
 	}
-	if len(fields) != len(expected) {
-		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidFields, "蜜罐 LLM 输出字段不完整或包含额外字段")
+	if len(fields) < len(expected) {
+		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidFields, "蜜罐 LLM 输出字段不完整")
 	}
 	for name := range expected {
 		value, ok := fields[name]
@@ -1339,7 +1339,6 @@ func parseTargetHoneypotLLMJSONObject(text string, summary targetHoneypotLLMSumm
 		}
 	}
 	decoder = json.NewDecoder(strings.NewReader(text))
-	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&output); err != nil || decoder.Decode(new(any)) != io.EOF {
 		return targetHoneypotLLMOutput{}, targetHoneypotLLMInvalidOutput(db.TaskTargetHoneypotLLMFailureReasonInvalidFields, "蜜罐 LLM 输出不是受限 JSON")
 	}
