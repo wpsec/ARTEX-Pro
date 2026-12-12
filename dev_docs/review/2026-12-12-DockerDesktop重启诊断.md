@@ -48,8 +48,9 @@ Docker 本地诊断包（未上传）采集时记录 `vmRunning=true`，同时 A
 - 从内嵌的 4.102.0 bundle 启动 Dashboard 后，主界面与 Helper 进程均出现。Docker Engine 29.10.1 继续响应，虚拟机 PID 和 PostgreSQL 启动时间未变化，因此本次只是恢复界面，没有重启 VM 或数据库。
 - PostgreSQL 仍健康；ARTEX 容器仍为 `created`，8787 端口不可用。VM 在 15:13 前为何停止仍未从现有日志中定位；截图错误窗是否来自旧版界面也无法确认。
 
-## 16:30 状态复核
+## 16:40 状态复核
 
 - Docker Engine 29.10.1 仍可响应，PostgreSQL 健康运行；`artex-local-artex-1` 和 `artex-local-artex-recovery` 仍为 `created`，沙箱 supervisor 与出口容器已退出。
-- Docker Desktop 日志显示 15:07 左右收到正常 shutdown 请求，15:13 VM 再次启动；之后未发现 OOM、内核 panic 或 VM 崩溃记录。截图中的 `Internal Virtualization error` 说明 Desktop VM 曾意外停止，但底层触发原因仍无法从现有日志确定。
+- `~/Applications/Docker.app` 4.102.0 的 backend 日志记录 15:07:20 进入 `Docker Desktop is resuming`，并请求停止 `linux/virtualization-framework` VM；关闭 IPC 等待两分钟后超时，虚拟化进程于 15:09:20 被显式取消。新 VM 于 15:13 启动，目前 backend、VM 和 Engine 仍在运行，未发现 15:13 后再次退出。
+- 这说明弹窗对应恢复流程期间 VM 停止；日志没有记录触发恢复或 VM 停止的底层 VMM 错误。没有证据表明 ARTEX 扫描导致这次 VM 停止。
 - 本轮没有启动 ARTEX 容器或扫描任务。既有目标扫描授权窗口已结束，启动服务前需避免恢复过期任务。
