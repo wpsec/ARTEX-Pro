@@ -34,3 +34,10 @@
 Docker Desktop/VM 异常与 ARTEX 容器启动失败是两个已观察到的故障层次。Docker Desktop 已恢复运行，但根因尚不能仅凭当前日志确认；重复出现时需要保留异常窗口中的原始 VM 日志或 Docker Diagnostics，才能区分 Apple 虚拟化层崩溃、宿主进程退出及其他原因。ARTEX 容器尚未通过功能验收。
 
 Docker 本地诊断包（未上传）采集时记录 `vmRunning=true`，同时 ARTEX 容器的 Docker API `/start` 调用仍在 Compose 请求中等待；容器状态仍为 `created`。诊断包内没有找到 `Internal Virtualization error` 或 `VM has stopped` 记录，未能补足更早异常的根因。
+
+## 15:37 状态复核
+
+- Docker Engine 29.10.1 可响应。`com.docker.backend` 与 `com.docker.virtualization` 进程来自 `~/Applications/Docker.app` 4.102.0，启动时间仍为 15:13；PostgreSQL 从 15:13 运行且健康。没有发现 15:13 之后 VM 再次退出的记录。
+- 当前只有 PostgreSQL 容器在运行；`artex-local-artex-1` 仍是 `created`，`127.0.0.1:8787` 不可用。数据卷没有改动，也没有启动任务或扫描。
+- 本地 `hypervisor.error.json` 的创建时间为 09:25，早于本次截图，不能解释当前弹窗。当前宿主日志仍未记录 `Internal Virtualization error` 的底层原因。
+- 本机仍安装 Docker Desktop 4.83.0 与 4.102.0 两个版本；本轮运行中的 backend/VM 属于 4.102.0。版本混用可能造成界面状态混淆，但这次弹窗对应哪个 Dashboard 进程、VM 错误的具体触发原因均未证实。
