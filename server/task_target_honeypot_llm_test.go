@@ -1909,7 +1909,7 @@ func TestTargetHoneypotLLMAssessmentFailureClass(t *testing.T) {
 
 func TestTargetHoneypotLLMAssessmentRetryable(t *testing.T) {
 	risk := &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusSuspected}
-	for _, version := range []string{"target-honeypot-assessment-v2", "target-honeypot-assessment-v33"} {
+	for _, version := range []string{"target-honeypot-assessment-v2", "target-honeypot-assessment-v32", "target-honeypot-assessment-v33"} {
 		legacy := &db.TaskTargetHoneypotLLMAssessment{
 			State: db.TaskTargetHoneypotLLMAssessmentFailed, PromptVersion: version,
 		}
