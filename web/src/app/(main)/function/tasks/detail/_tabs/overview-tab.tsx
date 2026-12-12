@@ -434,7 +434,10 @@ function targetHoneypotStatus(risk: TaskTargetHoneypot): { label: string; classN
   }
   if (risk.status === "suspected" && risk.signal === "service_observation") {
     if (risk.llm_assessment?.state === "failed") {
-      return { label: "待重试识别", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
+      return {
+        label: risk.llm_assessment_retryable ? "待重试识别" : "评估失败（当前不可重试）",
+        className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300",
+      };
     }
     if (risk.llm_assessment?.state === "shadow") {
       return { label: "引擎评估中", className: "rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 text-xs dark:text-sky-300" };
