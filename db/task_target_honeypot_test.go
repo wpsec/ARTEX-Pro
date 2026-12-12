@@ -1000,6 +1000,82 @@ func TestEnsureTaskTargetHoneypotProbeCandidatesCoversAnchoredOpenPorts(t *testi
 	}
 }
 
+func TestEnsureTaskTargetHoneypotProbeCandidatesAppliesTaskAssetGatePerEndpoint(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	task, err := d.CreateTaskWithOptions("按授权范围生成蜜罐候选", "候选端点服从任务资产闸门", TaskCreateOptions{AntiHoneypotEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := uint64(time.Now().UnixNano())
+	allowedIP := fmt.Sprintf("198.19.%d.%d", byte(now>>8), byte(now))
+	otherIP := fmt.Sprintf("203.0.113.%d", byte(now%240+1))
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete fixture task: %v", err)
+		}
+		for _, address := range []string{allowedIP, otherIP} {
+			if _, err := d.Exec(`DELETE FROM assets WHERE ip=$1`, address); err != nil {
+				t.Errorf("delete fixture asset %s: %v", address, err)
+			}
+		}
+	})
+
+	ports := []PortService{
+		{Port: 80, Service: "http"},
+		{Port: 4433, Service: "https"},
+		{Port: 62311, Service: "tcp"},
+	}
+	allowedAssetID, err := assets.UpsertIP(UpsertIPReq{IP: allowedIP, OpenPorts: ports, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAssetID, err := assets.UpsertIP(UpsertIPReq{
+		IP: otherIP, OpenPorts: []PortService{{Port: 9090, Service: "http"}}, TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assets.CreateTaskInterceptRule(task.ID, "allow", "exact_ip", allowedIP, "", true); err != nil {
+		t.Fatalf("create task allow rule: %v", err)
+	}
+	if _, err := assets.CreateTaskInterceptRule(task.ID, "block", "fuzzy_url", "//"+allowedIP+":4433", "", true); err != nil {
+		t.Fatalf("create task block rule: %v", err)
+	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(
+		map[string]any{"summary": "按任务授权范围检查蜜罐服务"}, 5, []int64{allowedAssetID, otherAssetID}, "planner",
+	)
+	if err != nil {
+		t.Fatalf("create gated intent: %v", err)
+	}
+
+	created, err := assets.EnsureTaskTargetHoneypotProbeCandidates(task.ID, intentID)
+	if err != nil || created != 2 {
+		t.Fatalf("task asset gate created %d candidates, err=%v; want 2", created, err)
+	}
+	targets, err := assets.ListTaskTargetHoneypotProbeTargets(task.ID, intentID, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("gated probe targets=%d; want 2: %+v", len(targets), targets)
+	}
+	gotPorts := make(map[int]bool, len(targets))
+	for _, target := range targets {
+		if target.AssetID != allowedAssetID {
+			t.Fatalf("probe candidate escaped the task allowlist: %+v", target)
+		}
+		gotPorts[target.Port] = true
+	}
+	if !gotPorts[80] || !gotPorts[62311] || gotPorts[4433] {
+		t.Fatalf("endpoint block rule was not applied per port: %+v", gotPorts)
+	}
+}
+
 func TestActiveHoneypotProbeAttemptResolvesExactAnchoredCandidate(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	var taskID int64

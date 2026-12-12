@@ -65,6 +65,16 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 	if err := rows.Close(); err != nil {
 		return 0, err
 	}
+	blockRules, err := s.ListAssetInterceptRules()
+	if err != nil {
+		return 0, fmt.Errorf("load global asset block rules: %w", err)
+	}
+	taskBlockRules, allowRules, err := s.TaskInterceptRulesSplit(taskID)
+	if err != nil {
+		return 0, fmt.Errorf("load task asset gate rules: %w", err)
+	}
+	blockRules = append(blockRules, taskBlockRules...)
+	applyAssetGate := len(blockRules) > 0 || hasEnabledRule(allowRules)
 
 	type candidate struct {
 		assetID             int64
@@ -74,21 +84,54 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 	}
 	candidates := make([]candidate, 0)
 	seen := make(map[string]struct{})
-	add := func(assetID int64, port int, scheme, serviceType, serviceName string) {
-		if assetID <= 0 || port < 1 || port > 65535 || (scheme != "http" && scheme != "https" && scheme != "tcp") {
+	add := func(asset anchoredAsset, port int, scheme, serviceType, serviceName string) {
+		if asset.id <= 0 || port < 1 || port > 65535 || (scheme != "http" && scheme != "https" && scheme != "tcp") {
 			return
 		}
-		key := fmt.Sprintf("%d:%d:%s", assetID, port, scheme)
+		if applyAssetGate {
+			probeAsset := Asset{
+				Type: "service", URL: asset.rawURL, Domain: asset.domain, IP: asset.ip,
+			}
+			probePort := port
+			probeAsset.Port = &probePort
+			domains, ips, urls := probeAsset.interceptCandidates()
+			hosts := []string{asset.ip, asset.domain}
+			if parsed, err := url.Parse(strings.TrimSpace(asset.rawURL)); err == nil && parsed != nil {
+				hosts = append(hosts, parsed.Hostname())
+			}
+			seenHosts := make(map[string]struct{}, len(hosts))
+			for _, host := range hosts {
+				host = normalizeHoneypotTargetHost(host)
+				if host == "" {
+					continue
+				}
+				if _, exists := seenHosts[host]; exists {
+					continue
+				}
+				seenHosts[host] = struct{}{}
+				urls = append(urls, "tcp://"+net.JoinHostPort(host, strconv.Itoa(port)))
+				if scheme == "http" || scheme == "https" {
+					urls = append(urls, (&url.URL{
+						Scheme: scheme,
+						Host:   net.JoinHostPort(host, strconv.Itoa(port)),
+					}).String())
+				}
+			}
+			if decision := EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !decision.Allowed {
+				return
+			}
+		}
+		key := fmt.Sprintf("%d:%d:%s", asset.id, port, scheme)
 		if _, exists := seen[key]; exists {
 			return
 		}
 		seen[key] = struct{}{}
 		candidates = append(candidates, candidate{
-			assetID: assetID, port: port, scheme: scheme,
+			assetID: asset.id, port: port, scheme: scheme,
 			applicationProtocol: targetHoneypotApplicationProtocol(serviceType, serviceName),
 		})
 	}
-	addURL := func(assetID int64, rawURL string, serviceType, serviceName string) {
+	addURL := func(asset anchoredAsset, rawURL string, serviceType, serviceName string) {
 		parsed, err := url.Parse(strings.TrimSpace(rawURL))
 		if err != nil || parsed == nil || parsed.Hostname() == "" {
 			return
@@ -108,7 +151,8 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 			}
 			port = parsedPort
 		}
-		add(assetID, port, scheme, serviceType, serviceName)
+		asset.rawURL = rawURL
+		add(asset, port, scheme, serviceType, serviceName)
 	}
 
 	for _, asset := range assets {
@@ -119,16 +163,16 @@ func (s *AssetStore) EnsureTaskTargetHoneypotProbeCandidates(taskID, intentID in
 				return 0, fmt.Errorf("decode anchored IP asset %d open ports: %w", asset.id, err)
 			}
 			for _, port := range ports {
-				add(asset.id, port.Port, targetHoneypotServiceScheme("", port.Service), "", port.Service)
+				add(asset, port.Port, targetHoneypotServiceScheme("", port.Service), "", port.Service)
 			}
 		case "service":
 			if strings.TrimSpace(asset.rawURL) != "" {
-				addURL(asset.id, asset.rawURL, asset.serviceType, asset.serviceName)
+				addURL(asset, asset.rawURL, asset.serviceType, asset.serviceName)
 				continue
 			}
-			add(asset.id, int(asset.port), targetHoneypotServiceScheme(asset.serviceType, asset.serviceName), asset.serviceType, asset.serviceName)
+			add(asset, int(asset.port), targetHoneypotServiceScheme(asset.serviceType, asset.serviceName), asset.serviceType, asset.serviceName)
 		case "endpoint":
-			addURL(asset.id, asset.rawURL, asset.serviceType, asset.serviceName)
+			addURL(asset, asset.rawURL, asset.serviceType, asset.serviceName)
 		}
 	}
 
