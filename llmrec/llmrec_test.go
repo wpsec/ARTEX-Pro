@@ -89,9 +89,9 @@ func TestTaskAdmissionRejectsCallsBeforeProvider(t *testing.T) {
 	provider := &admissionCountingProvider{}
 	denied := errors.New("task token limit reached")
 	var admittedTaskIDs []string
-	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(taskID string) error {
+	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(_ context.Context, taskID string) (func(), error) {
 		admittedTaskIDs = append(admittedTaskIDs, taskID)
-		return denied
+		return nil, denied
 	})
 	ctx := WithTaskID(context.Background(), "task-42")
 
@@ -114,9 +114,9 @@ func TestTaskAdmissionRejectsCallsBeforeProvider(t *testing.T) {
 func TestTaskAdmissionSkipsNonTaskCalls(t *testing.T) {
 	provider := &admissionCountingProvider{}
 	admissionCalls := 0
-	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(string) error {
+	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(context.Context, string) (func(), error) {
 		admissionCalls++
-		return errors.New("unexpected admission")
+		return nil, errors.New("unexpected admission")
 	})
 	if _, _, _, err := recorder.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
 		t.Fatalf("Complete() error: %v", err)

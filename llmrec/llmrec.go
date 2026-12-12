@@ -6,6 +6,7 @@ package llmrec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"log"
 	"strings"
@@ -73,7 +74,7 @@ type Recorder struct {
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
 	usageObserver   func(taskID string, recordErr error)
-	taskAdmission   func(taskID string) error
+	taskAdmission   func(context.Context, string) (func(), error)
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -92,19 +93,26 @@ func WrapWithUsageObserver(inner llm.Provider, pg *db.DB, model, profName, think
 
 // WrapWithUsageObserverAndAdmission can reject task-scoped calls before they
 // reach the provider, while preserving the durable usage observer behavior.
-func WrapWithUsageObserverAndAdmission(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, observer func(taskID string, recordErr error), admission func(taskID string) error) *Recorder {
+func WrapWithUsageObserverAndAdmission(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, observer func(taskID string, recordErr error), admission func(context.Context, string) (func(), error)) *Recorder {
 	return &Recorder{
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled, usageObserver: observer, taskAdmission: admission,
 	}
 }
 
-func (r *Recorder) admitTask(ctx context.Context) error {
+func (r *Recorder) admitTask(ctx context.Context) (func(), error) {
 	taskID := TaskIDFrom(ctx)
 	if taskID == "" || r.taskAdmission == nil {
-		return nil
+		return func() {}, nil
 	}
-	return r.taskAdmission(taskID)
+	release, err := r.taskAdmission(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if release == nil {
+		release = func() {}
+	}
+	return release, nil
 }
 
 // parseSession extracts task id and worker role from session strings like
@@ -170,10 +178,12 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	}
 
 	return func(yield func(llm.StreamEvent, error) bool) {
-		if err := r.admitTask(ctx); err != nil {
+		release, err := r.admitTask(ctx)
+		if err != nil {
 			yield(llm.StreamEvent{}, err)
 			return
 		}
+		defer release()
 		var (
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
@@ -246,9 +256,11 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 // Complete implements the atomic completion path while preserving the same
 // usage metering, normalized body recording and raw wire capture as Stream.
 func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	if err := r.admitTask(ctx); err != nil {
+	release, err := r.admitTask(ctx)
+	if err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}
+	defer release()
 	recordBodies := r.enabled == nil || r.enabled()
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
@@ -295,6 +307,9 @@ func thinkingText(msg llm.Message) string {
 // zero-token calls with no model, which carry nothing worth metering.
 func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
 	if r.pg == nil {
+		if r.usageObserver != nil && taskID != "" {
+			r.usageObserver(taskID, errors.New("LLM usage database unavailable"))
+		}
 		return
 	}
 	if r.model == "" && usage.InputTokens == 0 && usage.OutputTokens == 0 &&
@@ -326,6 +341,9 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
 func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+	if r.pg == nil {
+		return
+	}
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""

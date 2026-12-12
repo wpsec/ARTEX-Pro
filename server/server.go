@@ -75,6 +75,9 @@ type Server struct {
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
+	// Token-limited tasks serialize provider calls until usage is durably recorded.
+	taskTokenGateMu sync.Mutex
+	taskTokenGates  map[string]*taskTokenGateEntry
 	// antiHoneypotMu serializes the policy switch with task creation. A task must
 	// never snapshot the enabled policy after its runner readiness check was skipped.
 	antiHoneypotMu sync.Mutex
@@ -713,8 +716,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(taskID string) error {
-			return s.checkTaskTokenBudget(taskID, nil)
+		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string) (func(), error) {
+			return s.admitTaskTokenCall(ctx, taskID)
 		})
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
@@ -856,8 +859,8 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	// Wrap with recorder, tagged with this profile's name.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(taskID string) error {
-			return s.checkTaskTokenBudget(taskID, nil)
+		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string) (func(), error) {
+			return s.admitTaskTokenCall(ctx, taskID)
 		})
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
