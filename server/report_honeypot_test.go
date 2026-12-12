@@ -66,6 +66,45 @@ func TestTargetHoneypotReportSeparatesWeakAndFailedObservations(t *testing.T) {
 	}
 }
 
+func TestResolvedTargetHoneypotReportKeepsEndpointDisposition(t *testing.T) {
+	blockRuleID := int64(17)
+	cases := []struct {
+		name       string
+		risk       *db.TaskTargetHoneypot
+		assessment *db.TaskTargetHoneypotLLMAssessment
+		want       string
+	}{
+		{
+			name: "previously avoided endpoint remains recognized",
+			risk: &db.TaskTargetHoneypot{Status: db.TaskTargetHoneypotStatusResolved, BlockRuleID: &blockRuleID},
+			want: "【曾规避蜜罐】",
+		},
+		{
+			name:       "normal assessment remains in denominator",
+			risk:       &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "high", Status: db.TaskTargetHoneypotStatusResolved},
+			assessment: &db.TaskTargetHoneypotLLMAssessment{Assessment: "normal"},
+			want:       "【正常服务解释】",
+		},
+		{
+			name: "operator-cleared clue remains visible",
+			risk: &db.TaskTargetHoneypot{Signal: "inconsistent_service", Confidence: "medium", Status: db.TaskTargetHoneypotStatusResolved},
+			want: "【已解除蜜罐线索】",
+		},
+		{
+			name: "manually resolved neutral candidate is not counted as detected",
+			risk: &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", Status: db.TaskTargetHoneypotStatusResolved},
+			want: "【人工解除】",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := targetHoneypotReportLabel(tc.risk, tc.assessment); got != tc.want {
+				t.Fatalf("label=%q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTargetHoneypotReasonSeparatesFailedLLMAssessment(t *testing.T) {
 	risk := &db.TaskTargetHoneypot{Signal: "service_observation", Confidence: "low", ProbeStatus: "observed"}
 	assessment := &db.TaskTargetHoneypotLLMAssessment{State: "failed", FailureClass: "timeout"}

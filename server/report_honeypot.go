@@ -15,7 +15,7 @@ func (s *Server) taskHoneypotReportData(taskID int64) ([]report.HoneypotSignal, 
 		return nil, nil, fmt.Errorf("任务蜜罐报告上下文无效")
 	}
 	pg := s.m.PG()
-	risks, err := pg.ListTaskTargetHoneypots(taskID)
+	risks, err := pg.ListTaskTargetHoneypotsForReport(taskID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -48,13 +48,10 @@ func (s *Server) taskHoneypotReportData(taskID int64) ([]report.HoneypotSignal, 
 
 	signals := make([]report.HoneypotSignal, 0, len(risks))
 	for _, risk := range risks {
-		if risk == nil || risk.Port == nil || risk.Status == db.TaskTargetHoneypotStatusResolved {
+		if risk == nil || risk.Port == nil {
 			continue
 		}
 		assessment := assessments[risk.ID]
-		if assessment != nil && assessment.Assessment == "normal" && risk.Status == db.TaskTargetHoneypotStatusSuspected && risk.Confidence != "low" {
-			continue
-		}
 		probeErrorClass := ""
 		if risk.ProbeErrorClass != "" {
 			probeErrorClass = safeHoneypotReportLabel(risk.ProbeErrorClass)
@@ -103,6 +100,22 @@ func targetHoneypotReportLabel(risk *db.TaskTargetHoneypot, assessment *db.TaskT
 	if risk == nil {
 		return "【待复核】"
 	}
+	if risk.Status == db.TaskTargetHoneypotStatusResolved {
+		if risk.BlockRuleIDValid() {
+			return "【曾规避蜜罐】"
+		}
+		if assessment != nil && assessment.Assessment == "normal" {
+			return "【正常服务解释】"
+		}
+		if risk.Signal != "service_observation" || risk.Confidence == "high" ||
+			(assessment != nil && (assessment.Assessment == "suspected" || assessment.Assessment == "confirmed_honeypot")) {
+			return "【已解除蜜罐线索】"
+		}
+		return "【人工解除】"
+	}
+	if assessment != nil && assessment.Assessment == "normal" && risk.Status == db.TaskTargetHoneypotStatusSuspected && risk.Confidence != "low" {
+		return "【正常服务解释】"
+	}
 	if risk.Status == db.TaskTargetHoneypotStatusAvoided || risk.Status == db.TaskTargetHoneypotStatusIsolated ||
 		(assessment != nil && assessment.Assessment == "confirmed_honeypot") {
 		return "【蜜罐】"
@@ -135,14 +148,20 @@ func targetHoneypotReportLabel(risk *db.TaskTargetHoneypot, assessment *db.TaskT
 func reportHoneypotLabelPriority(label string) int {
 	switch label {
 	case "【蜜罐】":
-		return 5
+		return 8
+	case "【曾规避蜜罐】":
+		return 7
 	case "【疑似蜜罐】":
-		return 4
+		return 6
+	case "【已解除蜜罐线索】":
+		return 5
 	case "【证据不足】":
-		return 3
+		return 4
 	case "【弱线索】":
-		return 2
+		return 3
 	case "【待核验】", "【核验中】":
+		return 2
+	case "【正常服务解释】", "【人工解除】":
 		return 1
 	case "【采集失败】", "【评估失败】":
 		return 0
@@ -312,6 +331,18 @@ func targetHoneypotStatusLabel(status string) string {
 }
 
 func targetHoneypotReason(risk *db.TaskTargetHoneypot, assessment *db.TaskTargetHoneypotLLMAssessment) string {
+	if risk.Status == db.TaskTargetHoneypotStatusResolved {
+		if risk.BlockRuleIDValid() {
+			return "该端点曾触发蜜罐规避规则，后续由操作员解除；报告仍按已识别记录"
+		}
+		if assessment != nil && assessment.Assessment == "normal" {
+			return "LLM 评估倾向正常服务；此项保留用于端点覆盖统计"
+		}
+		return "该线索已由操作员解除；解除状态本身不能证明端点正常"
+	}
+	if assessment != nil && assessment.Assessment == "normal" && risk.Status == db.TaskTargetHoneypotStatusSuspected && risk.Confidence != "low" {
+		return "LLM 评估认为该特征可由正常服务行为解释；此项保留用于端点覆盖统计"
+	}
 	if risk.Status == db.TaskTargetHoneypotStatusAvoided || risk.Status == db.TaskTargetHoneypotStatusIsolated {
 		return "蜜罐规避或隔离已生效"
 	}

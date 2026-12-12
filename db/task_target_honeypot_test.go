@@ -314,6 +314,29 @@ func TestCompleteTaskTargetHoneypotLLMAssessmentIsolatesOnlyConfirmedEndpoint(t 
 	if normalOutcome != nil || normalCurrent.Status != TaskTargetHoneypotStatusResolved || normalCurrent.BlockRuleID != nil || normalCurrent.ResolvedAt == nil {
 		t.Fatalf("high-confidence normal assessment did not resolve only its candidate: outcome=%+v risk=%+v", normalOutcome, normalCurrent)
 	}
+	activeRisks, err := d.ListTaskTargetHoneypots(task.ID)
+	if err != nil {
+		t.Fatalf("list active honeypot assessments: %v", err)
+	}
+	for _, risk := range activeRisks {
+		if risk.ID == normalRisk.ID {
+			t.Fatal("resolved normal candidate remained in the active assessment list")
+		}
+	}
+	reportRisks, err := d.ListTaskTargetHoneypotsForReport(task.ID)
+	if err != nil {
+		t.Fatalf("list report honeypot assessments: %v", err)
+	}
+	foundNormalCandidate := false
+	for _, risk := range reportRisks {
+		if risk.ID == normalRisk.ID && risk.Status == TaskTargetHoneypotStatusResolved {
+			foundNormalCandidate = true
+			break
+		}
+	}
+	if !foundNormalCandidate {
+		t.Fatal("resolved normal candidate was omitted from the report assessment list")
+	}
 
 	inconclusiveRisk, inconclusiveAssessment := createRiskAndAssessment(11443, "c")
 	_, inconclusiveOutcome, err := d.CompleteTaskTargetHoneypotLLMAssessment(inconclusiveAssessment.ID, TaskTargetHoneypotLLMAssessmentResult{

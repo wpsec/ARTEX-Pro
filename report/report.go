@@ -188,12 +188,17 @@ func Markdown(in Input) string {
 func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, captures []HoneypotCapture) {
 	b.WriteString("## 蜜罐线索\n\n")
 	if len(signals) == 0 {
-		b.WriteString("_未发现需要报告的蜜罐线索。普通服务观察保留在资产库存中。_\n\n")
+		b.WriteString("_没有可用于统计的任务端点候选。_\n\n")
 	} else {
-		suspected, failed, assessmentFailed := 0, 0, 0
+		recognized, normal, manuallyResolved, failed, assessmentFailed := 0, 0, 0, 0, 0
 		for _, signal := range signals {
-			if signal.Label == "【蜜罐】" || signal.Label == "【疑似蜜罐】" {
-				suspected++
+			switch signal.Label {
+			case "【蜜罐】", "【疑似蜜罐】", "【曾规避蜜罐】", "【已解除蜜罐线索】":
+				recognized++
+			case "【正常服务解释】":
+				normal++
+			case "【人工解除】":
+				manuallyResolved++
 			}
 			if signal.ProbeStatus == "failed" {
 				failed++
@@ -202,7 +207,9 @@ func writeHoneypotSections(b *strings.Builder, signals []HoneypotSignal, capture
 				assessmentFailed++
 			}
 		}
-		fmt.Fprintf(b, "按服务端点去重：**%d** 个；标记为蜜罐或疑似蜜罐：**%d** 个；核验采集失败：**%d** 个；LLM 评估失败：**%d** 个。弱线索和证据不足项仍保留。\n\n", len(signals), suspected, failed, assessmentFailed)
+		rate := float64(recognized) * 100 / float64(len(signals))
+		fmt.Fprintf(b, "按服务端点去重：**%d** 个；曾被引擎标记为蜜罐/疑似蜜罐：**%d** 个；未形成蜜罐标记：**%d** 个；识别覆盖率：**%.1f%%**。普通服务解释 **%d** 个，人工解除 **%d** 个，核验采集失败 **%d** 个，LLM 评估失败 **%d** 个。弱线索和证据不足项仍保留。\n\n", len(signals), recognized, len(signals)-recognized, rate, normal, manuallyResolved, failed, assessmentFailed)
+		b.WriteString("_识别覆盖率以已登记的任务端点候选为分母；只有测试范围已知全部为蜜罐时，才等同于蜜罐识别率。混合目标需依据独立真值计算。_\n\n")
 		for _, signal := range signals {
 			fmt.Fprintf(b, "### %s%s\n\n", signal.Label, signal.Endpoint)
 			fmt.Fprintf(b, "- **特征**：%s\n", signal.Signal)

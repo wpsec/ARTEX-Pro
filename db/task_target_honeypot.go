@@ -272,13 +272,27 @@ func (d *DB) TaskTargetHoneypotByID(taskID, riskID int64) (*TaskTargetHoneypot, 
 // ListTaskTargetHoneypots returns task-local risk assessments. Shared assets are
 // intentionally not queried outside the task because an assessment is contextual.
 func (d *DB) ListTaskTargetHoneypots(taskID int64) ([]*TaskTargetHoneypot, error) {
+	return d.listTaskTargetHoneypots(taskID, false)
+}
+
+// ListTaskTargetHoneypotsForReport includes resolved candidates so endpoint
+// coverage and operator dispositions remain visible in task reports.
+func (d *DB) ListTaskTargetHoneypotsForReport(taskID int64) ([]*TaskTargetHoneypot, error) {
+	return d.listTaskTargetHoneypots(taskID, true)
+}
+
+func (d *DB) listTaskTargetHoneypots(taskID int64, includeResolved bool) ([]*TaskTargetHoneypot, error) {
 	if taskID <= 0 {
 		return nil, fmt.Errorf("%w: task id must be positive", ErrTaskTargetHoneypotInvalid)
 	}
-	rows, err := d.Query(`SELECT `+taskTargetHoneypotCols+`
+	query := `SELECT ` + taskTargetHoneypotCols + `
 			FROM task_target_honeypots
-			WHERE task_id=$1 AND (signal <> 'service_observation' OR status <> 'resolved')
-		ORDER BY updated_at DESC, id DESC`, taskID)
+			WHERE task_id=$1`
+	if !includeResolved {
+		query += ` AND (signal <> 'service_observation' OR status <> 'resolved')`
+	}
+	query += ` ORDER BY updated_at DESC, id DESC`
+	rows, err := d.Query(query, taskID)
 	if err != nil {
 		return nil, err
 	}

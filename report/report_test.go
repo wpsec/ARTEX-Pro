@@ -85,9 +85,33 @@ func TestMarkdownReportsHoneypotProbeStatusAndUniqueEndpointCounts(t *testing.T)
 		}},
 	})
 	for _, expected := range []string{
-		"按服务端点去重：**1** 个；标记为蜜罐或疑似蜜罐：**0** 个；核验采集失败：**1** 个；LLM 评估失败：**1** 个",
+		"按服务端点去重：**1** 个；曾被引擎标记为蜜罐/疑似蜜罐：**0** 个；未形成蜜罐标记：**1** 个；识别覆盖率：**0.0%**",
+		"普通服务解释 **0** 个，人工解除 **0** 个，核验采集失败 **1** 个，LLM 评估失败 **1** 个",
+		"只有测试范围已知全部为蜜罐时，才等同于蜜罐识别率",
 		"【采集失败】资产 #1 · http/9200", "采集失败，不能作为正常或蜜罐的判定依据（尝试 2 次）",
 		"错误类别：runner_error", "LLM 蜜罐评估**：存在失败记录；错误类别：timeout", "核验采集失败，不作为蜜罐判定",
+	} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("report omits %q: %s", expected, got)
+		}
+	}
+}
+
+func TestMarkdownReportsRecognitionCoverageAndUnmarkedEndpoints(t *testing.T) {
+	got := Markdown(Input{
+		HoneypotSignals: []HoneypotSignal{
+			{Label: "【疑似蜜罐】", Endpoint: "资产 #1 · tcp/9200", Signal: "服务行为不一致"},
+			{Label: "【曾规避蜜罐】", Endpoint: "资产 #1 · tcp/9201", Signal: "诱饵指纹"},
+			{Label: "【正常服务解释】", Endpoint: "资产 #1 · tcp/9202", Signal: "普通服务观察"},
+			{Label: "【人工解除】", Endpoint: "资产 #1 · tcp/9203", Signal: "普通服务观察"},
+			{Label: "【采集失败】", Endpoint: "资产 #1 · tcp/9204", Signal: "普通服务观察", ProbeStatus: "failed"},
+		},
+	})
+	for _, expected := range []string{
+		"按服务端点去重：**5** 个；曾被引擎标记为蜜罐/疑似蜜罐：**2** 个；未形成蜜罐标记：**3** 个；识别覆盖率：**40.0%**",
+		"普通服务解释 **1** 个，人工解除 **1** 个，核验采集失败 **1** 个",
+		"【正常服务解释】资产 #1 · tcp/9202",
+		"【人工解除】资产 #1 · tcp/9203",
 	} {
 		if !strings.Contains(got, expected) {
 			t.Errorf("report omits %q: %s", expected, got)
