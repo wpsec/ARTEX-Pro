@@ -1930,6 +1930,24 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	}
 }
 
+func TestRequestTargetHoneypotLLMOutputPreservesFailureReasonAfterRetry(t *testing.T) {
+	summary := targetHoneypotLLMSummary{
+		TransportProtocol: "https", Port: 443, SignalIDs: []string{"target_honeypot:interaction_trap"},
+		Confidence: "high", SignalHitCount: 1, RuleVersion: targetHoneypotLLMRuleVersion,
+		HTTPExchangeAvailable: true, TargetURL: "https://target.example.test/", RequestMethod: "GET",
+	}
+	provider := &honeypotResponseSequenceProvider{
+		toolInputs: map[int][]byte{0: []byte(`{"assessment":"suspected"}`), 1: []byte("not-json")},
+	}
+	_, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512)
+	if err == nil {
+		t.Fatal("expected invalid output after the retry")
+	}
+	if got := targetHoneypotLLMOutputFailureReason(err); got != db.TaskTargetHoneypotLLMFailureReasonInvalidJSON {
+		t.Fatalf("failure reason=%q want=%q err=%v", got, db.TaskTargetHoneypotLLMFailureReasonInvalidJSON, err)
+	}
+}
+
 func TestTargetHoneypotLLMAssessmentFailureClass(t *testing.T) {
 	tests := []struct {
 		name string

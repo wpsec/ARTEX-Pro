@@ -1877,7 +1877,7 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 		}
 		output, parseErr = parseMessage(message)
 		if parseErr != nil {
-			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), fmt.Errorf("%w: %v", errTargetHoneypotLLMInvalidOutput, parseErr)
+			return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), fmt.Errorf("%w: %w", errTargetHoneypotLLMInvalidOutput, parseErr)
 		}
 		return output, int(time.Since(started).Milliseconds()), nil
 	}
@@ -1893,7 +1893,7 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 	}
 	output, parseErr = parseMessage(message)
 	if parseErr != nil {
-		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), fmt.Errorf("%w: %v", errTargetHoneypotLLMInvalidOutput, parseErr)
+		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), fmt.Errorf("%w: %w", errTargetHoneypotLLMInvalidOutput, parseErr)
 	}
 	return output, int(time.Since(started).Milliseconds()), nil
 }
