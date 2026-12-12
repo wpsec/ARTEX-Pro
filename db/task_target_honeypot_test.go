@@ -1033,8 +1033,29 @@ func TestActiveHoneypotProbeAttemptResolvesExactAnchoredCandidate(t *testing.T) 
 	if _, matched, err := assets.TaskTargetHoneypotProbeTargetForActiveAttempt(task.ID, intentID, riskID+1); err != nil || matched {
 		t.Fatalf("unrelated risk resolved as active: matched=%v err=%v", matched, err)
 	}
-	if err := assets.FinishTaskTargetHoneypotProbe(task.ID, intentID, riskID, attempt, "failed", TaskTargetHoneypotProbeErrorRunnerError); err != nil {
-		t.Fatalf("finish first attempt: %v", err)
+	errorClasses := []string{
+		TaskTargetHoneypotProbeErrorRunnerError,
+		TaskTargetHoneypotProbeErrorRunnerUnavailable,
+		TaskTargetHoneypotProbeErrorRunnerTransport,
+		TaskTargetHoneypotProbeErrorRunnerRejected,
+		TaskTargetHoneypotProbeErrorTimeout,
+		TaskTargetHoneypotProbeErrorCancelled,
+		TaskTargetHoneypotProbeErrorResponse,
+		TaskTargetHoneypotProbeErrorCoveragePersist,
+	}
+	for index, errorClass := range errorClasses {
+		if index > 0 {
+			if _, err := d.Exec(`UPDATE task_target_honeypots SET probe_status='running', probe_attempts=1 WHERE id=$1`, riskID); err != nil {
+				t.Fatalf("reset active probe attempt for %s: %v", errorClass, err)
+			}
+		}
+		if err := assets.FinishTaskTargetHoneypotProbe(task.ID, intentID, riskID, attempt, "failed", errorClass); err != nil {
+			t.Fatalf("finish probe attempt with %s: %v", errorClass, err)
+		}
+		finished, err := scanTaskTargetHoneypot(d.QueryRow(`SELECT `+taskTargetHoneypotCols+` FROM task_target_honeypots WHERE id=$1`, riskID))
+		if err != nil || finished.ProbeErrorClass != errorClass {
+			t.Fatalf("persist probe error class %s: record=%+v err=%v", errorClass, finished, err)
+		}
 	}
 	attempt, err = assets.ClaimTaskTargetHoneypotProbe(task.ID, intentID, riskID)
 	if err != nil || attempt != 2 {
