@@ -54,3 +54,10 @@ Docker 本地诊断包（未上传）采集时记录 `vmRunning=true`，同时 A
 - `~/Applications/Docker.app` 4.102.0 的 backend 日志记录 15:07:20 进入 `Docker Desktop is resuming`，并请求停止 `linux/virtualization-framework` VM；关闭 IPC 等待两分钟后超时，虚拟化进程于 15:09:20 被显式取消。新 VM 于 15:13 启动，目前 backend、VM 和 Engine 仍在运行，未发现 15:13 后再次退出。
 - 这说明弹窗对应恢复流程期间 VM 停止；日志没有记录触发恢复或 VM 停止的底层 VMM 错误。没有证据表明 ARTEX 扫描导致这次 VM 停止。
 - 本轮没有启动 ARTEX 容器或扫描任务。既有目标扫描授权窗口已结束，启动服务前需避免恢复过期任务。
+
+## 18:57 启动状态复核
+
+- Docker Engine socket 不存在，`docker ps` 无法连接；Docker Desktop backend 进程仍在，但未发现 virtualization VM 进程。
+- Desktop 启动流程仍有 `osascript` 等待 macOS 管理员授权“配置特权端口映射”。授权尚未完成，因此 Engine 和容器状态当前不可查询。
+- 本轮没有找到新的 VM 崩溃报告。这个启动授权等待解释了当前 Engine 未恢复，但不能据此解释截图中更早的 `Internal Virtualization error` 根因。
+- 本次没有重置 Docker、删除容器或修改数据卷，也没有启动 ARTEX 任务或扫描。恢复启动仍需完成本机 macOS 授权。
