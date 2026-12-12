@@ -108,6 +108,41 @@ func TestTargetHoneypotFeatureSnapshotKeepsReusableFeaturesWithoutRawEvidence(t 
 	}
 }
 
+func TestTargetHoneypotFeatureSnapshotAcceptsBoundedUnlistedProtocol(t *testing.T) {
+	t.Parallel()
+	signal := agent.TargetHoneypotSignal{
+		TaskID: 41, IntentID: 72, AssetID: 9, Port: 5683, Scheme: "tcp",
+		ApplicationProtocol: " CoAP v2/custom ", Signal: "service_observation", Confidence: "low",
+	}
+	encoded, err := targetHoneypotFeatureSnapshot("worker", signal, nil)
+	if err != nil {
+		t.Fatalf("create feature snapshot for an unlisted protocol: %v", err)
+	}
+	var snapshot targetHoneypotFeatureSnapshotV1
+	if err := json.Unmarshal(encoded, &snapshot); err != nil {
+		t.Fatalf("decode feature snapshot: %v", err)
+	}
+	if snapshot.Endpoint.ApplicationProtocol != "coap_v2/custom" {
+		t.Fatalf("application protocol=%q, want normalized generic token", snapshot.Endpoint.ApplicationProtocol)
+	}
+
+	signal.ApplicationProtocol = "redis://user:secret@host"
+	encoded, err = targetHoneypotFeatureSnapshot("worker", signal, nil)
+	if err != nil {
+		t.Fatalf("unsafe optional protocol metadata should not reject the snapshot: %v", err)
+	}
+	if strings.Contains(string(encoded), "secret") || strings.Contains(string(encoded), "host") {
+		t.Fatalf("unsafe protocol metadata was persisted: %s", encoded)
+	}
+	snapshot = targetHoneypotFeatureSnapshotV1{}
+	if err := json.Unmarshal(encoded, &snapshot); err != nil {
+		t.Fatalf("decode sanitized feature snapshot: %v", err)
+	}
+	if snapshot.Endpoint.ApplicationProtocol != "" {
+		t.Fatalf("unsafe protocol metadata should be omitted, got %q", snapshot.Endpoint.ApplicationProtocol)
+	}
+}
+
 func TestTargetHoneypotFeatureHeaderNamesAreSortedAndBounded(t *testing.T) {
 	t.Parallel()
 	got := targetHoneypotFeatureHeaderNames(map[string]string{

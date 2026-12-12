@@ -249,7 +249,7 @@ func targetHoneypotFeatureSnapshot(source string, signal agent.TargetHoneypotSig
 	signal.Signal = strings.ToLower(strings.TrimSpace(signal.Signal))
 	signal.Confidence = strings.ToLower(strings.TrimSpace(signal.Confidence))
 	signal.Scheme = strings.ToLower(strings.TrimSpace(signal.Scheme))
-	signal.ApplicationProtocol = strings.ToLower(strings.TrimSpace(signal.ApplicationProtocol))
+	signal.ApplicationProtocol = strings.ToLower(targetHoneypotFeatureProtocolToken(signal.ApplicationProtocol, 64))
 	if signal.Scheme == "" {
 		signal.Scheme = "unknown"
 	}
@@ -259,8 +259,7 @@ func targetHoneypotFeatureSnapshot(source string, signal agent.TargetHoneypotSig
 		!validTargetHoneypotFeatureLabel(signal.Confidence, "low", "medium", "high") || signal.Port < 0 || signal.Port > 65535 {
 		return nil, db.ErrTaskTargetHoneypotInvalid
 	}
-	if !validTargetHoneypotFeatureLabel(signal.Scheme, "http", "https", "tcp", "unknown") ||
-		!validTargetHoneypotFeatureLabel(signal.ApplicationProtocol, "", "redis", "mysql", "postgresql", "mongodb", "mssql", "ssh", "smtp", "ftp", "telnet", "dns", "ldap", "amqp", "memcached", "kafka", "mqtt") {
+	if !validTargetHoneypotFeatureLabel(signal.Scheme, "http", "https", "tcp", "unknown") {
 		return nil, db.ErrTaskTargetHoneypotInvalid
 	}
 
