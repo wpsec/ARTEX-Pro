@@ -131,6 +131,92 @@ function getToken(): string | null {
   return token;
 }
 
+const SETTINGS_CACHE_TTL_MS = 5_000;
+let settingsSnapshot: Settings | null = null;
+let settingsSnapshotToken: string | null = null;
+let settingsSnapshotAt = 0;
+let settingsRequest: Promise<Settings> | null = null;
+let settingsRequestToken: string | null = null;
+let settingsGeneration = 0;
+
+function clearSettingsSnapshot(): void {
+  settingsSnapshot = null;
+  settingsSnapshotToken = null;
+  settingsSnapshotAt = 0;
+  settingsRequest = null;
+  settingsRequestToken = null;
+  settingsGeneration += 1;
+}
+
+function syncSettingsSnapshotSession(): string | null {
+  const token = getToken();
+  if (settingsSnapshotToken !== token) {
+    clearSettingsSnapshot();
+    settingsSnapshotToken = token;
+  }
+  return token;
+}
+
+function cacheSettingsSnapshot(settings: Settings, token: string | null): void {
+  if (typeof window === "undefined" || !token || syncSettingsSnapshotSession() !== token) return;
+  settingsSnapshot = settings;
+  settingsSnapshotToken = token;
+  settingsSnapshotAt = Date.now();
+}
+
+function fetchSettings(): Promise<Settings> {
+  if (typeof window === "undefined") return get<Settings>("/settings");
+
+  const token = syncSettingsSnapshotSession();
+  if (settingsSnapshot && Date.now() - settingsSnapshotAt < SETTINGS_CACHE_TTL_MS) {
+    return Promise.resolve(settingsSnapshot);
+  }
+  if (settingsRequest && settingsRequestToken === token) return settingsRequest;
+
+  const generation = settingsGeneration;
+  const request = get<Settings>("/settings")
+    .then((settings) => {
+      if (generation === settingsGeneration) cacheSettingsSnapshot(settings, token);
+      return settings;
+    })
+    .finally(() => {
+      if (settingsRequest === request) {
+        settingsRequest = null;
+        settingsRequestToken = null;
+      }
+    });
+  settingsRequest = request;
+  settingsRequestToken = token;
+  return request;
+}
+
+function fetchAndCacheSettings(patch: Partial<Settings>): Promise<Settings> {
+  const token = typeof window === "undefined" ? null : syncSettingsSnapshotSession();
+  const generation = ++settingsGeneration;
+  settingsRequest = null;
+  settingsRequestToken = null;
+  settingsSnapshotAt = 0;
+  return put<Settings>("/settings", patch).then((settings) => {
+    if (generation === settingsGeneration) {
+      settingsGeneration += 1;
+      cacheSettingsSnapshot(settings, token);
+    }
+    return settings;
+  });
+}
+
+function getCachedSettingsSnapshot(): Settings | null {
+  if (typeof window === "undefined") return null;
+  syncSettingsSnapshotSession();
+  return settingsSnapshot;
+}
+
+function hasFreshSettingsSnapshot(): boolean {
+  if (typeof window === "undefined") return false;
+  syncSettingsSnapshotSession();
+  return settingsSnapshot !== null && Date.now() - settingsSnapshotAt < SETTINGS_CACHE_TTL_MS;
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   const token = getToken();
@@ -144,6 +230,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (r.status === 401) {
     if (typeof window !== "undefined") {
+      clearSettingsSnapshot();
       localStorage.removeItem(AUTH_TOKEN_KEY);
       clearAuthCookie(window.location.port);
       window.location.href = "/login";
@@ -1024,8 +1111,10 @@ export const api = {
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
 
   // ---- app settings (runtime toggles) ----
-  settings: () => get<Settings>(`/settings`),
-  setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  settings: fetchSettings,
+  cachedSettings: getCachedSettingsSnapshot,
+  settingsCacheIsFresh: hasFreshSettingsSnapshot,
+  setSettings: fetchAndCacheSettings,
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;

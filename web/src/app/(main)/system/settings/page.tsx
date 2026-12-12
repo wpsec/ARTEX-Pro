@@ -17,6 +17,32 @@ import type { HoneypotAvoidanceMetrics, Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 
+const useIsomorphicLayoutEffect = typeof window === "undefined" ? React.useEffect : React.useLayoutEffect;
+const settingsSkeletonCards = ["settings-1", "settings-2", "settings-3", "settings-4", "settings-5", "settings-6"];
+
+function SettingsLoading() {
+  return (
+    <div
+      role="status"
+      aria-label="正在读取系统配置"
+      aria-busy="true"
+      className="columns-1 gap-4 md:gap-6 lg:columns-2"
+    >
+      {settingsSkeletonCards.map((id) => (
+        <div
+          key={id}
+          className="mb-4 break-inside-avoid space-y-4 rounded-xl border p-6 md:mb-6"
+        >
+          <div className="h-5 w-36 animate-pulse rounded bg-muted" />
+          <div className="h-4 w-full animate-pulse rounded bg-muted" />
+          <div className="h-4 w-4/5 animate-pulse rounded bg-muted" />
+          <div className="h-9 w-1/2 animate-pulse rounded bg-muted" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
@@ -33,6 +59,9 @@ export default function SystemSettingsPage() {
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
+  const [hasSettingsSnapshot, setHasSettingsSnapshot] = React.useState(false);
+  const [settingsError, setSettingsError] = React.useState("");
+  const settingsLoadSequence = React.useRef(0);
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
@@ -73,6 +102,14 @@ export default function SystemSettingsPage() {
     setHoneypotAvoidanceMetrics(s.honeypot_avoidance_metrics ?? null);
   }, []);
 
+  useIsomorphicLayoutEffect(() => {
+    const cached = api.cachedSettings();
+    if (!cached) return;
+    apply(cached);
+    setHasSettingsSnapshot(true);
+    if (api.settingsCacheIsFresh()) setLoaded(true);
+  }, [apply]);
+
   const saveWorkers = () => {
     const n = Number(workers);
     if (!Number.isInteger(n) || n <= 0) {
@@ -111,13 +148,29 @@ export default function SystemSettingsPage() {
       .finally(() => setSaving(false));
   };
 
-  React.useEffect(() => {
-    api
-      .settings()
-      .then(apply)
-      .catch(() => undefined)
-      .finally(() => setLoaded(true));
+  const loadSettings = React.useCallback(async () => {
+    const sequence = ++settingsLoadSequence.current;
+    setSettingsError("");
+    if (!api.settingsCacheIsFresh()) setLoaded(false);
+    try {
+      const settings = await api.settings();
+      if (sequence !== settingsLoadSequence.current) return;
+      apply(settings);
+      setHasSettingsSnapshot(true);
+      setLoaded(true);
+    } catch (error: unknown) {
+      if (sequence === settingsLoadSequence.current) {
+        setSettingsError(error instanceof Error ? error.message : "未知错误");
+      }
+    }
   }, [apply]);
+
+  React.useEffect(() => {
+    void loadSettings();
+    return () => {
+      settingsLoadSequence.current += 1;
+    };
+  }, [loadSettings]);
 
   const toggleTraffic = (v: boolean) => {
     setTrafficCapture(v); // optimistic
@@ -293,11 +346,45 @@ export default function SystemSettingsPage() {
         <p className="text-muted-foreground text-sm">全局运行时开关</p>
       </div>
 
+      {!hasSettingsSnapshot && !settingsError ? <SettingsLoading /> : null}
+      {!hasSettingsSnapshot && settingsError ? (
+        <Card>
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 py-5">
+            <p role="alert" className="text-sm text-destructive">
+              读取系统配置失败：{settingsError}
+            </p>
+            <Button
+              variant="outline"
+              onClick={() => void loadSettings()}
+            >
+              重试
+            </Button>
+          </CardContent>
+        </Card>
+      ) : null}
+      {hasSettingsSnapshot && !loaded ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3"
+          role={settingsError ? "alert" : "status"}
+        >
+          <p className={settingsError ? "text-sm text-destructive" : "text-muted-foreground text-sm"}>
+            {settingsError
+              ? `读取最新配置失败：${settingsError}。当前缓存配置暂不可编辑。`
+              : "正在同步最新配置…"}
+          </p>
+          {settingsError ? (
+            <Button variant="outline" onClick={() => void loadSettings()}>
+              重试
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* 多列而非 grid：网络搜索卡片比其余高数倍，且高度随所选后端变化（brave/tavily
           的 key 输入是条件渲染）。grid 会按最高的一张撑满整行、在旁边留下大片空白，
           多列则自动按内容高度平衡填充。卡片间距靠 mb 而非 gap——多列布局下
           column-gap 只管列间距，行间距要由子元素自己给。 */}
-      <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
+      <div hidden={!hasSettingsSnapshot} className="columns-1 gap-4 md:gap-6 lg:columns-2">
         <UpdateCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
