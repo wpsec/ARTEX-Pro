@@ -142,6 +142,10 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 		switch status {
 		case TaskTargetHoneypotStatusSuspected:
 			if signal == "service_observation" {
+				if reviewed && review.Verdict == "inconclusive" {
+					state.inconclusive = true
+					matches = matches || filter == "inconclusive"
+				}
 				switch llmAssessment {
 				case "suspected":
 					state.suspicious = true
@@ -155,6 +159,8 @@ func (d *DB) TaskTargetHoneypotAuditFiltered(taskID int64, filter string) (TaskT
 						matches = matches || filter == "pending"
 					} else {
 						state.candidate = true
+						state.pending = true
+						matches = matches || filter == "pending"
 						if filter == "candidates" {
 							state.candidateIDs = append(state.candidateIDs, id)
 						}

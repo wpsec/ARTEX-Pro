@@ -253,6 +253,8 @@ const taskTargetHoneypotCols = `id, task_id, asset_id, intent_id, source, signal
 
 const taskTargetHoneypotRiskCols = `risk.id, risk.task_id, risk.asset_id, risk.intent_id, risk.source, risk.signal, risk.confidence, risk.status, risk.block_rule_id, risk.created_at, risk.updated_at, risk.verified_at, risk.verification_basis, risk.avoided_at, risk.isolated_at, risk.resolved_at, risk.target_port, risk.target_scheme, risk.application_protocol, risk.probe_status, risk.probe_attempts, risk.probe_started_at, risk.probe_completed_at, risk.probe_error_class`
 
+const taskTargetHoneypotInsertReturningCols = `task_target_honeypots.id, task_target_honeypots.task_id, task_target_honeypots.asset_id, task_target_honeypots.intent_id, task_target_honeypots.source, task_target_honeypots.signal, task_target_honeypots.confidence, task_target_honeypots.status, task_target_honeypots.block_rule_id, task_target_honeypots.created_at, task_target_honeypots.updated_at, task_target_honeypots.verified_at, task_target_honeypots.verification_basis, task_target_honeypots.avoided_at, task_target_honeypots.isolated_at, task_target_honeypots.resolved_at, task_target_honeypots.target_port, task_target_honeypots.target_scheme, task_target_honeypots.application_protocol, task_target_honeypots.probe_status, task_target_honeypots.probe_attempts, task_target_honeypots.probe_started_at, task_target_honeypots.probe_completed_at, task_target_honeypots.probe_error_class`
+
 func (d *DB) TaskTargetHoneypotByID(taskID, riskID int64) (*TaskTargetHoneypot, error) {
 	if taskID <= 0 || riskID <= 0 {
 		return nil, fmt.Errorf("%w: task and risk ids must be positive", ErrTaskTargetHoneypotInvalid)
@@ -289,7 +291,7 @@ func (d *DB) listTaskTargetHoneypots(taskID int64, includeResolved bool) ([]*Tas
 			FROM task_target_honeypots
 			WHERE task_id=$1`
 	if !includeResolved {
-		query += ` AND (signal <> 'service_observation' OR status <> 'resolved')`
+		query += ` AND status <> 'resolved'`
 	}
 	query += ` ORDER BY updated_at DESC, id DESC`
 	rows, err := d.Query(query, taskID)
@@ -348,7 +350,7 @@ func (d *DB) ListTaskTargetHoneypotsFilteredPage(taskID int64, assetIDs []int64,
 		}
 	}
 	where, args := "task_target_honeypots.task_id=$1", []any{taskID}
-	if matchingIDs == nil {
+	if matchingIDs == nil && strings.TrimSpace(search) == "" {
 		where += ` AND (
 				task_target_honeypots.signal <> 'service_observation' OR (
 					task_target_honeypots.status='suspected' AND EXISTS (
@@ -781,11 +783,11 @@ func recordTaskTargetHoneypot(queryer taskTargetHoneypotQueryer, input TaskTarge
 		      OR task_target_honeypots.confidence IS DISTINCT FROM EXCLUDED.confidence
 		      OR task_target_honeypots.application_protocol IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.application_protocol,''), task_target_honeypots.application_protocol)
 		   ))
-	RETURNING `+taskTargetHoneypotCols,
+	RETURNING `+taskTargetHoneypotInsertReturningCols,
 		input.TaskID, input.AssetID, input.IntentID, input.Source, input.Signal, input.Confidence, input.Port, input.Scheme, applicationProtocol))
 	if errors.Is(err, sql.ErrNoRows) {
 		risk, lookupErr := scanTaskTargetHoneypot(queryer.QueryRow(`
-				SELECT `+taskTargetHoneypotCols+`
+				SELECT `+taskTargetHoneypotRiskCols+`
 				FROM task_target_honeypots risk
 				JOIN tasks task ON task.id=risk.task_id AND task.deleted_at IS NULL
 				JOIN assets asset ON asset.id=risk.asset_id AND task.id=ANY(asset.task_ids)

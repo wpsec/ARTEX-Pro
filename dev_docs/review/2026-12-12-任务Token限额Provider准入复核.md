@@ -21,5 +21,8 @@
 - `go test ./server -run '^TestTaskTokenUsageUnavailablePausesInMemory$' -count=1`：通过。
 - `go vet ./server ./llmrec`、`git diff --check`：通过。
 - `pnpm --dir web exec vitest run src/lib/token-limit.test.ts` 未运行：当前 web workspace 未安装 `vitest` 命令。
-- `go test ./server -run '^(TestTaskTokenBudgetPausesAndCreatesAlertAtLimit|TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel)$' -count=1 -v` 未通过：通知测试初始化因缺少 `ARTEX_PG_DSN` / `server/config.json` 数据库配置而退出；预算暂停集成测试被跳过。
-- 本地 PostgreSQL 集成测试与通知 Webhook 端到端验收未完成；Docker Engine 不可用。本次没有部署或发送真实通知。
+- 本轮使用独立临时 PostgreSQL 16 容器补跑 `TestTaskTokenUsageUnavailablePausesInMemory`、`TestTaskTokenBudgetPausesAndCreatesAlertAtLimit` 和 `TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel`：通过。通知测试使用本机假 Webhook，不发送真实通知。
+- `go test -race ./llmrec ./server -run 'TestTaskAdmissionLeaseSpansUsageRecording|TestTaskAdmission|TestTaskTokenGate|TestTaskTokenBudget' -count=1`：通过。
+- `go test ./db -run 'TargetHoneypot|TaskTargetHoneypot' -count=1`、`go test ./server -run 'TargetHoneypot|TaskTargetHoneypot' -count=1`、`go test ./report -count=1`：通过；`go vet ./...`：通过。
+- 后续在 `GODEBUG=netdns=go`、本机 PostgreSQL 16 下执行 `go test -p 1 ./...`：除服务端两项集成测试外通过。失败项为 `TestCoreTaskLifecyclePG`（目标节点未生成）和 `TestDiscoverTaskAttackSurfaceIntegration`（FOFA 请求组合断言不匹配）；蜜罐审计回归已在本轮修复并通过。GitHub CI 使用 PostgreSQL 17，本轮未触发 GitHub Actions。
+- 临时数据库仅供本次测试，测试后关闭。未部署新版本，也未访问蜜罐靶场。

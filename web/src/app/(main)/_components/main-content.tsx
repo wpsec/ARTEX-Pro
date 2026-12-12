@@ -43,6 +43,8 @@ export function MainContent({ children }: { children: ReactNode }) {
       .health()
       .then((h) => setVersion((h.version ?? "").replace(/^v(?=\d)/, "")))
       .catch(() => setVersion(""));
+
+    void api.settings().catch(() => console.warn("系统配置预加载失败"));
   }, []);
 
   return (

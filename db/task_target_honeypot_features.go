@@ -77,7 +77,7 @@ func (d *DB) CreateTaskTargetHoneypotFeatureSnapshot(input TaskTargetHoneypotFea
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('target-honeypot-feature:' || $1::text, 0))`, input.RiskID); err != nil {
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('target-honeypot-feature:' || $1, 0))`, fmt.Sprint(input.RiskID)); err != nil {
 		return false, err
 	}
 	var riskExists bool

@@ -64,6 +64,10 @@ func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *
 	if err != nil {
 		t.Fatal(err)
 	}
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{"description": "检查目标服务"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if _, err := d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
 			t.Errorf("delete fixture task: %v", err)
@@ -73,14 +77,14 @@ func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *
 		}
 	})
 	risk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
-		TaskID: task.ID, AssetID: assetID, IntentID: 72391, Port: 8443, Scheme: "https",
+		TaskID: task.ID, AssetID: assetID, IntentID: intentID, Port: 8443, Scheme: "https",
 		Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	input := TaskTargetHoneypotFeatureSnapshotInput{
-		TaskID: task.ID, RiskID: risk.ID, IntentID: 72391, FeatureVersion: "v1", Features: []byte(`{"status":200}`),
+		TaskID: task.ID, RiskID: risk.ID, IntentID: intentID, FeatureVersion: "v1", Features: []byte(`{"status":200}`),
 	}
 	created, err := d.CreateTaskTargetHoneypotFeatureSnapshot(input)
 	if err != nil || !created {
@@ -104,7 +108,7 @@ func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *
 	for index := 0; index < maxTaskTargetHoneypotFeatureSnapshotsRisk; index++ {
 		features := []byte(fmt.Sprintf(`{"observation":%d}`, index))
 		if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
-			TaskID: task.ID, RiskID: risk.ID, IntentID: 72391, FeatureVersion: "v1", Features: features,
+			TaskID: task.ID, RiskID: risk.ID, IntentID: intentID, FeatureVersion: "v1", Features: features,
 		}); err != nil {
 			t.Fatalf("add bounded snapshot %d: %v", index, err)
 		}
@@ -139,6 +143,10 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 	if err != nil {
 		t.Fatal(err)
 	}
+	intentID, err := d.Exploration(trainingTask.ExplorationID).AddIntent(map[string]any{"description": "核验目标服务"}, 1, []int64{assetID}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if _, err := d.Exec(`DELETE FROM tasks WHERE id IN ($1,$2)`, trainingTask.ID, targetTask.ID); err != nil {
 			t.Errorf("delete fixture tasks: %v", err)
@@ -148,7 +156,6 @@ func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots
 		}
 	})
 
-	const intentID = int64(72392)
 	reviewedRisk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
 		TaskID: trainingTask.ID, AssetID: assetID, IntentID: intentID, Port: 9200, Scheme: "http",
 		Source: "worker", Signal: "inconsistent_service", Confidence: "medium",

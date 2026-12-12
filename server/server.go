@@ -154,12 +154,13 @@ type Server struct {
 	// workerCommandRunner is installed only when the deployment configured a
 	// dedicated Runner endpoint. It is immutable after startup so a task's saved
 	// 蜜罐识别与规避策略不能在任务运行中切换执行边界。
-	workerCommandRunner agent.WorkerCommandRunner
-	taskRunners         atomic.Pointer[taskRunnerSnapshot]
-	systemMonitor       atomic.Pointer[systemMonitorSample]
-	systemWorkspace     atomic.Pointer[systemWorkspaceSample]
-	taskBoundMu         sync.Mutex
-	taskBoundRuns       map[int64]map[*taskBoundRun]struct{}
+	workerCommandRunner  agent.WorkerCommandRunner
+	cachedSandboxMetrics atomic.Pointer[sandboxMetricsCache]
+	taskRunners          atomic.Pointer[taskRunnerSnapshot]
+	systemMonitor        atomic.Pointer[systemMonitorSample]
+	systemWorkspace      atomic.Pointer[systemWorkspaceSample]
+	taskBoundMu          sync.Mutex
+	taskBoundRuns        map[int64]map[*taskBoundRun]struct{}
 	// sandboxEgressPolicyToken authenticates only the separate egress gateway.
 	// It is neither a console credential nor available to task Runners.
 	sandboxEgressPolicyToken string
@@ -169,6 +170,11 @@ type Server struct {
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
+}
+
+type sandboxMetricsCache struct {
+	metrics    runner.SandboxMetrics
+	observedAt time.Time
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -3959,14 +3965,11 @@ func (s *Server) honeypotAvoidanceMetrics() map[string]any {
 		payload["network_denied_count"] = counts.NetworkDeniedCount
 		payload["circuit_breaker_count"] = counts.CircuitBreakerCount
 	}
-	provider, ok := s.workerCommandRunner.(agent.DedicatedWorkerRunnerMetrics)
-	if !ok {
+	if !agent.IsDedicatedWorkerCommandRunner(s.workerCommandRunner) {
 		return payload
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	metrics, err := provider.SandboxMetrics(ctx)
-	if err != nil {
+	metrics, fresh := s.latestSandboxMetrics()
+	if !fresh {
 		return payload
 	}
 	payload["available"] = true
@@ -3985,6 +3988,18 @@ func (s *Server) honeypotAvoidanceMetrics() map[string]any {
 }
 
 const sandboxMetricsPollInterval = 15 * time.Second
+const sandboxMetricsCacheMaxAge = 45 * time.Second
+
+func (s *Server) latestSandboxMetrics() (runner.SandboxMetrics, bool) {
+	if s == nil {
+		return runner.SandboxMetrics{}, false
+	}
+	sample := s.cachedSandboxMetrics.Load()
+	if sample == nil || time.Since(sample.observedAt) > sandboxMetricsCacheMaxAge {
+		return runner.SandboxMetrics{}, false
+	}
+	return sample.metrics, true
+}
 
 // collectSandboxMetricsLoop keeps lifecycle records durable without assigning
 // database access to the Supervisor or any Worker container.
@@ -4020,6 +4035,8 @@ func (s *Server) collectSandboxMetrics() {
 	if err != nil {
 		return
 	}
+	metrics.Tasks = append([]runner.SandboxTaskMetric(nil), metrics.Tasks...)
+	s.cachedSandboxMetrics.Store(&sandboxMetricsCache{metrics: metrics, observedAt: time.Now()})
 	s.observeTaskRunners(metrics, time.Now())
 	inputs := make([]db.TaskSandboxMetricInput, 0, len(metrics.Tasks))
 	for _, metric := range metrics.Tasks {
