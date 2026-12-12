@@ -1861,10 +1861,8 @@ func requestTargetHoneypotLLMOutput(ctx context.Context, provider llm.Provider, 
 		return output, int(time.Since(started).Milliseconds()), nil
 	}
 
-	request.Tools = nil
-	request.System[len(request.System)-1] = targetHoneypotLLMTextFormatRetrySystem
 	request.Messages = append(request.Messages, targetHoneypotLLMFormatRetryFeedback(parseErr))
-	message, _, _, retryErr := provider.Complete(ctx, request)
+	message, _, _, retryErr := provider.Complete(agent.WithRequiredToolChoice(ctx, targetHoneypotLLMOutputToolName), request)
 	if retryErr != nil {
 		return targetHoneypotLLMOutput{}, int(time.Since(started).Milliseconds()), retryErr
 	}

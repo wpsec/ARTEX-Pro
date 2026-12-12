@@ -1825,7 +1825,7 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 	}
 	valid := `{"assessment":"confirmed_honeypot","confidence":"high","supporting_signal_ids":["target_honeypot:interaction_trap"],"counter_signal_ids":[],"recommended_verification":"none","reason_code":"confirmed_honeypot_evidence","adversarial_analysis":"直接交互包含明确诱捕行为。认证、代理或版本差异无法解释它。蜜罐解释胜出，因此确认。"}`
 	provider := &honeypotResponseSequenceProvider{
-		responses: []string{"<svg></svg>", valid},
+		toolInputs: map[int][]byte{0: []byte(`{"assessment":"suspected"}`), 1: []byte(valid)},
 	}
 	output, _, err := requestTargetHoneypotLLMOutput(context.Background(), provider, []byte(`{"fixture":true}`), summary, 512)
 	if err != nil || output.Assessment != "confirmed_honeypot" || len(provider.requests) != 2 {
@@ -1847,9 +1847,11 @@ func TestRequestTargetHoneypotLLMOutputRetriesInvalidFormatOnce(t *testing.T) {
 		provider.requests[1].System[6] != targetHoneypotLLMActivityMatchBasisSystem ||
 		provider.requests[1].System[7] != targetHoneypotLLMAssetAnchorSystem ||
 		provider.requests[1].System[8] != targetHoneypotLLMIPAssetSystem ||
-		provider.requests[1].System[9] != targetHoneypotLLMTextFormatRetrySystem ||
-		len(provider.requests[0].Tools) != 1 || len(provider.requests[1].Tools) != 0 ||
-		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() {
+		provider.requests[1].System[9] != targetHoneypotLLMToolSystem ||
+		len(provider.requests[0].Tools) != 1 || len(provider.requests[1].Tools) != 1 ||
+		len(provider.requests[1].Messages) != 2 ||
+		provider.requests[1].Messages[0].Text() != provider.requests[0].Messages[0].Text() ||
+		!strings.Contains(provider.requests[1].Messages[1].Text(), "上一轮输出未通过格式校验") {
 		t.Fatalf("format retry system/evidence mismatch: first_system=%d second_system=%d", len(provider.requests[0].System), len(provider.requests[1].System))
 	}
 	if !strings.Contains(targetHoneypotLLMSystem, "adversarial_analysis") ||
