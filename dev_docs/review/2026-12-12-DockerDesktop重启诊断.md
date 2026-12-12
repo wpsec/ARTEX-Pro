@@ -32,3 +32,5 @@
 ## 当前判断
 
 Docker Desktop/VM 异常与 ARTEX 容器启动失败是两个已观察到的故障层次。Docker Desktop 已恢复运行，但根因尚不能仅凭当前日志确认；重复出现时需要保留异常窗口中的原始 VM 日志或 Docker Diagnostics，才能区分 Apple 虚拟化层崩溃、宿主进程退出及其他原因。ARTEX 容器尚未通过功能验收。
+
+Docker 本地诊断包（未上传）采集时记录 `vmRunning=true`，同时 ARTEX 容器的 Docker API `/start` 调用仍在 Compose 请求中等待；容器状态仍为 `created`。诊断包内没有找到 `Internal Virtualization error` 或 `VM has stopped` 记录，未能补足更早异常的根因。
