@@ -33,9 +33,9 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 
 生产部署默认启用 Sandbox Supervisor 与受控 egress；它们是反蜜罐任务的执行边界，不是可选附加组件。支持 Linux amd64/arm64 Docker daemon；macOS 或 Windows 上的 Docker Desktop 使用其 Linux daemon 自动选择匹配镜像：
 
-首次 Docker 安装运行 `./install.sh` 并选择 `1`。安装器默认准备并启动 ARTEX-Pro、Sandbox Supervisor 与受控 egress；首次运行会创建本地 Sandbox 配置、从 ARTEX-Pro 镜像固定 Sandbox digest，并初始化 mTLS 证书与随机令牌。已有 `.env.sandbox` 和完整证书材料会沿用；检测到不完整材料时会停止，避免覆盖。选项 `2` 是本地开发运行，不部署 Sandbox。
+首次 Docker 安装运行 `./install.sh` 并选择 `1`。安装器默认准备并启动 ARTEX-Pro、Sandbox Supervisor 与受控 egress；首次运行会创建本地 Sandbox 配置、从 ARTEX-Pro 镜像固定 Sandbox digest，并初始化 mTLS 证书与随机令牌。有效材料会沿用；缺失、过期或权限不正确的材料会由部署流程自动重新生成。选项 `2` 是本地开发运行，不部署 Sandbox。
 
-需要手动部署或自定义 Sandbox 路径时，先准备以下配置与证书，再运行 `scripts/deploy.sh`：
+需要手动部署或自定义 Sandbox 路径时，先准备以下配置，再运行 `scripts/deploy.sh`：
 
 ```bash
 cp .env.example .env
@@ -43,25 +43,26 @@ cp .env.sandbox.example .env.sandbox
 chmod 600 .env .env.sandbox
 ```
 
-在 `.env` 设置数据库密码；在 `.env.sandbox` 填写绝对宿主机路径、受保护网段和带 Digest 的发布镜像。初始化一次 mTLS 证书与令牌后，使用默认部署入口：
+在 `.env` 设置数据库密码；在 `.env.sandbox` 填写绝对宿主机路径、受保护网段和带 Digest 的发布镜像。部署入口会自动准备并检查 mTLS 证书与令牌：
 
 ```bash
-sudo scripts/generate-sandbox-tls.sh <ARTEX_SANDBOX_HOST_DIR 的绝对路径>
 scripts/deploy.sh config
 scripts/deploy.sh
 ```
+
+证书和令牌有效时会继续使用；缺失、过期、证书链错误或文件权限不符合服务账户时，脚本会自动重新生成并在启动时挂载新材料。生成或修复需要管理员权限，脚本会调用 `sudo`；无需手动排查或运行证书命令。
 
 发布镜像必须先通过 `build.sh` 生成：该脚本会执行前端静态构建并以 `-tags embedui` 编译二进制。不要直接以普通 `go build ./cmd/artex` 产物构建发布容器；该二进制只适合搭配 Next.js 开发服务器，会使容器内的页面路由返回“前端未内嵌”。
 
 该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。四者位于固定控制网络：Supervisor 仅负责创建和回收任务 Runner，egress 是 Runner 唯一的目标访问出口；每个 Runner 另外使用独立内部网络，不能直接访问控制面。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
 
-部署入口会在容器健康后继续验证 ARTEX 到 Sandbox Supervisor 的 mTLS 连接和沙箱依赖状态，通过后才报告启动成功。证书缺失、过期或控制网络异常时，启动命令会返回失败并指出检查方向；可用 `scripts/deploy.sh doctor` 重试诊断。本地开发镜像覆盖配置需要在启动和诊断命令中都加 `--local`。
+部署入口会在容器健康后继续验证 ARTEX 到 Sandbox Supervisor 的 mTLS 连接和沙箱依赖状态，通过后才报告启动成功。`scripts/deploy.sh doctor` 可查看当前运行状态；本地开发镜像覆盖配置需要在启动和诊断命令中都加 `--local`。
 
 沙箱部署使用控制网络的固定地址解析内部服务名，原有 mTLS 继续校验服务身份。Docker 恢复后，常驻容器按重启策略启动，Supervisor 清理遗留 Runner 并重新检查依赖。创建隔离任务时，控制面会为临时连接故障或 Supervisor 尚未就绪等待最多 30 秒。只有就绪检查通过才会创建任务。Docker 停机期间沙箱无法执行，已经中断的 Runner 命令需要按任务状态处理。
 
 如果页面提示沙箱未就绪，在安装目录执行 `bash scripts/deploy.sh doctor` 查看容器状态和 mTLS 就绪结果。诊断只查询现有服务，失败时返回非零退出码。
 
-确认任务已结束或暂停后，执行 `bash scripts/deploy.sh recover` 恢复服务。脚本发现沙箱已就绪时直接退出。需要恢复时，脚本会检查活动 Runner，启动 PostgreSQL 并沿用现有容器和数据卷，再按当前配置重建三个沙箱相关服务。证书已过期时，管理员需先更新证书，再执行恢复。使用本地开发镜像部署沙箱时，恢复命令加 `--local`。
+确认任务已结束或暂停后，执行 `bash scripts/deploy.sh recover` 恢复服务。脚本发现沙箱已就绪时直接退出。需要恢复时，脚本会检查活动 Runner，启动 PostgreSQL 并沿用现有容器和数据卷，再按当前配置重建三个沙箱相关服务；证书材料也会在恢复前自动检查和修复。使用本地开发镜像部署沙箱时，恢复命令加 `--local`。
 
 本地直接运行后端时，需通过 `ARTEX_PG_DSN` 或 `config.json` 指向隔离数据库；不要将数据库凭据、LLM Key 或 Token 写入源码和文档。
 

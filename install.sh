@@ -140,49 +140,11 @@ prepare_sandbox_env(){
   chmod 600 "$sandbox_env"
 }
 
-ensure_sandbox_tls(){
-  local host_dir="$1" material path found=0 complete=1
-  [[ "$host_dir" = /* ]] || die "ARTEX_SANDBOX_HOST_DIR 必须是绝对路径"
-
-  local required_materials=(
-    certs/supervisor-ca.crt
-    certs/control-plane-client.crt certs/control-plane-client.key
-    certs/policy-server.crt certs/policy-server.key certs/policy-client-ca.crt
-    certs/egress-admin-server.crt certs/egress-admin-server.key certs/egress-admin-client-ca.crt
-    certs/policy-ca.crt certs/egress-policy-client.crt certs/egress-policy-client.key
-    certs/supervisor-server.crt certs/supervisor-server.key certs/supervisor-client-ca.crt
-    certs/egress-admin-ca.crt certs/supervisor-egress-client.crt certs/supervisor-egress-client.key
-    secrets/egress-admin.token secrets/policy.token
-  )
-  for material in "${required_materials[@]}"; do
-    [ -s "$host_dir/$material" ] || complete=0
-  done
-  [ -d "$host_dir/shared" ] && [ -d "$host_dir/snapshots" ] || complete=0
-  if [ "$complete" = 1 ]; then
-    return
-  fi
-
-  for path in certs secrets shared snapshots; do
-    if [ -e "$host_dir/$path" ]; then
-      found=1
-    fi
-  done
-  [ "$found" = 0 ] || die "Sandbox TLS/令牌目录不完整，拒绝覆盖；请检查 $host_dir 后再运行"
-
-  info "初始化 Sandbox mTLS 证书与随机令牌…"
-  if [ "$(id -u)" = 0 ]; then
-    "$root_dir/scripts/generate-sandbox-tls.sh" "$host_dir"
-  else
-    sudo "$root_dir/scripts/generate-sandbox-tls.sh" "$host_dir"
-  fi
-}
-
 # ── ① 全部 Docker ───────────────────────────────
 install_docker(){
   ensure_docker
   prepare_docker_env
   prepare_sandbox_env
-  ensure_sandbox_tls "$(config_value .env.sandbox ARTEX_SANDBOX_HOST_DIR)"
   info "启动 ARTEX-Pro、Sandbox Supervisor 与受控 egress…"
   "$root_dir/scripts/deploy.sh"
   ok "启动完成 → http://localhost:8787"

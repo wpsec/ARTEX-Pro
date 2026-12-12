@@ -46,6 +46,14 @@ jobs:
       - run: go test -p 1 ./...
       - run: go vet ./...
 
+  deployment-scripts:
+    name: Deployment scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash -n install.sh scripts/deploy.sh scripts/generate-sandbox-tls.sh
+      - run: sudo python3 scripts/test_sandbox_tls.py
+
   docker-wafw00f:
     name: wafw00f runtime image
     runs-on: ubuntu-latest

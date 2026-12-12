@@ -83,6 +83,80 @@ pinned_compose=("${compose[@]}")
 if [[ $use_local == 1 ]]; then
   compose+=(-f "$root_dir/docker-compose.local.yml")
 fi
+sandbox_tls_changed=0
+
+sandbox_host_dir() {
+  local value
+  value=$(awk -F= '$1 == "ARTEX_SANDBOX_HOST_DIR" { sub(/^[^=]*=/, ""); print; exit }' "$sandbox_env")
+  value=${value%$'\r'}
+  if [[ "$value" == \"*\" ]]; then
+    value=${value#\"}
+    value=${value%\"}
+  elif [[ "$value" == \'*\' ]]; then
+    value=${value#\'}
+    value=${value%\'}
+  fi
+  printf '%s\n' "$value"
+}
+
+ensure_sandbox_tls() {
+  local host_dir output generator="$root_dir/scripts/generate-sandbox-tls.sh"
+  host_dir=$(sandbox_host_dir)
+  if [[ -z "$host_dir" || "$host_dir" != /* ]]; then
+    echo 'ARTEX_SANDBOX_HOST_DIR 必须是 .env.sandbox 中的绝对路径。' >&2
+    return 1
+  fi
+  if "$generator" --check "$host_dir" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if ! require_no_active_runners; then
+    echo '当前 Sandbox 证书材料需要修复；任务结束后重新运行部署脚本，未替换现有材料。' >&2
+    return 1
+  fi
+  echo '正在自动初始化或修复 Sandbox 证书与令牌材料。'
+  if [[ $(id -u) == 0 || $(uname -s) == Darwin ]]; then
+    output=$("$generator" --ensure "$host_dir" 2>&1) || {
+      printf '%s\n' "$output" >&2
+      return 1
+    }
+  elif command -v sudo >/dev/null 2>&1; then
+    output=$(sudo "$generator" --ensure "$host_dir" 2>&1) || {
+      printf '%s\n' "$output" >&2
+      return 1
+    }
+  else
+    echo 'Sandbox 证书与令牌材料需要管理员权限，当前环境没有 sudo。' >&2
+    return 1
+  fi
+  printf '%s\n' "$output"
+  if [[ "$output" == *'已初始化或更新 Sandbox TLS'* ]]; then
+    sandbox_tls_changed=1
+  fi
+}
+
+verify_sandbox_tls_privileged() {
+  local host_dir output generator="$root_dir/scripts/generate-sandbox-tls.sh"
+  host_dir=$(sandbox_host_dir)
+  if [[ $(id -u) == 0 || $(uname -s) == Darwin ]]; then
+    output=$("$generator" --ensure "$host_dir" 2>&1) || {
+      printf '%s\n' "$output" >&2
+      return 1
+    }
+  elif command -v sudo >/dev/null 2>&1; then
+    output=$(sudo "$generator" --ensure "$host_dir" 2>&1) || {
+      printf '%s\n' "$output" >&2
+      return 1
+    }
+  else
+    echo 'Sandbox 证书与令牌材料需要管理员权限，当前环境没有 sudo。' >&2
+    return 1
+  fi
+  printf '%s\n' "$output"
+  if [[ "$output" == *'已初始化或更新 Sandbox TLS'* ]]; then
+    sandbox_tls_changed=1
+  fi
+}
 
 # config --quiet 会验证必填变量和 Compose 结构，但不把凭据写到终端。
 "${compose[@]}" config --quiet
@@ -109,7 +183,7 @@ sandbox_ready() {
       --key /run/artex/sandbox/control-plane-client.key \
       https://sandbox-supervisor:8791/health) || {
       case $? in
-        35|51|58|60|77) echo "沙箱证书校验或加载失败，请检查证书有效期、信任链及挂载权限。" >&2 ;;
+        35|51|58|60|77) echo "Sandbox mTLS 握手失败。" >&2 ;;
         22) echo "Sandbox Supervisor 健康接口返回 HTTP 错误。" >&2 ;;
         *) echo "ARTEX 无法连接 Sandbox Supervisor，请检查服务和控制网络。" >&2 ;;
       esac
@@ -156,8 +230,19 @@ require_no_active_runners() {
   fi
 }
 
+retry_deployment_after_failure() {
+  echo '正在自动复核 Sandbox 证书与令牌，并尝试安全重建服务。' >&2
+  require_no_active_runners || return 1
+  verify_sandbox_tls_privileged || return 1
+  require_no_active_runners || return 1
+  if ! "${compose[@]}" up -d --wait --wait-timeout 180 --force-recreate artex sandbox-egress sandbox-supervisor; then
+    return 1
+  fi
+  wait_sandbox_ready
+}
+
 recover_sandbox() {
-  if sandbox_ready; then
+  if sandbox_ready && [[ $sandbox_tls_changed == 0 ]]; then
     echo '沙箱已就绪，无需恢复。'
     return 0
   fi
@@ -192,14 +277,29 @@ recover_sandbox() {
 
 case "$action" in
   up)
-    if ! "${compose[@]}" up -d --wait --wait-timeout 180; then
+    ensure_sandbox_tls
+    if (( sandbox_tls_changed )); then
+      require_no_active_runners || exit 1
+      up_command=("${compose[@]}" up -d --wait --wait-timeout 180 --force-recreate artex sandbox-egress sandbox-supervisor)
+    else
+      up_command=("${compose[@]}" up -d --wait --wait-timeout 180)
+    fi
+    if ! "${up_command[@]}"; then
+      if retry_deployment_after_failure; then
+        echo '服务自动复核与重建完成，沙箱 mTLS 就绪检查通过。'
+        exit 0
+      fi
       report_status
-      echo '沙箱容器启动失败，请根据上方状态和 Docker 错误排查。' >&2
+      echo '容器启动失败，已自动复核证书并重试；请查看上方服务状态。' >&2
       exit 1
     fi
     if ! wait_sandbox_ready; then
+      if retry_deployment_after_failure; then
+        echo '证书复核与服务重建完成，沙箱 mTLS 就绪检查通过。'
+        exit 0
+      fi
       report_status
-      echo '容器已启动，但沙箱 mTLS 未就绪；请检查证书、控制网络和沙箱依赖后重试。' >&2
+      echo '容器已启动，但自动复核与重试后沙箱依赖仍未就绪；请查看上方服务状态。' >&2
       exit 1
     fi
     echo '沙箱 mTLS 就绪检查通过。'
@@ -210,5 +310,8 @@ case "$action" in
     wait_sandbox_ready
     echo '沙箱 mTLS 就绪检查通过。'
     ;;
-  recover) recover_sandbox ;;
+  recover)
+    ensure_sandbox_tls
+    recover_sandbox
+    ;;
 esac
