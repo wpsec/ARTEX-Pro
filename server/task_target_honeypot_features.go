@@ -19,6 +19,9 @@ const (
 	targetHoneypotFeatureHashByteLimit = 64 << 10
 	targetHoneypotFeatureHeaderLimit   = 64
 	targetHoneypotFeatureListLimit     = 64
+	targetHoneypotFeatureSnapshotBytes = 32 << 10
+	targetHoneypotReviewedFeatureLimit = 8
+	targetHoneypotReviewedFeatureBytes = 256 << 10
 )
 
 type targetHoneypotFeatureSnapshotV1 struct {
@@ -89,6 +92,156 @@ type targetHoneypotAssetFeatureSnapshot struct {
 	RelatedActivityCount   int      `json:"related_activity_count"`
 	ObservedHTTPStatus     int      `json:"observed_http_status,omitempty"`
 	ObservedHTTPContentLen int64    `json:"observed_http_content_length,omitempty"`
+}
+
+func targetHoneypotReviewedFeatureMatches(summary targetHoneypotLLMSummary, snapshotsJSON []byte) ([]string, int) {
+	if len(snapshotsJSON) == 0 || len(snapshotsJSON) > targetHoneypotReviewedFeatureBytes {
+		return nil, 0
+	}
+	var snapshots []json.RawMessage
+	if err := json.Unmarshal(snapshotsJSON, &snapshots); err != nil || len(snapshots) == 0 || len(snapshots) > targetHoneypotReviewedFeatureLimit {
+		return nil, 0
+	}
+	current := targetHoneypotFeatureSnapshotFromSummary(summary)
+	if current == nil {
+		return nil, 0
+	}
+	var bestKinds []string
+	bestScore := 0
+	for _, raw := range snapshots {
+		if len(raw) == 0 || len(raw) > targetHoneypotFeatureSnapshotBytes {
+			continue
+		}
+		var previous targetHoneypotFeatureSnapshotV1
+		if err := json.Unmarshal(raw, &previous); err != nil || previous.SchemaVersion != 1 {
+			continue
+		}
+		kinds, score := targetHoneypotFeatureSnapshotSimilarity(*current, previous)
+		if score > bestScore {
+			bestKinds, bestScore = kinds, score
+		}
+	}
+	return bestKinds, bestScore
+}
+
+func targetHoneypotFeatureSnapshotFromSummary(summary targetHoneypotLLMSummary) *targetHoneypotFeatureSnapshotV1 {
+	snapshot := &targetHoneypotFeatureSnapshotV1{
+		SchemaVersion: 1,
+		Endpoint: targetHoneypotFeatureEndpoint{
+			Scheme: summary.TransportProtocol, ApplicationProtocol: summary.ApplicationProtocol,
+		},
+	}
+	if evidence, available, err := targetHoneypotAssessmentEvidenceFromSummary(summary); err == nil && available {
+		snapshot.HTTP = targetHoneypotHTTPFeatures(evidence)
+		snapshot.TCP = targetHoneypotTCPFeatures(evidence)
+	}
+	if summary.AssetType != "" || summary.ServiceType != "" || summary.ServiceName != "" || summary.PageTitle != "" ||
+		summary.FaviconMMH3 != "" || len(summary.Technologies) > 0 {
+		snapshot.Asset = &targetHoneypotAssetFeatureSnapshot{
+			AssetTypeSHA256:    targetHoneypotFeatureStringHash(summary.AssetType),
+			ServiceTypeSHA256:  targetHoneypotFeatureStringHash(summary.ServiceType),
+			FaviconMMH3:        targetHoneypotFeatureSafeToken(summary.FaviconMMH3, 64),
+			TechnologyCount:    len(summary.Technologies),
+			TechnologiesSHA256: targetHoneypotFeatureStringHashes(summary.Technologies),
+		}
+	}
+	if snapshot.HTTP == nil && snapshot.TCP == nil && snapshot.Asset == nil && summary.ApplicationProtocol == "" {
+		return nil
+	}
+	return snapshot
+}
+
+func targetHoneypotFeatureSnapshotSimilarity(current, previous targetHoneypotFeatureSnapshotV1) ([]string, int) {
+	var kinds []string
+	score := 0
+	add := func(matches bool, kind string, weight int) {
+		if matches && len(kinds) < 12 {
+			kinds = append(kinds, kind)
+			score += weight
+		}
+	}
+	add(current.Endpoint.ApplicationProtocol != "" && current.Endpoint.ApplicationProtocol == previous.Endpoint.ApplicationProtocol, "endpoint.application_protocol_match", 1)
+	add(current.Endpoint.Scheme != "" && current.Endpoint.Scheme == previous.Endpoint.Scheme, "endpoint.transport_match", 1)
+	if left, right := current.HTTP, previous.HTTP; left != nil && right != nil {
+		add(left.ResponseBodyHashIsComplete && right.ResponseBodyHashIsComplete && targetHoneypotFeatureHashMatch(left.ResponseBodySHA256, right.ResponseBodySHA256), "http.response_body_fingerprint_match", 5)
+		add(targetHoneypotFeatureStringListsOverlap(left.ResponseHeaderNames, right.ResponseHeaderNames), "http.response_header_shape_similar", 2)
+		add(left.ResponseContentType != "" && left.ResponseContentType == right.ResponseContentType, "http.content_type_match", 1)
+		add(left.ResponseStatus > 0 && left.ResponseStatus == right.ResponseStatus, "http.response_status_match", 1)
+		add(left.PathSegmentCount == right.PathSegmentCount && left.PathSegmentCount > 0 &&
+			strings.Join(left.PathSegmentShapes, ",") == strings.Join(right.PathSegmentShapes, ",") && left.PathHasTrailingSlash == right.PathHasTrailingSlash,
+			"http.request_path_shape_match", 1)
+		add(targetHoneypotFeatureHashMatch(left.ServerHeaderSHA256, right.ServerHeaderSHA256), "http.server_header_fingerprint_match", 1)
+		add(targetHoneypotFeatureHashMatch(left.PoweredByHeaderSHA256, right.PoweredByHeaderSHA256), "http.powered_by_fingerprint_match", 1)
+		add(targetHoneypotFeatureStringListsOverlap(left.AuthChallengeSchemes, right.AuthChallengeSchemes), "http.auth_challenge_match", 1)
+	}
+	if left, right := current.TCP, previous.TCP; left != nil && right != nil {
+		add(left.ResponseHashFull && right.ResponseHashFull && targetHoneypotFeatureHashMatch(left.ResponseSHA256, right.ResponseSHA256), "tcp.response_fingerprint_match", 5)
+		add(left.ProbeKind != "" && left.ProbeKind == right.ProbeKind, "tcp.probe_kind_match", 1)
+		add(left.TLSVersion != "" && left.TLSVersion == right.TLSVersion, "tls.version_match", 1)
+		add(left.TLSCipherSuite != "" && left.TLSCipherSuite == right.TLSCipherSuite, "tls.cipher_suite_match", 1)
+		add(left.TLSALPN != "" && left.TLSALPN == right.TLSALPN, "tls.alpn_match", 1)
+		add(targetHoneypotFeatureHashMatch(left.TLSCertSHA256, right.TLSCertSHA256), "tls.certificate_fingerprint_match", 2)
+	}
+	if left, right := current.Asset, previous.Asset; left != nil && right != nil {
+		add(targetHoneypotFeatureHashMatch(left.AssetTypeSHA256, right.AssetTypeSHA256), "asset.type_match", 1)
+		add(targetHoneypotFeatureHashMatch(left.ServiceTypeSHA256, right.ServiceTypeSHA256), "asset.service_family_match", 1)
+		add(left.FaviconMMH3 != "" && left.FaviconMMH3 == right.FaviconMMH3, "asset.favicon_match", 3)
+		add(targetHoneypotFeatureHashListsOverlap(left.TechnologiesSHA256, right.TechnologiesSHA256), "asset.technology_overlap", 1)
+	}
+	return kinds, score
+}
+
+func targetHoneypotFeatureHashMatch(left, right string) bool {
+	return targetHoneypotFeatureFingerprint(left) != "" && targetHoneypotFeatureFingerprint(left) == targetHoneypotFeatureFingerprint(right)
+}
+
+func targetHoneypotFeatureStringListsOverlap(left, right []string) bool {
+	return targetHoneypotFeatureListOverlap(left, right, false)
+}
+
+func targetHoneypotFeatureHashListsOverlap(left, right []string) bool {
+	return targetHoneypotFeatureListOverlap(left, right, true)
+}
+
+func targetHoneypotFeatureListOverlap(left, right []string, hashes bool) bool {
+	if len(left) == 0 || len(right) == 0 {
+		return false
+	}
+	normalize := func(values []string) map[string]struct{} {
+		unique := make(map[string]struct{}, len(values))
+		for _, value := range values {
+			value = strings.ToLower(strings.TrimSpace(value))
+			if value == "" || (hashes && targetHoneypotFeatureFingerprint(value) == "") {
+				continue
+			}
+			unique[value] = struct{}{}
+		}
+		return unique
+	}
+	leftValues, rightValues := normalize(left), normalize(right)
+	intersection := 0
+	for value := range rightValues {
+		if _, ok := leftValues[value]; ok {
+			intersection++
+		}
+	}
+	union := len(leftValues) + len(rightValues) - intersection
+	return intersection >= 2 && 2*intersection >= union
+}
+
+func validTargetHoneypotFeatureMatchKind(value string) bool {
+	switch value {
+	case "endpoint.application_protocol_match", "endpoint.transport_match",
+		"http.response_body_fingerprint_match", "http.response_header_shape_similar", "http.content_type_match",
+		"http.response_status_match", "http.request_path_shape_match", "http.server_header_fingerprint_match",
+		"http.powered_by_fingerprint_match", "http.auth_challenge_match", "tcp.response_fingerprint_match",
+		"tcp.probe_kind_match", "tls.version_match", "tls.cipher_suite_match", "tls.alpn_match",
+		"tls.certificate_fingerprint_match", "asset.type_match", "asset.service_family_match", "asset.favicon_match",
+		"asset.technology_overlap":
+		return true
+	default:
+		return false
+	}
 }
 
 func targetHoneypotFeatureSnapshot(source string, signal agent.TargetHoneypotSignal, evidence *targetHoneypotAssessmentEvidence) ([]byte, error) {

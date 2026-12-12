@@ -85,9 +85,11 @@ const maxTaskTargetHoneypotLLMAssessmentHistoryLimit = 32
 const maxTaskTargetHoneypotRelatedAssessmentAssetIDs = 265
 
 type TaskTargetHoneypotReviewedCase struct {
-	State           string
-	AssessmentInput []byte
-	CreatedAt       time.Time
+	RiskID           int64
+	State            string
+	AssessmentInput  []byte
+	FeatureSnapshots []byte
+	CreatedAt        time.Time
 }
 
 type TaskTargetHoneypotLLMAssessmentResult struct {
@@ -545,7 +547,7 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 	rows, err := d.Query(`
 		WITH reviewed AS (
 			SELECT DISTINCT ON (assessment.risk_id)
-				assessment.risk_id, assessment.state, assessment.assessment_input, assessment.created_at, assessment.id
+				assessment.risk_id, assessment.task_id, assessment.state, assessment.assessment_input, assessment.created_at, assessment.id
 			FROM task_target_honeypot_llm_assessments assessment
 			JOIN tasks task ON task.id=assessment.task_id AND task.deleted_at IS NULL
 			JOIN task_target_honeypots risk ON risk.id=assessment.risk_id AND risk.task_id=assessment.task_id
@@ -555,9 +557,21 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 			  AND octet_length(assessment.assessment_input) <= 262144
 			ORDER BY assessment.risk_id, assessment.created_at DESC, assessment.id DESC
 		)
-		SELECT state, assessment_input, created_at
+		SELECT reviewed.risk_id, reviewed.state, reviewed.assessment_input, reviewed.created_at,
+			COALESCE((
+				SELECT jsonb_agg(snapshot.features ORDER BY snapshot.id DESC)
+				FROM (
+					SELECT feature.id, feature.features
+					FROM task_target_honeypot_feature_snapshots feature
+					WHERE feature.task_id=reviewed.task_id
+					  AND feature.risk_id=reviewed.risk_id
+					  AND feature.feature_version='v1'
+					ORDER BY feature.id DESC
+					LIMIT 8
+				) snapshot
+			), '[]'::jsonb) AS feature_snapshots
 		FROM reviewed
-		ORDER BY created_at DESC, id DESC
+		ORDER BY reviewed.created_at DESC, reviewed.id DESC
 		LIMIT $2`, excludeTaskID, limit)
 	if err != nil {
 		return nil, err
@@ -566,7 +580,7 @@ func (d *DB) ReviewedTaskTargetHoneypotCases(excludeTaskID int64, limit int) ([]
 	cases := make([]TaskTargetHoneypotReviewedCase, 0, limit)
 	for rows.Next() {
 		var item TaskTargetHoneypotReviewedCase
-		if err := rows.Scan(&item.State, &item.AssessmentInput, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.RiskID, &item.State, &item.AssessmentInput, &item.CreatedAt, &item.FeatureSnapshots); err != nil {
 			return nil, err
 		}
 		cases = append(cases, item)

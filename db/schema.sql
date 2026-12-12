@@ -1742,8 +1742,8 @@ DROP TRIGGER IF EXISTS trg_task_target_honeypot_llm_assessments_upd ON task_targ
 CREATE TRIGGER trg_task_target_honeypot_llm_assessments_upd BEFORE UPDATE ON task_target_honeypot_llm_assessments
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- 蜜罐复用特征仅保存归一化结构与指纹，供后续离线聚类和评估使用；
--- 不重复保存目标 URL/IP、原始请求/响应正文或凭据，也不参与在线分类与拦截。
+-- 蜜罐复用特征仅保存归一化结构与指纹，供已人工复核案例的相似度检索及离线评估使用；
+-- 不重复保存目标 URL/IP、原始请求/响应正文或凭据，也不直接参与分类与拦截。
 CREATE TABLE IF NOT EXISTS task_target_honeypot_feature_snapshots (
     id              BIGSERIAL PRIMARY KEY,
     task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,

@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 func TestTargetHoneypotFeatureSnapshotKeepsReusableFeaturesWithoutRawEvidence(t *testing.T) {
@@ -117,4 +119,77 @@ func TestTargetHoneypotFeatureHeaderNamesAreSortedAndBounded(t *testing.T) {
 	if got := targetHoneypotFeatureProtocolToken("TLS 1.3", 32); got != "TLS_1.3" {
 		t.Fatalf("TLS version token=%q", got)
 	}
+}
+
+func TestTargetHoneypotReviewedFeatureMatchesAcrossPorts(t *testing.T) {
+	t.Parallel()
+	port := 10000
+	risk := &db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, Port: &port, Scheme: "http",
+		Signal: "service_observation", Confidence: "low",
+	}
+	evidence := &targetHoneypotAssessmentEvidence{
+		TargetURL: "http://target.example.test/", RequestMethod: "GET",
+		ResponseStatus: 200, ResponseHeaders: map[string][]string{
+			"Content-Type": {"text/html; charset=utf-8"}, "Server": {"generic-server"},
+		},
+		ResponseBody: []byte("same normalized behavior"),
+	}
+	current, err := targetHoneypotLLMSummaryForRisk(risk, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseSnapshot := targetHoneypotFeatureSnapshotFromSummary(current)
+	if baseSnapshot == nil {
+		t.Fatal("current summary did not produce a reusable feature snapshot")
+	}
+	baseSnapshot.Endpoint.Port = 9200
+	baseSnapshot.Source = "planner"
+	baseSnapshot.Signal = "inconsistent_service"
+	baseSnapshot.Confidence = "high"
+	firstPortSnapshot, err := json.Marshal([]targetHoneypotFeatureSnapshotV1{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds, score := targetHoneypotReviewedFeatureMatches(current, firstPortSnapshot)
+	if score < 5 || !containsTestString(kinds, "http.response_body_fingerprint_match") {
+		t.Fatalf("matching behavior was not found across ports: kinds=%v score=%d", kinds, score)
+	}
+
+	baseSnapshot.Endpoint.Port = port
+	secondPortSnapshot, err := json.Marshal([]targetHoneypotFeatureSnapshotV1{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kindsSamePort, scoreSamePort := targetHoneypotReviewedFeatureMatches(current, secondPortSnapshot)
+	if scoreSamePort != score || !reflect.DeepEqual(kindsSamePort, kinds) {
+		t.Fatalf("port changed feature similarity: different-port=%v/%d same-port=%v/%d", kinds, score, kindsSamePort, scoreSamePort)
+	}
+
+	baseSnapshot.SchemaVersion = 2
+	unsupportedSnapshot, err := json.Marshal([]targetHoneypotFeatureSnapshotV1{*baseSnapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds, score := targetHoneypotReviewedFeatureMatches(current, unsupportedSnapshot); score != 0 || len(kinds) != 0 {
+		t.Fatalf("unsupported feature version was used: kinds=%v score=%d", kinds, score)
+	}
+}
+
+func TestTargetHoneypotFeatureListOverlapUsesUniqueValues(t *testing.T) {
+	if targetHoneypotFeatureStringListsOverlap([]string{"server", "server", "server"}, []string{"server", "server"}) {
+		t.Fatal("duplicate values must not satisfy the minimum distinct overlap")
+	}
+	if !targetHoneypotFeatureStringListsOverlap([]string{"server", "content-type"}, []string{"server", "content-type"}) {
+		t.Fatal("matching distinct values should overlap")
+	}
+}
+
+func containsTestString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }

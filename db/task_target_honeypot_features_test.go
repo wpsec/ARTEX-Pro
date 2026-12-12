@@ -117,3 +117,73 @@ func TestCreateTaskTargetHoneypotFeatureSnapshotIsScopedIdempotentAndBounded(t *
 		t.Fatalf("snapshot count=%d, want cap %d", count, maxTaskTargetHoneypotFeatureSnapshotsRisk)
 	}
 }
+
+func TestReviewedTaskTargetHoneypotCasesReturnsOnlyHumanReviewedFeatureSnapshots(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	trainingTask, err := d.CreateTaskWithOptions("蜜罐复核特征查询测试", "验证跨任务复核样例", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetTask, err := d.CreateTaskWithOptions("蜜罐复核特征查询目标", "排除当前任务", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := fmt.Sprintf("reviewed-honeypot-features-%d.example.test", time.Now().UnixNano())
+	assetID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: trainingTask.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM tasks WHERE id IN ($1,$2)`, trainingTask.ID, targetTask.ID); err != nil {
+			t.Errorf("delete fixture tasks: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM assets WHERE id=$1`, assetID); err != nil {
+			t.Errorf("delete fixture asset: %v", err)
+		}
+	})
+
+	const intentID = int64(72392)
+	reviewedRisk, err := d.RecordTaskTargetHoneypot(TaskTargetHoneypotInput{
+		TaskID: trainingTask.ID, AssetID: assetID, IntentID: intentID, Port: 9200, Scheme: "http",
+		Source: "worker", Signal: "inconsistent_service", Confidence: "medium",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateTaskTargetHoneypotFeatureSnapshot(TaskTargetHoneypotFeatureSnapshotInput{
+		TaskID: trainingTask.ID, RiskID: reviewedRisk.ID, IntentID: intentID,
+		FeatureVersion: "v1", Features: []byte(`{"schema_version":1,"endpoint":{"port":9200}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assessment, created, err := d.CreateTaskTargetHoneypotLLMAssessment(TaskTargetHoneypotLLMAssessmentInput{
+		RiskID: reviewedRisk.ID, TaskID: trainingTask.ID, SummaryHash: strings.Repeat("a", 64),
+		RuleVersion: "fixture-rules-v1", PromptVersion: "fixture-prompt-v1", AssessmentInput: []byte(`{"fixture":true}`),
+	})
+	if err != nil || !created || assessment == nil {
+		t.Fatalf("create reviewed assessment created=%t assessment=%+v err=%v", created, assessment, err)
+	}
+	if err := d.SetTaskTargetHoneypotLLMAssessmentFeedback(trainingTask.ID, reviewedRisk.ID, TaskTargetHoneypotLLMAssessmentAccepted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_target_honeypots SET status='isolated' WHERE id=$1 AND task_id=$2`, reviewedRisk.ID, trainingTask.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := d.ReviewedTaskTargetHoneypotCases(targetTask.ID, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].RiskID != reviewedRisk.ID || items[0].State != TaskTargetHoneypotLLMAssessmentAccepted {
+		t.Fatalf("unexpected reviewed examples: %+v", items)
+	}
+	if !strings.Contains(string(items[0].FeatureSnapshots), `"schema_version": 1`) {
+		t.Fatalf("reviewed feature snapshots were not returned: %s", items[0].FeatureSnapshots)
+	}
+}

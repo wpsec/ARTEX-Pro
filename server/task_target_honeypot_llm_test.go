@@ -355,8 +355,8 @@ func TestTargetHoneypotRelatedEndpointObservationsRetainCrossPortBehavior(t *tes
 	}
 	for index := 0; index < 3; index++ {
 		oversized.ReviewedCases = append(oversized.ReviewedCases, targetHoneypotReviewedCase{
-			Label: "honeypot", TransportProtocol: "http", Port: 8000 + index,
-			SignalIDs: []string{"target_honeypot:service_observation"}, ResponseBody: strings.Repeat("r", 4096),
+			Label: "honeypot", TransportProtocol: "http",
+			FeatureMatchKinds: []string{"http.response_body_fingerprint_match"}, ResponseBody: strings.Repeat("r", 4096),
 		})
 	}
 	oversized.RelatedEndpointObservations = nil
