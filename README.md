@@ -55,9 +55,11 @@ scripts/deploy.sh
 
 该入口会先做不输出凭据的 Compose 校验，再同时启动 `postgres`、`artex`、`sandbox-egress` 与 `sandbox-supervisor`。四者位于固定控制网络：Supervisor 仅负责创建和回收任务 Runner，egress 是 Runner 唯一的目标访问出口；每个 Runner 另外使用独立内部网络，不能直接访问控制面。生产部署不应使用单独的 `docker-compose.yml` 启动；后者与 `docker-compose.local.yml` 的组合只保留给本地开发。
 
+部署入口会在容器健康后继续验证 ARTEX 到 Sandbox Supervisor 的 mTLS 连接和沙箱依赖状态，通过后才报告启动成功。证书缺失、过期或控制网络异常时，启动命令会返回失败并指出检查方向；可用 `scripts/deploy.sh doctor` 重试诊断。本地开发镜像覆盖配置需要在启动和诊断命令中都加 `--local`。
+
 沙箱部署使用控制网络的固定地址解析内部服务名，原有 mTLS 继续校验服务身份。Docker 恢复后，常驻容器按重启策略启动，Supervisor 清理遗留 Runner 并重新检查依赖。创建隔离任务时，控制面会为临时连接故障或 Supervisor 尚未就绪等待最多 30 秒。只有就绪检查通过才会创建任务。Docker 停机期间沙箱无法执行，已经中断的 Runner 命令需要按任务状态处理。
 
-如果页面提示沙箱未就绪，在安装目录执行 `bash scripts/deploy.sh doctor` 查看容器状态和 mTLS 就绪结果。诊断只查询现有服务，失败时返回非零退出码。已使用本地开发镜像覆盖配置的部署，诊断时加 `--local`。
+如果页面提示沙箱未就绪，在安装目录执行 `bash scripts/deploy.sh doctor` 查看容器状态和 mTLS 就绪结果。诊断只查询现有服务，失败时返回非零退出码。
 
 确认任务已结束或暂停后，执行 `bash scripts/deploy.sh recover` 恢复服务。脚本发现沙箱已就绪时直接退出。需要恢复时，脚本会检查活动 Runner，启动 PostgreSQL 并沿用现有容器和数据卷，再按当前配置重建三个沙箱相关服务。证书已过期时，管理员需先更新证书，再执行恢复。使用本地开发镜像部署沙箱时，恢复命令加 `--local`。
 
