@@ -155,6 +155,36 @@ func TestTargetHoneypotLLMPromptDoesNotUseTaskObjectiveAsEvidence(t *testing.T) 
 	}
 }
 
+func TestTargetHoneypotLLMPromptRequiresSuspicionForExplicitSelfDeclaration(t *testing.T) {
+	for _, phrase := range []string{
+		"本引擎不按内置产品名单、固定厂商字符串或单个协议模板定性",
+		"若当前服务的真实响应明确自称蜜罐或明确表明它是诱饵服务，至少输出 suspected、medium",
+	} {
+		if !strings.Contains(targetHoneypotLLMSystem, phrase) {
+			t.Errorf("honeypot assessment prompt omits self-declaration rule %q", phrase)
+		}
+	}
+
+	port := 8080
+	summary, err := targetHoneypotLLMSummaryForRisk(&db.TaskTargetHoneypot{
+		ID: 1, TaskID: 2, Port: &port, Scheme: "http", Signal: "service_observation", Confidence: "low",
+	}, &targetHoneypotAssessmentEvidence{
+		TargetURL: "http://target.example.test/", RequestMethod: http.MethodGet,
+		ResponseStatus: http.StatusOK, ResponseBody: []byte("This service is an intentionally deployed honeypot."),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := `{"assessment":"suspected","confidence":"medium","supporting_signal_ids":["target_honeypot:service_observation"],"counter_signal_ids":[],"recommended_verification":"independent_request","reason_code":"suspicious_behavior","adversarial_analysis":"当前端点的直接响应明确自称是诱饵服务。输入中没有可验证的正常服务解释。该自述足以支持疑似判断，建议独立请求核验。"}`
+	output, err := parseTargetHoneypotLLMOutput(response, summary)
+	if err != nil {
+		t.Fatalf("explicit self-declaration should accept a medium-confidence suspected result: %v", err)
+	}
+	if output.Assessment != "suspected" || output.Confidence != "medium" {
+		t.Fatalf("explicit self-declaration result=%s/%s, want suspected/medium", output.Assessment, output.Confidence)
+	}
+}
+
 func TestTargetHoneypotLLMInputPreservesAndBoundsBody(t *testing.T) {
 	value := `{"password":"fixture-secret","token":"fixture-token","note":"` + strings.Repeat("x", targetHoneypotLLMResponseBodyLimit) + `"}`
 	limited, truncated := targetHoneypotLimitBody(value, targetHoneypotLLMRequestBodyLimit)
