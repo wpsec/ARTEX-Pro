@@ -233,6 +233,14 @@ function TaskDetailInner() {
     }
   }, [requestedTab]);
 
+  function changeTab(nextTab: string) {
+    setTab(nextTab);
+    const nextURL = new URL(window.location.href);
+    nextURL.searchParams.set("id", id);
+    nextURL.searchParams.set("tab", nextTab);
+    window.history.replaceState(null, "", `${nextURL.pathname}${nextURL.search}${nextURL.hash}`);
+  }
+
   React.useEffect(() => {
     let alive = true;
     const load = () =>
@@ -441,7 +449,7 @@ function TaskDetailInner() {
   );
 
   return (
-    <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
+    <Tabs value={tab} onValueChange={changeTab} className="flex flex-1 flex-col gap-0">
       {/* Top fixed area */}
       <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6 [html[data-navbar-style=sticky]_&]:top-12">
         <div className="flex flex-wrap items-center gap-2">

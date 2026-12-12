@@ -213,6 +213,85 @@ test("task overview archives isolation and false-positive actions with a recover
   expect(new Set(requestedSummaries)).toEqual(new Set(["1"]));
 });
 
+test("overview evidence links still navigate after returning from a session", async ({ page }) => {
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    let response: unknown = {};
+    if (url.pathname === "/api/tasks/42") {
+      response = {
+        id: "42",
+        name: "蜜罐复测",
+        description: "复测任务",
+        goal: "查看会话证据",
+        status: "done",
+        created_at: "2026-12-12T00:00:00Z",
+        honeypot_avoidance_enabled: true,
+      };
+    } else if (url.pathname === "/api/tasks/42/security-events") {
+      response = { events: [], page: 0, size: 5, total: 0 };
+    } else if (url.pathname === "/api/tasks/42/target-honeypots") {
+      response = {
+        enabled: true,
+        honeypot_avoidance_enabled: true,
+        items: [
+          {
+            id: 201,
+            task_id: 42,
+            asset_id: 88,
+            asset_label: "合成服务",
+            port: 9443,
+            scheme: "http",
+            source: "worker",
+            signal: "service_observation",
+            confidence: "low",
+            status: "suspected",
+            verified: false,
+            intent_id: 19,
+            created_at: "2026-12-12T00:00:00Z",
+            updated_at: "2026-12-12T00:00:00Z",
+          },
+        ],
+        page: 0,
+        size: 5,
+        total: 1,
+        total_all: 1,
+        endpoint_summary: { observed: 1, candidates: 1, suspicious: 1 },
+        token_usage: [],
+      };
+    } else if (url.pathname === "/api/tasks/42/coverage") {
+      response = { enabled: false, scope_rows: 0, denominator: 0, tested: 0, pct: null, by_type: [] };
+    } else if (url.pathname === "/api/tasks/42/scope") {
+      response = { scope: [] };
+    } else if (url.pathname === "/api/tasks/42/goals") {
+      response = { goals: [] };
+    } else if (url.pathname === "/api/tasks/42/constraints") {
+      response = { constraints: [] };
+    } else if (url.pathname === "/api/tasks/42/intercept-rules") {
+      response = { rules: [] };
+    } else if (url.pathname === "/api/llm/records/by-model") {
+      response = { models: [] };
+    } else if (url.pathname === "/api/exploration/intents" || url.pathname === "/api/exploration/findings") {
+      response = [];
+    } else if (url.pathname === "/api/stats") {
+      response = {};
+    }
+    await route.fulfill({ json: response });
+  });
+
+  await page.goto("/function/tasks/detail?id=42&tab=overview");
+  const evidenceLink = page.getByRole("link", { name: "查看关联意图 #19" });
+  await expect(evidenceLink).toBeVisible();
+  await evidenceLink.click();
+  await expect(page).toHaveURL(/tab=sessions&intent=19/);
+  await expect(page.getByRole("tab", { name: "会话" })).toHaveAttribute("data-state", "active");
+
+  await page.getByRole("tab", { name: "总览" }).click();
+  await expect(page).toHaveURL(/tab=overview/);
+  await page.getByRole("link", { name: "查看关联意图 #19" }).click();
+  await expect(page).toHaveURL(/tab=sessions&intent=19/);
+  await expect(page.getByRole("tab", { name: "会话" })).toHaveAttribute("data-state", "active");
+});
+
 test("task details only offer Stop and release while the task has a Runner", async ({ page }) => {
   let runnerActive = false;
   let runnerReleased = false;
