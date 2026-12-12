@@ -358,11 +358,14 @@ func targetHoneypotProbeErrorClass(err error) string {
 		return db.TaskTargetHoneypotProbeErrorTimeout
 	case errors.Is(err, context.Canceled):
 		return db.TaskTargetHoneypotProbeErrorCancelled
+	case errors.Is(err, ErrDedicatedRunnerNotReady):
+		return db.TaskTargetHoneypotProbeErrorRunnerUnavailable
 	}
 	message := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(message, "authorized http runner is unavailable"),
-		strings.Contains(message, "authorized tcp runner is unavailable"):
+		strings.Contains(message, "authorized tcp runner is unavailable"),
+		strings.Contains(message, "runner client is unavailable"):
 		return db.TaskTargetHoneypotProbeErrorRunnerUnavailable
 	case strings.Contains(message, "runner rejected"):
 		return db.TaskTargetHoneypotProbeErrorRunnerRejected

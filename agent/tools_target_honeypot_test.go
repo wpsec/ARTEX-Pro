@@ -112,7 +112,9 @@ func TestTargetHoneypotProbeErrorClass(t *testing.T) {
 	}{
 		{name: "deadline", err: context.DeadlineExceeded, want: db.TaskTargetHoneypotProbeErrorTimeout},
 		{name: "cancelled", err: context.Canceled, want: db.TaskTargetHoneypotProbeErrorCancelled},
+		{name: "dedicated runner not ready", err: ErrDedicatedRunnerNotReady, want: db.TaskTargetHoneypotProbeErrorRunnerUnavailable},
 		{name: "runner unavailable", err: errors.New("authorized HTTP Runner is unavailable"), want: db.TaskTargetHoneypotProbeErrorRunnerUnavailable},
+		{name: "runner client unavailable", err: errors.New("runner client is unavailable"), want: db.TaskTargetHoneypotProbeErrorRunnerUnavailable},
 		{name: "runner rejected", err: errors.New("runner rejected HTTP operation: status 403"), want: db.TaskTargetHoneypotProbeErrorRunnerRejected},
 		{name: "runner transport", err: errors.New("runner HTTP request: connection reset"), want: db.TaskTargetHoneypotProbeErrorRunnerTransport},
 		{name: "coverage persistence", err: errors.New("保存服务探测覆盖状态失败: database unavailable"), want: db.TaskTargetHoneypotProbeErrorCoveragePersist},
