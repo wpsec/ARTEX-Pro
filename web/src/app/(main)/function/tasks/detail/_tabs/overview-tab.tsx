@@ -539,7 +539,9 @@ function targetHoneypotSignalBadgeLabel(risk: TaskTargetHoneypot): string {
   return risk.signal === "service_observation" ? "普通服务观察" : "蜜罐线索";
 }
 
-function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string; className: string; title?: string } | null {
+function targetHoneypotProbeCoverage(
+  risk: TaskTargetHoneypot,
+): { label: string; className: string; detail?: string; title?: string } | null {
   if (risk.signal !== "service_observation") return null;
   switch (risk.probe_status) {
     case "running":
@@ -561,15 +563,13 @@ function targetHoneypotProbeCoverage(risk: TaskTargetHoneypot): { label: string;
         runner_error: "探测链路发生未分类错误",
       }[risk.probe_error_class ?? "runner_error"];
       return {
-        label:
-          risk.probe_attempts != null && risk.probe_attempts >= 2
-            ? "采集失败（自动重试已停止）"
-            : `采集失败（已尝试 ${risk.probe_attempts ?? 0}/2 次）`,
+        label: `采集失败（${risk.probe_attempts ?? 0}/2 次）`,
         className: "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 text-xs dark:text-amber-300",
+        detail: `原因：${probeErrorLabel ?? "未知"}`,
         title:
           risk.probe_error_class === "probe_interrupted"
-            ? "系统发现第二次尝试超过 5 分钟仍未完成，按执行中断关闭该记录；这不是目标响应结论。"
-            : `失败原因分类：${probeErrorLabel ?? "未知"}`,
+            ? "第二次尝试超过 5 分钟仍未完成，系统按执行中断关闭该记录；这不是目标响应结论。"
+            : `失败原因分类：${probeErrorLabel ?? "未知"}（${risk.probe_error_class ?? "runner_error"}）`,
       };
     }
     default:
@@ -908,9 +908,16 @@ function TaskTargetHoneypotsCard({
                       <span className={status.className}>{legacy ? "历史范围" : status.label}</span>
                       {legacy && <span className={status.className}>{status.label}</span>}
                       {probeCoverage && (
-                        <span className={probeCoverage.className} title={probeCoverage.title}>
-                          {probeCoverage.label}
-                        </span>
+                        <>
+                          <span className={probeCoverage.className} title={probeCoverage.title}>
+                            {probeCoverage.label}
+                          </span>
+                          {probeCoverage.detail && (
+                            <span className="text-muted-foreground text-xs" title={probeCoverage.title}>
+                              {probeCoverage.detail}
+                            </span>
+                          )}
+                        </>
                       )}
                       <span className="font-medium text-xs">
                         <TargetHoneypotEndpoint fallback={endpoint} risk={risk} />
