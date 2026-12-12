@@ -73,6 +73,7 @@ type Recorder struct {
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
 	usageObserver   func(taskID string, recordErr error)
+	taskAdmission   func(taskID string) error
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -86,10 +87,24 @@ func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasonin
 // WrapWithUsageObserver also reports each task-scoped metering write so callers
 // can enforce task budgets from the durable usage ledger.
 func WrapWithUsageObserver(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, observer func(taskID string, recordErr error)) *Recorder {
+	return WrapWithUsageObserverAndAdmission(inner, pg, model, profName, thinkingType, reasoningEffort, enabled, observer, nil)
+}
+
+// WrapWithUsageObserverAndAdmission can reject task-scoped calls before they
+// reach the provider, while preserving the durable usage observer behavior.
+func WrapWithUsageObserverAndAdmission(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool, observer func(taskID string, recordErr error), admission func(taskID string) error) *Recorder {
 	return &Recorder{
 		inner: inner, pg: pg, model: model, prof: profName,
-		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled, usageObserver: observer,
+		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled, usageObserver: observer, taskAdmission: admission,
 	}
+}
+
+func (r *Recorder) admitTask(ctx context.Context) error {
+	taskID := TaskIDFrom(ctx)
+	if taskID == "" || r.taskAdmission == nil {
+		return nil
+	}
+	return r.taskAdmission(taskID)
 }
 
 // parseSession extracts task id and worker role from session strings like
@@ -155,6 +170,10 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	}
 
 	return func(yield func(llm.StreamEvent, error) bool) {
+		if err := r.admitTask(ctx); err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
 		var (
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
@@ -227,6 +246,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 // Complete implements the atomic completion path while preserving the same
 // usage metering, normalized body recording and raw wire capture as Stream.
 func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if err := r.admitTask(ctx); err != nil {
+		return llm.Message{}, "", llm.Usage{}, err
+	}
 	recordBodies := r.enabled == nil || r.enabled()
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)

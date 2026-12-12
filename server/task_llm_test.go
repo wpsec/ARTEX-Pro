@@ -154,6 +154,15 @@ func TestIsQuotaExhaustedError(t *testing.T) {
 	}
 }
 
+func TestTaskTokenBudgetErrorsAreNotRetried(t *testing.T) {
+	t.Parallel()
+	for _, err := range []error{errTaskTokenLimitReached, errTaskTokenUsageUnavailable} {
+		if isRetryableStreamError(err) {
+			t.Errorf("task token budget error %q must not be retried", err)
+		}
+	}
+}
+
 func TestTaskDTOUsesEmptyArrays(t *testing.T) {
 	t.Parallel()
 	dto := taskDTO(&Task{ID: "7"}, "created")

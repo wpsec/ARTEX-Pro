@@ -2,6 +2,7 @@ package llmrec
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"os"
 	"testing"
@@ -65,6 +66,68 @@ func TestCompleteForwardsAtomicResponse(t *testing.T) {
 	}
 	if usage.InputTokens != 7 || usage.OutputTokens != 3 {
 		t.Fatalf("Complete() usage=%+v", usage)
+	}
+}
+
+type admissionCountingProvider struct {
+	completeProvider
+	streamCalls   int
+	completeCalls int
+}
+
+func (p *admissionCountingProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	p.streamCalls++
+	return func(func(llm.StreamEvent, error) bool) {}
+}
+
+func (p *admissionCountingProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.completeCalls++
+	return p.completeProvider.Complete(ctx, req)
+}
+
+func TestTaskAdmissionRejectsCallsBeforeProvider(t *testing.T) {
+	provider := &admissionCountingProvider{}
+	denied := errors.New("task token limit reached")
+	var admittedTaskIDs []string
+	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(taskID string) error {
+		admittedTaskIDs = append(admittedTaskIDs, taskID)
+		return denied
+	})
+	ctx := WithTaskID(context.Background(), "task-42")
+
+	if _, _, _, err := recorder.Complete(ctx, llm.CompletionRequest{}); !errors.Is(err, denied) {
+		t.Fatalf("Complete() error=%v want admission error", err)
+	}
+	for _, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
+		if !errors.Is(err, denied) {
+			t.Fatalf("Stream() error=%v want admission error", err)
+		}
+	}
+	if provider.completeCalls != 0 || provider.streamCalls != 0 {
+		t.Fatalf("provider received denied calls: complete=%d stream=%d", provider.completeCalls, provider.streamCalls)
+	}
+	if len(admittedTaskIDs) != 2 || admittedTaskIDs[0] != "task-42" || admittedTaskIDs[1] != "task-42" {
+		t.Fatalf("admission task ids=%v want two task-42 entries", admittedTaskIDs)
+	}
+}
+
+func TestTaskAdmissionSkipsNonTaskCalls(t *testing.T) {
+	provider := &admissionCountingProvider{}
+	admissionCalls := 0
+	recorder := WrapWithUsageObserverAndAdmission(provider, nil, "model", "profile", "", "", func() bool { return false }, nil, func(string) error {
+		admissionCalls++
+		return errors.New("unexpected admission")
+	})
+	if _, _, _, err := recorder.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+		t.Fatalf("Complete() error: %v", err)
+	}
+	for _, err := range recorder.Stream(context.Background(), llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("Stream() error: %v", err)
+		}
+	}
+	if admissionCalls != 0 || provider.completeCalls != 1 || provider.streamCalls != 1 {
+		t.Fatalf("admission=%d provider complete=%d stream=%d", admissionCalls, provider.completeCalls, provider.streamCalls)
 	}
 }
 
