@@ -125,6 +125,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { tokensFromMillions } from "@/lib/token-limit";
 import type {
   AssetInterceptRuleInput,
   ChatAttachment,
@@ -3395,8 +3396,8 @@ function CreateTaskSheet({
       return;
     }
     const tokenLimitMValue = tokenLimitM.trim() === "" ? 0 : Number(tokenLimitM);
-    const tokenLimit = Math.round(tokenLimitMValue * 1_000_000);
-    if (!Number.isFinite(tokenLimitMValue) || tokenLimitMValue < 0 || !Number.isSafeInteger(tokenLimit)) {
+    const tokenLimit = tokensFromMillions(tokenLimitMValue);
+    if (tokenLimit === null) {
       toast.error("Token 上限无效，请填写非负且不超出安全范围的 M 值");
       return;
     }
