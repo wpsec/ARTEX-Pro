@@ -857,13 +857,21 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		log.Printf("[engine] build provider for LLM profile %d failed: %v", id, err)
 		return nil, agent.Config{}, false
 	}
-	// Wrap with recorder, tagged with this profile's name.
-	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string) (func(), error) {
-			return s.admitTaskTokenCall(ctx, taskID)
-		})
-		prov = bindSideProvider(prov, cfg, id, p.Name)
+	// Re-read the profile name before wrapping. If the profile disappeared or the
+	// lookup failed, fall back instead of caching a provider without metering or
+	// task-budget admission.
+	p, err := s.m.pg.ProfileByID(id)
+	if err != nil {
+		log.Printf("[engine] reload LLM profile %d before provider setup failed: %v", id, err)
+		return nil, agent.Config{}, false
 	}
+	if p == nil {
+		return nil, agent.Config{}, false
+	}
+	prov = llmrec.WrapWithUsageObserverAndAdmission(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled, s.taskTokenUsageRecorded, func(ctx context.Context, taskID string) (func(), error) {
+		return s.admitTaskTokenCall(ctx, taskID)
+	})
+	prov = bindSideProvider(prov, cfg, id, p.Name)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
 		s.provCacheMu.Unlock()
