@@ -279,6 +279,51 @@ func TestNotifyEndToEndRealtimeDelivery(t *testing.T) {
 	}
 }
 
+func TestTokenLimitPauseNotificationIsDeliveredToConfiguredChannel(t *testing.T) {
+	f := newNotifyFixture(t)
+	hook := newFakeWebhook(t)
+	channelID := f.createChannel(t, map[string]any{
+		"name":   "Token 上限通知",
+		"kind":   notify.KindDingTalk,
+		"config": map[string]any{"webhook": hook.URL},
+	})
+	task, err := f.s.m.CreateTaskWithOptions("Token 上限通知用例", "触顶后投递通知", db.TaskCreateOptions{TokenLimit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := f.pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID); err != nil {
+			t.Errorf("delete token-limit task: %v", err)
+		}
+	})
+
+	changed, err := f.s.m.ApplyTaskTokenLimitPause(context.Background(), task.ID, 4, 4, "token_limit_reached")
+	if err != nil || !changed {
+		t.Fatalf("pause task at token limit: changed=%v err=%v", changed, err)
+	}
+	f.deliver(t, channelID, "")
+
+	if hook.count() != 1 {
+		t.Fatalf("configured channel should receive one token-limit alert, got %d", hook.count())
+	}
+	message := markdownText(t, hook.last(t))
+	for _, want := range []string{"Token 上限", "4 个输入与输出 Token", "任务已自动暂停"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("token-limit notification is missing %q: %s", want, message)
+		}
+	}
+	var state string
+	if err := f.pg.QueryRow(`SELECT d.state FROM notification_deliveries d
+JOIN notification_events e ON e.id=d.event_id
+WHERE d.channel_id=$1 AND e.kind=$2 AND e.snapshot->>'task_id'=$3
+ORDER BY d.id DESC LIMIT 1`, channelID, notify.EventTaskLLMError, task.ID).Scan(&state); err != nil {
+		t.Fatalf("read token-limit delivery state: %v", err)
+	}
+	if state != db.NotifyStateSent {
+		t.Fatalf("token-limit notification delivery state=%q, want %q", state, db.NotifyStateSent)
+	}
+}
+
 func TestNotifyWaitsForCurrentFindingReport(t *testing.T) {
 	f := newNotifyFixture(t)
 	hook := newFakeWebhook(t)
